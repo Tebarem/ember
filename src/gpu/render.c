@@ -397,6 +397,7 @@ static uint8_t *embi_upload_map(embi_renderer *r, size_t bytes, size_t *off)
     if (m == nullptr) {
         return nullptr;
     }
+    embi_gpu_count_upload(bytes);
     const size_t next = embi_align16(start + bytes);
     r->upload_off = next < r->upload_cap ? (uint32_t)next : r->upload_cap;
     *off = start;
@@ -2216,7 +2217,7 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
             embi_log_error("render: embi_frame_end: an atlas growth copy failed");
         }
     }
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(cmd);
     if (cp == nullptr) {
         embi_log_error("render: SDL_BeginGPUCopyPass failed: %s", SDL_GetError());
         r->last_draws = 0;
@@ -2299,7 +2300,7 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
         .load_op = (clear && !f->region) ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
         .store_op = SDL_GPU_STOREOP_STORE,
     };
-    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &color, 1, nullptr);
+    SDL_GPURenderPass *pass = embi_gpu_begin_render_pass(cmd, &color, 1, nullptr);
     if (pass == nullptr) {
         embi_log_error("render: SDL_BeginGPURenderPass failed: %s", SDL_GetError());
         r->last_draws = 0;
@@ -2342,7 +2343,7 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
                                          r->gradient_buf.buf,      r->stop_buf.buf,
                                          slug_buf,                 r->chan_buf[three ? c : 1].buf};
             SDL_BindGPUFragmentStorageBuffers(pass, 0, fs_bufs, 8);
-            SDL_DrawGPUPrimitives(pass, 6, b->count, 0, 0);
+            embi_gpu_draw(pass, 6, b->count, 0, 0);
             draws++;
         }
     }

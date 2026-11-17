@@ -98,7 +98,7 @@ static bool fx_pass(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *sr
         .load_op = SDL_GPU_LOADOP_CLEAR,
         .store_op = SDL_GPU_STOREOP_STORE,
     };
-    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &color, 1, nullptr);
+    SDL_GPURenderPass *pass = embi_gpu_begin_render_pass(cmd, &color, 1, nullptr);
     if (pass == nullptr) {
         embi_log_error("fx: SDL_BeginGPURenderPass failed: %s", SDL_GetError());
         return false;
@@ -118,7 +118,7 @@ static bool fx_pass(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *sr
     u->src[2] = (float)src0->tex_w;
     u->src[3] = (float)src0->tex_h;
     SDL_PushGPUFragmentUniformData(cmd, 0, u, sizeof *u);
-    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+    embi_gpu_draw(pass, 3, 1, 0, 0);
     SDL_EndGPURenderPass(pass);
     fx->passes++;
     return true;

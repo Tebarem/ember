@@ -165,9 +165,37 @@ build). CTest does not run them. Use a Release build for numbers.
 | `bench_incr` | Incremental layout against full layout. |
 | `bench_vblock` | The value-block allocator used by animations. |
 | `bench_render` | Renderer frame cost. |
+| `bench_editor` | A game editor page (a CSS grid and flex app of about 1,400 elements): the cost of host messages, and the steady-state scenarios `--hover`, `--caret`, `--scroll` and `--drag`. |
 | `bench_anim` | Frame cost of an animating page against the 60 fps budget. |
 | `bench_view` | The embedding budgets: first paint, scrolling, memory per view, library size. `--app tests/apps/react-todomvc/dist --todomvc todos-react` measures a real app, and `--baseline tools/bench/budget_baseline.txt --key <key>` compares against recorded numbers. |
 | `bench_js_compile`, `bench_js_es6`, `bench_js_suite` | The JavaScript compiler and interpreter. |
+
+### The steady-state budget (`--budget MS`)
+
+`bench_editor`, `bench_render`, `bench_anim` and `bench_view` take `--budget MS`. It checks the target for a frame of a page
+that is not changing much (hover, caret, scroll, a transform or opacity animation, a small edit): at most MS ms of CPU, at most
+MS ms of GPU, and one draw call when the frame draws no effect. Use `--budget 1` for the 1 ms target. Each scenario prints its
+numbers and then `BUDGET PASS` or `BUDGET FAIL` with the rules that failed; the exit status is 1 when one failed. Without
+`--budget` the scenarios still print the numbers.
+
+- **Warm-up.** The first 30 frames (or the bench's own warm-up) are not measured.
+- **CPU** is `emb_view_stats.frame_cpu_ms`, the whole `emb_view_render` from entry to return: update, paint, damage and
+  recording. In `bench_render` it is begin, record and end. The cost of the input call itself (hit test, handlers) is printed
+  apart as "input dispatch".
+- **GPU** is the time from `SDL_SubmitGPUCommandBufferAndAcquireFence` to `SDL_WaitForGPUFences` returning, with no other frame
+  in flight, so it is an upper bound and includes the submit. `bench_editor --in-flight N` cannot measure it and prints n/a.
+- **Counters.** `emb_view_stats` carries `render_passes`, `copy_passes`, `compute_passes`, `gpu_draws` (every draw call of the
+  frame; `draw_calls` keeps counting the display list's own), `blits`, `upload_bytes` and `effects` (the frame drew a layer,
+  filter, mask, backdrop, plane, or a canvas or iframe texture). The counters are plain globals of the GPU layer
+  (`embi_gpu_counters`), reset at the start of a view frame and read at its end.
+- **Idle frames** (nothing changed, nothing recorded) cost no GPU time and no draw. They are counted ("idle frames: N") but kept out of
+  the percentiles, so they do not hide the cost of the frames that did draw.
+- **Gate.** `BUDGET PASS` when p95 CPU and p95 GPU of the recorded frames are at most MS, and every frame with `effects == false`
+  made at most one draw, plus one more when the frame redrew only a damage region (that frame starts with a draw that clears the
+  region). A frame with effects may add passes and draws, but its time still counts.
+
+`tools/bench/budget_baseline.txt` holds the numbers of the reference machines. The `--budget 1` lines there are informational:
+they are today's cost, not a gate.
 
 `tools/bench/js/compare.sh` compares the engine with QuickJS-ng on shared workloads and `tools/bench/js/micro.sh` runs
 micro-benchmarks. `tools/libsize.sh` reports the size of `libember` by module on Linux.

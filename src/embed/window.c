@@ -444,6 +444,7 @@ bool emb_view_pump(emb_view *v)
         return true;
     }
     v->gpu_fails = 0;
+    const uint64_t frame_t0 = SDL_GetPerformanceCounter();
     bool changed = embi_view_frame(v, cmd);
     bool tried_present = changed || v->need_present;
     if (tried_present) {
@@ -464,6 +465,9 @@ bool emb_view_pump(emb_view *v)
         embi_rt_log(v->rt, EMB_LOG_WARN, "submit: %s", SDL_GetError());
     }
     v->st.submit_ms = window_ms(SDL_GetPerformanceCounter() - t0);
+    /* The present blit is part of the frame: count it, and take the frame's CPU time up to the submit. */
+    embi_view_stats_gpu(v);
+    v->st.frame_cpu_ms = window_ms(SDL_GetPerformanceCounter() - frame_t0);
     if (tried_present && !v->shown) {
         /* The window was created hidden: it appears now, with the first frame in it. When the hidden window gave no
          * swapchain texture, it is shown anyway and the next pump presents. */

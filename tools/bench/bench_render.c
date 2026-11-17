@@ -14,9 +14,18 @@
  *     cmake --build build/<dir> --target bench_render
  *     build/<dir>/tools/bench_render
  * ctest does not run it. Without a GPU device it prints a note and exits 0.
+ *
+ *     bench_render [--budget MS]
+ *
+ * --budget MS  the steady-state budget of bench_budget.h on the scene: every frame re-records the whole scene, which is
+ *              the steady state of a renderer that keeps no scene between frames. CPU is begin + record + end; GPU is the
+ *              time from the submit (with a fence) to the fence wait returning. The scene has no effects, so it must be one
+ *              draw call, and p95 CPU and p95 GPU at most MS. Prints BUDGET PASS or BUDGET FAIL and makes the exit status 1
+ *              on a FAIL. The 20 warm-up frames are not measured.
  */
 
 #include "base/base.h"
+#include "bench_budget.h"
 #include "gpu/atlas.h"
 #include "gpu/path.h"
 #include "gpu/render.h"
@@ -322,6 +331,8 @@ static void scene_record(embi_frame *f, const scene *s)
     }
 }
 
+static double g_budget_ms; /* --budget: 0 is off */
+
 static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r)
 {
     scene *s = SDL_calloc(1, sizeof *s);
@@ -358,8 +369,11 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r)
     double gpu_worst = 0.0;
     uint32_t draws = 0;
     int status = 0;
+    bb_scn bs;
+    bb_init(&bs, "scene", true);
     for (uint32_t frame = 0; frame < BENCH_WARMUP + BENCH_FRAMES; frame++) {
         SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(dev);
+        embi_gpu_counters_reset();
         const uint64_t t0 = SDL_GetPerformanceCounter();
         embi_frame *f = embi_frame_begin(r, SCENE_W, SCENE_H, 1.0f);
         if (f != nullptr) {
@@ -367,7 +381,13 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r)
             embi_frame_end(f, cmd, stex, true, 0);
         }
         const uint64_t t1 = SDL_GetPerformanceCounter();
-        SDL_SubmitGPUCommandBuffer(cmd);
+        embi_gpu_counters gc;
+        embi_gpu_counters_get(&gc);
+        SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        if (fence != nullptr) {
+            SDL_WaitForGPUFences(dev, true, &fence, 1);
+            SDL_ReleaseGPUFence(dev, fence);
+        }
         SDL_WaitForGPUIdle(dev);
         const uint64_t t2 = SDL_GetPerformanceCounter();
         draws = embi_renderer_last_draw_calls(r);
@@ -380,6 +400,7 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r)
         if (frame >= BENCH_WARMUP) {
             const double cpu = bench_ms(t0, t1);
             const double gpu = bench_ms(t1, t2);
+            bb_add(&bs, false, cpu, gpu, gc.draws, gc.render_passes, gc.copy_passes, false, 0);
             cpu_total += cpu;
             gpu_total += gpu;
             if (cpu > cpu_worst) {
@@ -401,6 +422,10 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r)
                 (unsigned)draws, (unsigned)BENCH_FRAMES, cpu_total / (double)BENCH_FRAMES,
                 cpu_worst, gpu_total / (double)BENCH_FRAMES, gpu_worst);
     }
+    if (status == 0 && !bb_report(&bs, g_budget_ms)) {
+        status = 1;
+    }
+    bb_free(&bs);
     SDL_WaitForGPUIdle(dev);
     SDL_ReleaseGPUTexture(dev, stex);
     scene_destroy(s);
@@ -410,8 +435,16 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r)
 
 /* ------------------------------------------------------------------ main */
 
-int main(void)
+int main(int argc, char **argv)
 {
+    for (int i = 1; i < argc; i++) {
+        if (SDL_strcmp(argv[i], "--budget") == 0 && i + 1 < argc) {
+            g_budget_ms = SDL_atof(argv[++i]);
+        } else {
+            SDL_Log("usage: %s [--budget MS]", argv[0]);
+            return 0;
+        }
+    }
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         SDL_Log("bench_render: SDL_Init failed: %s", SDL_GetError());
         return 0;

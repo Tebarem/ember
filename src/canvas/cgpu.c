@@ -337,7 +337,7 @@ static void clear_tex(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *t, float r, flo
         .load_op = SDL_GPU_LOADOP_CLEAR,
         .store_op = SDL_GPU_STOREOP_STORE,
     };
-    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ci, 1, nullptr);
+    SDL_GPURenderPass *pass = embi_gpu_begin_render_pass(cmd, &ci, 1, nullptr);
     if (pass != nullptr) {
         SDL_EndGPURenderPass(pass);
     }
@@ -377,6 +377,7 @@ static bool upload_pixels(embi_canvas_gpu *g, SDL_GPUCommandBuffer *cmd, SDL_GPU
         SDL_ReleaseGPUTransferBuffer(g->dev, tb);
         return false;
     }
+    embi_gpu_count_upload(bytes);
     for (size_t i = 0; i < (size_t)w * h; i++) {
         uint32_t r = px[4 * i], gg = px[4 * i + 1], b = px[4 * i + 2], a = force_opaque ? 255u : px[4 * i + 3];
         if (a != 255u) {
@@ -390,7 +391,7 @@ static bool upload_pixels(embi_canvas_gpu *g, SDL_GPUCommandBuffer *cmd, SDL_GPU
         dst[4 * i + 3] = (uint8_t)a;
     }
     SDL_UnmapGPUTransferBuffer(g->dev, tb);
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(cmd);
     SDL_GPUTextureTransferInfo src = {.transfer_buffer = tb, .offset = 0, .pixels_per_row = w, .rows_per_layer = h};
     SDL_GPUTextureRegion reg = {.texture = t, .x = x, .y = y, .w = w, .h = h, .d = 1};
     SDL_UploadToGPUTexture(cp, &src, &reg, false);
@@ -515,7 +516,7 @@ static bool run_pass(fl *f, SDL_GPUTexture *out, uint32_t ow, uint32_t oh, bool 
         .load_op = load ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR,
         .store_op = SDL_GPU_STOREOP_STORE,
     };
-    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(f->cmd, &ci, 1, nullptr);
+    SDL_GPURenderPass *pass = embi_gpu_begin_render_pass(f->cmd, &ci, 1, nullptr);
     if (pass == nullptr) {
         return false;
     }
@@ -531,7 +532,7 @@ static bool run_pass(fl *f, SDL_GPUTexture *out, uint32_t ow, uint32_t oh, bool 
     };
     SDL_BindGPUFragmentSamplers(pass, 0, ts, 3);
     SDL_PushGPUFragmentUniformData(f->cmd, 0, u, sizeof *u);
-    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+    embi_gpu_draw(pass, 3, 1, 0, 0);
     SDL_EndGPURenderPass(pass);
     return true;
 }
@@ -878,7 +879,7 @@ static void compose(fl *f, const embi_layer *src, const csnap *sn, double alpha,
     if (!embi_layer_acquire(f->g->pool, cv->w, cv->h, &d)) {
         return;
     }
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(f->cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(f->cmd);
     SDL_GPUTextureLocation sl = {.texture = cv->tex, .x = (Uint32)bb.x0, .y = (Uint32)bb.y0};
     SDL_GPUTextureLocation dl = {.texture = d.tex, .x = (Uint32)bb.x0, .y = (Uint32)bb.y0};
     SDL_CopyGPUTextureToTexture(cp, &sl, &dl, (Uint32)(bb.x1 - bb.x0), (Uint32)(bb.y1 - bb.y0), 1, false);
@@ -1482,7 +1483,7 @@ bool cgpu_read(embi_canvas *cv, int32_t x, int32_t y, uint32_t w, uint32_t h, ui
         }
         return false;
     }
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(cmd);
     SDL_GPUTextureRegion reg = {.texture = cv->tex, .x = (Uint32)x0, .y = (Uint32)y0, .w = rw, .h = rh, .d = 1};
     SDL_GPUTextureTransferInfo info = {.transfer_buffer = tb, .pixels_per_row = rw, .rows_per_layer = rh};
     SDL_DownloadFromGPUTexture(cp, &reg, &info);

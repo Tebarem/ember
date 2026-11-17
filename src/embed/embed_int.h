@@ -175,6 +175,8 @@ bool embi_view_update(emb_view *v);
 void embi_view_layout(emb_view *v);
 /* Updates and draws the damage into the view's texture, recording into cmd. Returns true when the picture changed. */
 bool embi_view_frame(emb_view *v, SDL_GPUCommandBuffer *cmd);
+/* Copies the GPU work counters (gpu/gpu.h) into the view's stats; the windowed frame calls it again after its present blit. */
+void embi_view_stats_gpu(emb_view *v);
 /* Sets the window's size (CSS px, the logical size) and its device size (px), used by the windowed loop. */
 void embi_view_set_window_size(emb_view *v, uint32_t css_w, uint32_t css_h, uint32_t dev_w, uint32_t dev_h);
 /* Records a scroll of the element or the viewport key for its bar. */

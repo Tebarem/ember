@@ -158,6 +158,8 @@ static emb_view_stats view_stats(emb_view *v)
 /* One frame: update, record, submit and wait for the GPU. Returns its wall time in ms and adds its stages to g_stages.
  * The stats hold the times of the last layout, paint and recording, so a stage counts for this frame only when its time
  * changed during the frame (a frame that only scrolls does not lay out, and must not repeat the last layout's time). */
+static bb_scn *g_bb; /* --budget: the scenario timed_frame adds its frames to (nullptr: none) */
+
 static double timed_frame(SDL_GPUDevice *dev, emb_view *v)
 {
     const emb_view_stats b = view_stats(v);
@@ -182,6 +184,9 @@ static double timed_frame(SDL_GPUDevice *dev, emb_view *v)
     g_stages.reused += st.scroll_reused && st.gpu_ms != b.gpu_ms ? 1 : 0;
     g_stages.wall += ms;
     g_stages.n++;
+    if (g_bb != nullptr) {
+        bb_add_view(g_bb, g_last_changed, g_last_gpu_ms, &st);
+    }
     return ms;
 }
 
@@ -490,9 +495,13 @@ static void app_todomvc_frames(SDL_GPUDevice *dev, const app_opts *o, int frames
     if (v != nullptr) {
         int changed = 0, n = frames < APP_MAX_FRAMES ? frames : APP_MAX_FRAMES;
         memset(&g_stages, 0, sizeof g_stages);
+        bb_scn bs;
+        bb_init(&bs, "app-scroll", true);
         for (int f = 0; f < n; f++) {
             emb_view_scroll_by(v, 0.0f, ((f / 16) & 1) ? -40.0f : 40.0f);
+            g_bb = f >= BUDGET_WARMUP_FRAMES ? &bs : nullptr;
             ms[f] = timed_frame(dev, v);
+            g_bb = nullptr;
             emb_view_stats fs;
             memset(&fs, 0, sizeof fs);
             fs.size = sizeof fs;
@@ -506,6 +515,10 @@ static void app_todomvc_frames(SDL_GPUDevice *dev, const app_opts *o, int frames
         char what[96];
         SDL_snprintf(what, sizeof what, "TodoMVC scroll of %d items", o->items);
         print_frames(what, frame_summary(ms, n), changed, "scroll");
+        if (!bb_report(&bs, g_budget_ms)) {
+            g_budget_failed = true;
+        }
+        bb_free(&bs);
         emb_view_destroy(v);
     }
 
@@ -537,6 +550,9 @@ static void app_todomvc_frames(SDL_GPUDevice *dev, const app_opts *o, int frames
          * the ones measured. */
         memset(&g_stages, 0, sizeof g_stages);
         int an = 0, paced = 0;
+        bb_scn ba;
+        bb_init(&ba, "app-toggle-all-animation", true);
+        g_bb = &ba;
         uint64_t ta = SDL_GetPerformanceCounter();
         while (ms_since(ta) < 600.0 && an < APP_MAX_FRAMES) {
             const double slot = (paced + 1) * BUDGET_FRAME_MS;
@@ -557,6 +573,11 @@ static void app_todomvc_frames(SDL_GPUDevice *dev, const app_opts *o, int frames
                 SDL_DelayNS((Uint64)(left * 1e6));
             }
         }
+        g_bb = nullptr;
+        if (!bb_report(&ba, g_budget_ms)) {
+            g_budget_failed = true;
+        }
+        bb_free(&ba);
         const int changed = an;
         const char *done = app_eval(v, "String(document.querySelectorAll('.todo-list li.completed').length)");
         char what[128];

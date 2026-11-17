@@ -731,6 +731,7 @@ static void draw_item(seg *s, const embi_ditem *it, float alpha)
             (void)SDL_sscanf(name, "%p", &key);
             SDL_GPUTexture *ct = embi_canvas_gpu_texture(gx->canvas, key, &cw, &ch);
             if (ct != nullptr) {
+                s->st->effects = true; /* a texture composite: a draw of its own */
                 embi_layer lay = {.tex = ct, .w = cw, .h = ch, .tex_w = cw, .tex_h = ch,
                                   .nearest = (it->flags & EMBI_DF_NEAREST) != 0};
                 const float csrc[4] = {0.0f, 0.0f, (float)cw, (float)ch};
@@ -751,6 +752,7 @@ static void draw_item(seg *s, const embi_ditem *it, float alpha)
             (void)SDL_sscanf(name, "%p", &key);
             SDL_GPUTexture *ft = gx->frame_tex != nullptr ? gx->frame_tex(gx->frame_user, key, &fw, &fh) : nullptr;
             if (ft != nullptr && fw > 0 && fh > 0) {
+                s->st->effects = true;
                 embi_layer lay = {.tex = ft, .w = fw, .h = fh, .tex_w = fw, .tex_h = fh};
                 const float fsrc[4] = {0.0f, 0.0f, (float)fw, (float)fh};
                 /* 1:1 in device pixels: the texture is the frame's viewport at the view's scale, drawn at its own size
@@ -914,6 +916,7 @@ static void render_group(seg *s, uint32_t begin, uint32_t end, float opacity, bo
         }
         embi_vec_push(&s->pending, L);
         s->st->layers++;
+        s->st->effects = true;
     } else {
         embi_layer_release(gx->pool, &L);
     }
@@ -1101,6 +1104,7 @@ static void render_plane(seg *s, uint32_t bi, uint32_t end)
         embi_frame_layer_proj(s->f, &L, src, dst, bit->f[0], hm, frame_clip(s, bit->clip));
         embi_vec_push(&s->pending, L);
         s->st->layers++;
+        s->st->effects = true;
     } else {
         embi_layer_release(gx->pool, &L);
     }
@@ -1483,7 +1487,7 @@ static bool apply_blend(seg *s, uint32_t mode, const irect *lay, const irect *vi
     if (fx == nullptr || !embi_layer_acquire(gx->pool, L->w, L->h, &bk)) {
         return false;
     }
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(s->cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(s->cmd);
     if (cp == nullptr) {
         embi_layer_release(gx->pool, &bk);
         return false;
@@ -1554,7 +1558,7 @@ static bool apply_plus(seg *s, const embi_ditem *b, const irect *lay, const irec
         embi_layer_release(gx->pool, &bk);
         return false;
     }
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(s->cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(s->cmd);
     bool ok = cp != nullptr;
     if (ok) {
         const SDL_GPUTextureLocation from = {
@@ -1566,7 +1570,7 @@ static bool apply_plus(seg *s, const embi_ditem *b, const irect *lay, const irec
     }
     ok = ok && embi_fx_plus(fx, s->cmd, L, &bk, &sum, opacity);
     if (ok) {
-        cp = SDL_BeginGPUCopyPass(s->cmd);
+        cp = embi_gpu_begin_copy_pass(s->cmd);
         ok = cp != nullptr;
         if (ok) {
             const SDL_GPUTextureLocation from = {
@@ -1667,19 +1671,23 @@ static void render_filter_group(seg *s, uint32_t begin, uint32_t end, float opac
     replay_range(&ls, first, end, 1.0f);
     layer_seg_close(&ls);
     s->st->layers++;
+    s->st->effects = true;
 
     bool ok = fx_apply(gx, s->cmd, d, b->aux2, b->aux3, k, &L, false);
     if (ok && cpath != nullptr) {
         ok = apply_clip_path(s, b, cpath, &lay, &L);
         s->st->layers++;
+        s->st->effects = true;
     }
     if (ok && comp && b->colors[2] > 0) {
         ok = apply_masks(s, b, begin, &lay, &L);
         s->st->layers += b->colors[2];
+        s->st->effects = true;
     }
     if (ok && blend == EMBI_BM_PLUS_LIGHTER) {
         ok = apply_plus(s, b, &lay, &vis, opacity, &L);
         s->st->layers += 2;
+        s->st->effects = true;
         seg_begin(s);
         embi_layer_release(gx->pool, &L);
         return;
@@ -1687,6 +1695,7 @@ static void render_filter_group(seg *s, uint32_t begin, uint32_t end, float opac
     if (ok && blend != EMBI_BM_NORMAL) {
         ok = apply_blend(s, blend, &lay, &vis, &L);
         s->st->layers++;
+        s->st->effects = true;
     }
     seg_begin(s);
     if (s->f == nullptr || !ok || L.tex == nullptr) {
@@ -1741,7 +1750,7 @@ static void render_backdrop(seg *s, const embi_ditem *it, float alpha, SDL_GPUTe
         seg_begin(s);
         return;
     }
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(s->cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(s->cmd);
     if (cp != nullptr) {
         const SDL_GPUTextureLocation from = {
             .texture = from_tex, .x = (Uint32)(lay.x0 - from_ox), .y = (Uint32)(lay.y0 - from_oy)};
@@ -1750,6 +1759,7 @@ static void render_backdrop(seg *s, const embi_ditem *it, float alpha, SDL_GPUTe
         SDL_EndGPUCopyPass(cp);
     }
     s->st->layers++;
+    s->st->effects = true;
     bool ok = cp != nullptr && fx_apply(gx, s->cmd, d, it->aux2, it->aux3, k, &L, true);
     seg_begin(s);
     if (s->f == nullptr || !ok || L.tex == nullptr) {
@@ -1888,7 +1898,7 @@ static void canvas_under(seg *s, uint32_t canvas_rgba)
     if (!embi_layer_acquire(gx->pool, s->cw, s->ch, &L)) {
         return;
     }
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(s->cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(s->cmd);
     if (cp != nullptr) {
         const SDL_GPUTextureLocation from = {.texture = s->target};
         const SDL_GPUTextureLocation to = {.texture = L.tex};
@@ -2047,6 +2057,7 @@ bool embi_gfx_blit(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src,
     const float radii[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     embi_frame_layer(f, &L, srcr, dstr, radii, 1.0f, 0, 0);
     embi_frame_end(f, cmd, dst, true, 0);
+    embi_gpu_ctr_.blits++; /* the present copy is a fullscreen draw of the renderer, not SDL_BlitGPUTexture: counted here */
     return true;
 }
 

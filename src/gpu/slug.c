@@ -1,6 +1,7 @@
 #include "gpu/slug.h"
 
 #include "base/base.h"
+#include "gpu/gpu.h"
 
 #include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_log.h>
@@ -746,6 +747,7 @@ bool embi_slug_upload(embi_slug *s, SDL_GPUCommandBuffer *cmd)
                 embi_log_error("slug: SDL_MapGPUTransferBuffer failed: %s", SDL_GetError());
                 break;
             }
+            embi_gpu_count_upload(stage_bytes);
             SDL_memcpy(mapped + tb_base, s->stage.data, stage_bytes);
             SDL_UnmapGPUTransferBuffer(dev, s->tb);
             const uint64_t next = ((uint64_t)tb_base + stage_bytes + 15u) & ~(uint64_t)15u;
@@ -757,7 +759,7 @@ bool embi_slug_upload(embi_slug *s, SDL_GPUCommandBuffer *cmd)
             embi_log_error("slug: injected failure starting the copy pass");
             break;
         }
-        cp = SDL_BeginGPUCopyPass(cmd);
+        cp = embi_gpu_begin_copy_pass(cmd);
         if (cp == nullptr) {
             embi_log_error("slug: SDL_BeginGPUCopyPass failed: %s", SDL_GetError());
             break;

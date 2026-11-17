@@ -1,6 +1,7 @@
 #include "gpu/atlas.h"
 
 #include "base/base.h"
+#include "gpu/gpu.h"
 
 #include <SDL3/SDL_stdinc.h>
 
@@ -123,7 +124,7 @@ bool embi_atlas_flush(embi_atlas *a, SDL_GPUCommandBuffer *cmd)
     if (cmd == nullptr || a->array == nullptr) {
         return false;
     }
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(cmd);
     if (cp == nullptr) {
         embi_log_error("atlas: cannot start the growth copy: %s", SDL_GetError());
         return false;
@@ -371,6 +372,8 @@ bool embi_atlas_upload(embi_atlas *a, const embi_atlas_region *r, const uint8_t 
         return false;
     }
 
+    embi_gpu_count_upload(bytes);
+
     /* Premultiply while copying. The border rows and columns repeat the nearest image texel. */
     for (uint32_t y = 0; y < sh; y++) {
         const uint32_t sy = (y == 0) ? 0u : (y > h ? h - 1u : y - 1u);
@@ -389,7 +392,7 @@ bool embi_atlas_upload(embi_atlas *a, const embi_atlas_region *r, const uint8_t 
     }
     SDL_UnmapGPUTransferBuffer(a->dev, tb);
 
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(cmd);
     if (cp == nullptr) {
         embi_log_error("atlas: SDL_BeginGPUCopyPass failed: %s", SDL_GetError());
         SDL_ReleaseGPUTransferBuffer(a->dev, tb);

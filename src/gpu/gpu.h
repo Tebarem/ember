@@ -41,3 +41,59 @@ void embi_gpu_blob_close(embi_gpu_blob_view *v);
 [[nodiscard]] SDL_GPUGraphicsPipeline *embi_gpu_make_graphics(embi_gpu *g,
                                                               const embi_shader_program *p,
                                                               SDL_GPUTextureFormat color_format);
+
+/* Counters of the GPU work recorded since the last reset: one per pass opened, draw issued, blit made and byte staged
+ * for upload. They exist so the benches and emb_view_stats can say what a frame cost besides time (a frame without
+ * effects should be one draw). Recording is single-threaded per device, so these are plain process globals: two devices
+ * recording at once would mix their counts. A view resets them at the start of its frame and reads them at the end. */
+typedef struct embi_gpu_counters {
+    uint32_t render_passes;
+    uint32_t copy_passes;
+    uint32_t compute_passes;
+    uint32_t draws;
+    uint32_t blits;
+    uint64_t upload_bytes; /* written into transfer buffers for upload */
+} embi_gpu_counters;
+
+extern embi_gpu_counters embi_gpu_ctr_;
+
+void embi_gpu_counters_reset(void);
+void embi_gpu_counters_get(embi_gpu_counters *out);
+
+/* Wrappers that count at the call site: a pass is counted only when SDL gave one. */
+static inline SDL_GPURenderPass *embi_gpu_begin_render_pass(SDL_GPUCommandBuffer *cmd,
+                                                            const SDL_GPUColorTargetInfo *ct, Uint32 n,
+                                                            const SDL_GPUDepthStencilTargetInfo *ds)
+{
+    SDL_GPURenderPass *p = SDL_BeginGPURenderPass(cmd, ct, n, ds);
+    embi_gpu_ctr_.render_passes += p != nullptr;
+    return p;
+}
+static inline SDL_GPUCopyPass *embi_gpu_begin_copy_pass(SDL_GPUCommandBuffer *cmd)
+{
+    SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(cmd);
+    embi_gpu_ctr_.copy_passes += p != nullptr;
+    return p;
+}
+static inline SDL_GPUComputePass *embi_gpu_begin_compute_pass(SDL_GPUCommandBuffer *cmd,
+                                                              const SDL_GPUStorageTextureReadWriteBinding *tb, Uint32 nt,
+                                                              const SDL_GPUStorageBufferReadWriteBinding *bb, Uint32 nb)
+{
+    SDL_GPUComputePass *p = SDL_BeginGPUComputePass(cmd, tb, nt, bb, nb);
+    embi_gpu_ctr_.compute_passes += p != nullptr;
+    return p;
+}
+static inline void embi_gpu_draw(SDL_GPURenderPass *pass, Uint32 nverts, Uint32 ninst, Uint32 first_v, Uint32 first_i)
+{
+    SDL_DrawGPUPrimitives(pass, nverts, ninst, first_v, first_i);
+    embi_gpu_ctr_.draws++;
+}
+static inline void embi_gpu_blit(SDL_GPUCommandBuffer *cmd, const SDL_GPUBlitInfo *info)
+{
+    SDL_BlitGPUTexture(cmd, info);
+    embi_gpu_ctr_.blits++;
+}
+static inline void embi_gpu_count_upload(size_t bytes)
+{
+    embi_gpu_ctr_.upload_bytes += bytes;
+}

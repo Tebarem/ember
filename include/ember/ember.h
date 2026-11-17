@@ -249,7 +249,7 @@ typedef struct emb_view_stats {
     double upload_ms;            /* the image uploads of the last frame: a part of gpu_ms (glyph uploads are not timed apart) */
     double submit_ms;            /* the last queue submit made by the view (windowed mode only) */
     double paint_ms;             /* style, layout and display list of the last update */
-    double gpu_ms;               /* the recording of the last frame: passes, draws and uploads (upload_ms is inside it) */
+    double gpu_ms;               /* the CPU time spent recording the last frame (passes, draws, uploads); kept for compatibility, use record_ms */
     uint32_t items;              /* display list items of the last paint */
     uint32_t layers;             /* intermediate layers the last frame drew */
     uint32_t draw_calls;         /* draw calls of the last frame */
@@ -268,6 +268,17 @@ typedef struct emb_view_stats {
     double script_realm_ms;
     double script_compile_ms;
     double script_run_ms;
+    /* GR0: what the last frame cost, counted by the GPU layer. Appended: a caller with an older size sees none of it. */
+    double record_ms;            /* the CPU time spent recording the last frame: the same value as gpu_ms */
+    uint32_t render_passes;      /* render passes the last frame opened (iframes, canvas flushes and fx passes included) */
+    uint32_t copy_passes;        /* copy passes (uploads, layer copies, atlas and glyph buffer growth) */
+    uint32_t compute_passes;     /* compute passes */
+    uint32_t gpu_draws;          /* every draw call of the last frame; draw_calls counts only the display list's own */
+    uint32_t blits;              /* presents and texture blits of the last frame (the windowed copy to the swapchain) */
+    uint64_t upload_bytes;       /* bytes written into transfer buffers for upload */
+    bool effects;                /* the last frame drew a layer, filter, mask, backdrop, plane, or a canvas or iframe texture */
+    double frame_cpu_ms;         /* the whole frame on the CPU, from entry of emb_view_render (or the windowed frame) to return:
+                                  * update, paint, damage and recording */
 } emb_view_stats;
 
 /* Creates a view that uses the runtime rt, which must outlive it. Returns nullptr on failure (logged).

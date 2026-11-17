@@ -3,13 +3,17 @@
  * PASS or FAIL lines. It is a report: the exit status is 0 whatever the numbers are, except for the baseline gate of --app
  * (W8b, below).
  *
- *   bench_view [--page PATH | --app DIST ...] [--lib-bytes N] [--frames N] [--runs N] [--system-fonts]
+ *   bench_view [--page PATH | --app DIST ...] [--lib-bytes N] [--frames N] [--runs N] [--system-fonts] [--budget MS]
  *
  * --page PATH     the page to measure (default tests/pages/static-todomvc.html, relative to the working directory); when it
  *                 cannot be loaded the synthetic page of 300 rows is measured instead, and the output says so
  * --lib-bytes N   the size of the stripped libember in bytes (CI passes it), checked against the 3.2 MB budget (MiB; the size configuration)
  * --frames N      scroll frames measured (default 120)
  * --runs N        first-paint runs; the best is reported (default 5)
+ * --budget MS     the steady-state budget of bench_budget.h on the scroll frames of the page (and with --app --todomvc, on the
+ *                 scroll of the list and the frames of the toggle-all animation): p95 CPU (emb_view_stats.frame_cpu_ms) and p95
+ *                 GPU (submit to fence wait) at most MS, one draw for a frame without effects; prints BUDGET PASS or BUDGET FAIL
+ *                 and makes the exit status 1 on a FAIL. The first 30 frames of a scroll are warm-up.
  * --system-fonts  the runtimes index and use the machine's fonts (default off, so the numbers do not depend on them)
  * --app DIST      measure a built app (tests/apps/<name>/dist) served from app://local/ instead of a page: first paint and
  *                 first content by stage, heap and idle RSS per view, and with --todomvc KEY the scroll of --items N todos
@@ -38,6 +42,7 @@
 #include <ember/ember.h>
 
 #include "base/base.h"
+#include "bench_budget.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -50,6 +55,7 @@
 #define BUDGET_FRAME_MS (1000.0 / 60.0)
 #define BUDGET_LIB_BYTES (3.2 * 1024.0 * 1024.0)
 #define BUDGET_HEAP_BYTES (15.0 * 1024.0 * 1024.0)
+#define BUDGET_WARMUP_FRAMES 30 /* frames of a scroll skipped by --budget */
 #define BENCH_DEFAULT_PAGE "tests/pages/static-todomvc.html"
 
 /* A page of 300 rows of boxes and text, taller than the viewport, so the scroll does work. Used when the page file is
@@ -134,6 +140,13 @@ static void allow_page_dir(emb_runtime *rt, const char *page)
     emb_runtime_allow_path(rt, dir);
 }
 
+static double g_budget_ms; /* --budget: 0 is off */
+static bool g_budget_failed;
+/* Set by render_and_wait: the GPU time of the frame (submit to the fence wait returning; -1 when none) and the answer of
+ * emb_view_render. */
+static double g_last_gpu_ms = -1.0;
+static bool g_last_changed;
+
 /* Records the frame, submits it and returns the host's submit time in ms; the wait for the GPU is not part of it.
  * *end receives the performance counter right after the submit returned (nullptr: not wanted). */
 static double render_and_wait(SDL_GPUDevice *dev, emb_view *v, uint64_t *end)
@@ -146,7 +159,8 @@ static double render_and_wait(SDL_GPUDevice *dev, emb_view *v, uint64_t *end)
         }
         return 0.0;
     }
-    emb_view_render(v, cmd);
+    g_last_changed = emb_view_render(v, cmd);
+    g_last_gpu_ms = -1.0;
     uint64_t t0 = SDL_GetPerformanceCounter();
     SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
     uint64_t t1 = SDL_GetPerformanceCounter();
@@ -156,6 +170,7 @@ static double render_and_wait(SDL_GPUDevice *dev, emb_view *v, uint64_t *end)
     double submit = (double)(t1 - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
     if (f != nullptr) {
         SDL_WaitForGPUFences(dev, true, &f, 1);
+        g_last_gpu_ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
         SDL_ReleaseGPUFence(dev, f);
     }
     return submit;
@@ -211,12 +226,14 @@ int main(int argc, char **argv)
             page_path = argv[++i];
         } else if (strcmp(argv[i], "--system-fonts") == 0) {
             system_fonts = true;
+        } else if (strcmp(argv[i], "--budget") == 0 && i + 1 < argc) {
+            g_budget_ms = atof(argv[++i]);
         } else {
             fprintf(stderr,
                     "usage: %s [--page PATH | --app DIST [--ready SEL] [--todomvc KEY] [--items N] [--toggle-items N]\n"
                     "          [--toggle-repeat N] [--extra-views N]]\n"
                     "          [--lib-bytes N] [--frames N] [--runs N] [--system-fonts] [--metrics FILE]\n"
-                    "          [--baseline FILE --key KEY]\n",
+                    "          [--baseline FILE --key KEY] [--budget MS]\n",
                     argv[0]);
             return 0;
         }
@@ -267,7 +284,8 @@ int main(int argc, char **argv)
             metrics_write(metrics_path, key);
         }
         /* The gate: a deterministic metric (library size, heap per view) more than 5% over the baseline fails. */
-        return baseline_path != nullptr && baseline_gate(baseline_path, key) > 0 ? 1 : 0;
+        const int gate = baseline_path != nullptr && baseline_gate(baseline_path, key) > 0 ? 1 : 0;
+        return gate || g_budget_failed ? 1 : 0;
     }
 
     /* The page: the snapshot, or the synthetic page when the file is missing. */
@@ -394,6 +412,8 @@ int main(int argc, char **argv)
         if (loaded) {
             render_and_wait(dev, v, nullptr);
             uint32_t changed = 0;
+            bb_scn bs;
+            bb_init(&bs, "page-scroll", true);
             uint64_t t0 = SDL_GetPerformanceCounter();
             for (int f = 0; f < frames; f++) {
                 /* Down for 8 frames, then up for 8: the page is short, so it turns at both ends and every frame moves. */
@@ -406,7 +426,14 @@ int main(int argc, char **argv)
                 if (fs.damage_area > 0) {
                     changed++;
                 }
+                if (f >= BUDGET_WARMUP_FRAMES) {
+                    bb_add_view(&bs, g_last_changed, g_last_gpu_ms, &fs);
+                }
             }
+            if (!bb_report(&bs, g_budget_ms)) {
+                g_budget_failed = true;
+            }
+            bb_free(&bs);
             double frame_avg = ms_since(t0) / (double)frames;
             if (changed == 0) {
                 printf("NOT MEASURED scroll frame: the page does not scroll in this viewport (no frame changed)\n");
@@ -449,5 +476,5 @@ int main(int argc, char **argv)
     SDL_free(page); /* the file's bytes, or the synthetic page */
     SDL_DestroyGPUDevice(dev);
     SDL_Quit();
-    return 0;
+    return g_budget_failed ? 1 : 0;
 }

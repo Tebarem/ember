@@ -2,12 +2,15 @@
  * bench_anim (W6e): the frame cost of a page that animates, against the 60 fps budget. It prints PASS or
  * FAIL lines; the exit status is 0 whatever the numbers are (CI prints them) unless --strict is given.
  *
- *   bench_anim [--frames N] [--pages DIR] [--system-fonts] [--strict]
+ *   bench_anim [--frames N] [--pages DIR] [--system-fonts] [--strict] [--budget MS]
  *
  * --frames N      frames measured per scenario (default 360, six seconds of the fake frame clock)
  * --pages DIR     the directory with anim-60fps.html and static-todomvc.html (default tests/pages)
  * --system-fonts  the runtime indexes and uses the machine's fonts (default off, so the numbers do not depend on them)
  * --strict        exit 1 when a line is FAIL
+ * --budget MS     the steady-state budget of tools/bench/bench_budget.h: after the warm-up, p95 CPU (emb_view_stats.frame_cpu_ms)
+ *                 and p95 GPU (submit to fence wait, one frame in flight) at most MS, and one draw for a frame without effects;
+ *                 prints BUDGET PASS or BUDGET FAIL per scenario and exits 1 when one failed
  *
  * Scenarios (each a fresh runtime and view, the document's scripts run for real):
  *   anim-60fps     tests/pages/anim-60fps.html: 200 items with transform and opacity transitions that a script flips every
@@ -33,6 +36,7 @@
 #include <ember/ember.h>
 
 #include "base/base.h"
+#include "bench_budget.h"
 #include "base/clock.h"
 #include "embed/doc.h"
 #include "embed/embed_int.h"
@@ -164,20 +168,28 @@ static double eval_num(emb_view *v, const char *expr)
     return SDL_atof(res);
 }
 
-/* One frame: the clock moves a frame, the view renders and the command buffer is submitted. Returns the host time in ms. */
-static double run_frame(SDL_GPUDevice *dev, emb_view *v)
+static double g_budget_ms;    /* --budget: 0 is off */
+static bool g_budget_failed;
+
+/* One frame: the clock moves a frame, the view renders and the command buffer is submitted. Returns the host time in ms.
+ * *gpu_ms gets the time from the submit to the fence wait returning (-1 when none); *changed the answer of the render. */
+static double run_frame(SDL_GPUDevice *dev, emb_view *v, double *gpu_ms, bool *changed)
 {
+    *gpu_ms = -1.0;
+    *changed = false;
     embi_clock_advance_fake(FRAME_NS);
     uint64_t t0 = SDL_GetPerformanceCounter();
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(dev);
     if (cmd == nullptr) {
         return 0.0;
     }
-    emb_view_render(v, cmd);
+    *changed = emb_view_render(v, cmd);
+    uint64_t ts = SDL_GetPerformanceCounter();
     SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
     uint64_t t1 = SDL_GetPerformanceCounter();
     if (f != nullptr) {
         SDL_WaitForGPUFences(dev, true, &f, 1);
+        *gpu_ms = ms_between(ts, SDL_GetPerformanceCounter());
         SDL_ReleaseGPUFence(dev, f);
     }
     return ms_between(t0, t1);
@@ -230,9 +242,13 @@ static int scenario(SDL_GPUDevice *dev, const char *name, const char *html, size
         embi_clock_set_fake(false, 0);
         return 1;
     }
+    double gms = 0.0;
+    bool chg = false;
     for (int i = 0; i < WARMUP_FRAMES; i++) {
-        run_frame(dev, v);
+        run_frame(dev, v, &gms, &chg);
     }
+    bb_scn bs;
+    bb_init(&bs, name, true);
 
     static totals t; /* large: kept off the stack */
     memset(&t, 0, sizeof t);
@@ -250,12 +266,13 @@ static int scenario(SDL_GPUDevice *dev, const char *name, const char *html, size
     uint64_t prev_total = rs0.total_restyled;
     uint64_t prev_surgery = li0.n_surgery, prev_full = li0.n_full, prev_paint = li0.n_paint;
     for (int i = 0; i < frames; i++) {
-        double ms = run_frame(dev, v);
+        double ms = run_frame(dev, v, &gms, &chg);
         t.ft[t.frames++] = ms;
         emb_view_stats st;
         memset(&st, 0, sizeof st);
         st.size = sizeof st;
         emb_view_stats_get(v, &st);
+        bb_add_view(&bs, chg, gms, &st);
         embi_style_restyle_stats_get(se, dom, &rs);
         embi_layout_incr_stats_get(le, dom, &li);
         uint32_t restyled = (uint32_t)(rs.total_restyled - prev_total);
@@ -346,6 +363,11 @@ static int scenario(SDL_GPUDevice *dev, const char *name, const char *html, size
     printf("%s %s: the page animates (%u of %u frames changed the picture)\n", animated ? "PASS" : "FAIL", name, t.changed_frames,
            t.frames);
     fails += !animated;
+    if (!bb_report(&bs, g_budget_ms)) {
+        fails++;
+        g_budget_failed = true;
+    }
+    bb_free(&bs);
     printf("\n");
 
     emb_view_destroy(v);
@@ -366,10 +388,12 @@ int main(int argc, char **argv)
             dir = argv[++i];
         } else if (strcmp(argv[i], "--system-fonts") == 0) {
             system_fonts = true;
+        } else if (strcmp(argv[i], "--budget") == 0 && i + 1 < argc) {
+            g_budget_ms = atof(argv[++i]);
         } else if (strcmp(argv[i], "--strict") == 0) {
             strict = true;
         } else {
-            fprintf(stderr, "usage: %s [--frames N] [--pages DIR] [--system-fonts] [--strict]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--frames N] [--pages DIR] [--system-fonts] [--strict] [--budget MS]\n", argv[0]);
             return 0;
         }
     }
@@ -422,5 +446,5 @@ int main(int argc, char **argv)
     printf("bench_anim: %d line(s) FAIL\n", fails);
     SDL_DestroyGPUDevice(dev);
     SDL_Quit();
-    return strict && fails > 0 ? 1 : 0;
+    return (strict && fails > 0) || g_budget_failed ? 1 : 0;
 }

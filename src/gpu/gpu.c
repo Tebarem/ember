@@ -1,6 +1,7 @@
 #include "gpu/gpu.h"
 
 #include <SDL3/SDL_log.h>
+#include <string.h>
 
 #include "base/base.h"
 
@@ -10,6 +11,18 @@
 
 static_assert((EMBI_SHADER_FMT_SPIRV | EMBI_SHADER_FMT_DXIL | EMBI_SHADER_FMT_MSL) != 0,
               "EMBER_SHADER_FORMATS built no shader format at all");
+
+embi_gpu_counters embi_gpu_ctr_;
+
+void embi_gpu_counters_reset(void)
+{
+    memset(&embi_gpu_ctr_, 0, sizeof embi_gpu_ctr_);
+}
+
+void embi_gpu_counters_get(embi_gpu_counters *out)
+{
+    *out = embi_gpu_ctr_;
+}
 
 struct embi_gpu {
     SDL_GPUDevice *device;

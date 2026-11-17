@@ -6,8 +6,8 @@
  * window.falcon.onMessage) one at a time; after each, the view renders until it is idle (the page handles a message in a
  * setTimeout(0) task and re-renders its panels, reading layout in between: those reads force synchronous layouts).
  *
- *   bench_editor [--bundle DIR] [--messages FILE] [--rounds N] [--in-flight N] [--gpu-load N] [--drag N] [--system-fonts]
- *                [--quiet] [--verbose]
+ *   bench_editor [--bundle DIR] [--messages FILE] [--rounds N] [--in-flight N] [--gpu-load N] [--hover N] [--caret N]
+ *                [--scroll N] [--drag N] [--budget MS] [--system-fonts] [--quiet] [--verbose]
  *
  * --bundle DIR     the editor bundle (index.html and its scripts and styles; default ../falcon-editor-bundle)
  * --messages FILE  the messages (default ../editor_edit_messages.jsonl)
@@ -19,6 +19,19 @@
  *                  mousemove) over N moves of 3 px, one frame after each, as a host that sends one merged move per update:
  *                  the cost of each move (the hit test, the page's handlers, the layouts they force) and of each frame
  *                  (its style, layout and display list, the observers' layouts), averaged over the moves after the first
+ * --hover N        after the messages: N mouse moves in a sweep along a line through the toolbar buttons, the tabs and the rows of
+ *                   the hierarchy (the rules of editor.css that have a :hover), one move and one frame at a time
+ * --caret N         after the messages: focuses the hierarchy's search field and renders N frames paced at 60 Hz. The caret
+ *                   blinks on the real clock (SDL_GetTicks, every 500 ms), not the fake one, so the frames are paced in real
+ *                   time and most of them are idle (counted apart); N 240 is four seconds
+ * --scroll N        after the messages: N wheel events of 40 px over the first scrollable panel (the hierarchy, the inspector
+ *                   or the asset list), one per frame, down for 16 and up for 16 so every one moves
+ * --budget MS       the steady-state budget of bench_budget.h on --hover, --caret, --scroll and --drag: p95 CPU
+ *                   (emb_view_stats.frame_cpu_ms) and p95 GPU (submit to fence wait; n/a with --in-flight) at most MS, and
+ *                   one draw call for a frame without effects. Each of them first runs 30 moves, wheel events or frames that
+ *                   are not measured. Prints BUDGET PASS or BUDGET FAIL per scenario; the exit status is 1 on a FAIL. Without
+ *                   --budget the same scenarios print their numbers only. The cost of the input call (hit test, handlers) is
+ *                   printed apart, as "input dispatch"
  * --system-fonts   the runtime indexes and uses the machine's fonts (default off, so the numbers do not depend on them)
  * --quiet          only the summary lines
  * --verbose        the view's stats of each message's last frame
@@ -35,6 +48,7 @@
 #include <ember/ember_script.h>
 
 #include "base/base.h"
+#include "bench_budget.h"
 #include "embed/doc.h"
 #include "embed/embed_int.h"
 #include "embed/script_int.h"
@@ -119,6 +133,13 @@ static SDL_GPUTexture *g_load_src, *g_load_dst;
 /* The recording times of a message's frames (emb_view_stats.gpu_ms): their sum and the largest. */
 static double g_gpu_sum, g_gpu_max;
 
+/* --budget: the scenario frame() adds its frames to (nullptr: none), and the GPU time of the last frame (submit to the fence
+ * wait returning; -1 when not measured: frames in flight). */
+static double g_budget_ms;
+static bool g_budget_failed;
+static bb_scn *g_bb;
+static double g_last_gpu_ms = -1.0;
+
 static void wait_oldest(SDL_GPUDevice *dev)
 {
     SDL_WaitForGPUFences(dev, true, &g_fences[0], 1);
@@ -170,12 +191,14 @@ static void gpu_load(SDL_GPUDevice *dev)
 static bool frame(SDL_GPUDevice *dev, emb_view *v, uint64_t *ticks)
 {
     gpu_load(dev);
+    g_last_gpu_ms = -1.0;
     uint64_t t0 = SDL_GetPerformanceCounter();
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(dev);
     if (cmd == nullptr) {
         return false;
     }
     bool changed = emb_view_render(v, cmd);
+    const uint64_t ts = SDL_GetPerformanceCounter();
     SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
     *ticks += SDL_GetPerformanceCounter() - t0;
     emb_view_stats vs;
@@ -189,6 +212,12 @@ static bool frame(SDL_GPUDevice *dev, emb_view *v, uint64_t *ticks)
         while (g_nfences > g_in_flight) {
             wait_oldest(dev);
         }
+        if (g_in_flight == 0) {
+            g_last_gpu_ms = ticks_ms(SDL_GetPerformanceCounter() - ts);
+        }
+    }
+    if (g_bb != nullptr) {
+        bb_add_view(g_bb, changed, g_last_gpu_ms, &vs);
     }
     return changed;
 }
@@ -234,6 +263,212 @@ static tally *tally_for(tally *t, uint32_t *nt, const char *type)
     return x;
 }
 
+/* ---- the steady-state scenarios (--hover, --caret, --scroll, --drag): see bench_budget.h ---- */
+
+#define SCN_WARM 30      /* steps run and not measured before each scenario's measured ones */
+#define SCN_MAX 8192
+
+/* The cost of each measured input call (the hit test, the page's handlers, the layouts they force), ms. */
+static double g_ev_ms[SCN_MAX];
+static size_t g_ev_n;
+
+static void scn_begin(bb_scn *bs, const char *name)
+{
+    bb_init(bs, name, g_in_flight == 0);
+    g_ev_n = 0;
+    g_bb = nullptr;
+}
+
+static void scn_event(double ms)
+{
+    if (g_ev_n < SCN_MAX) {
+        g_ev_ms[g_ev_n++] = ms;
+    }
+}
+
+/* Ends a scenario: the input calls' time, then the budget verdict. */
+static void scn_end(bb_scn *bs)
+{
+    g_bb = nullptr;
+    if (g_ev_n > 0) {
+        printf("budget %s: input dispatch (not in the frame CPU) p50/p95/max %.3f / %.3f / %.3f ms over %zu calls\n", bs->name,
+               bb_quant(g_ev_ms, g_ev_n, 0.50), bb_quant(g_ev_ms, g_ev_n, 0.95), bb_quant(g_ev_ms, g_ev_n, 1.0), g_ev_n);
+    }
+    if (!bb_report(bs, g_budget_ms)) {
+        g_budget_failed = true;
+    }
+    bb_free(bs);
+}
+
+typedef struct str_out {
+    char *dst;
+    size_t cap;
+} str_out;
+
+static void eval_cb(void *user, bool ok, const char *text, size_t len)
+{
+    str_out *o = user;
+    size_t n = ok && len < o->cap ? len : 0;
+    memcpy(o->dst, text, n);
+    o->dst[n] = '\0';
+}
+
+/* Runs js in the page and returns its result as a string in buf ("" on failure). */
+static const char *eval_str(emb_view *v, const char *js, char *buf, size_t cap)
+{
+    str_out o = {buf, cap};
+    buf[0] = '\0';
+    (void)embi_script_eval(embi_doc_script(v->doc), js, SDL_strlen(js), eval_cb, &o);
+    return buf;
+}
+
+/* The centre (CSS px) of the element matching sel, or false. */
+static bool center_of(emb_view *v, const char *sel, float *x, float *y)
+{
+    char js[512], buf[64];
+    SDL_snprintf(js, sizeof js,
+                 "(function(){var e=document.querySelector('%s');if(!e)return '';var r=e.getBoundingClientRect();"
+                 "return (r.left+r.width/2)+','+(r.top+r.height/2)})()",
+                 sel);
+    return SDL_sscanf(eval_str(v, js, buf, sizeof buf), "%f,%f", x, y) == 2;
+}
+
+/* --hover N: a sweep along a polyline through the centres of the toolbar buttons, the tabs and the hierarchy's rows, N moves
+ * (after SCN_WARM unmeasured ones) spread evenly along it, one frame after each. */
+static void hover_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, int n)
+{
+    static const char js[] =
+        "(function(){var sel=['.menubar > button','.transport button','#scene-toolbar .tbtn','#dock-hierarchy .tbtn',"
+        "'#dock-scene .tabs .tab','#dock-bottom .tabs .tab','#tree .row','.window-buttons button'];var out=[];"
+        "sel.forEach(function(s){var q=document.querySelectorAll(s);for(var i=0;i<q.length&&i<10;i++){"
+        "var r=q[i].getBoundingClientRect();if(r.width>0&&r.height>0&&r.left>=0&&r.top>=0)"
+        "out.push((r.left+r.width/2)+','+(r.top+r.height/2))}});return out.join(';')})()";
+    static char buf[8192];
+    float px[128], py[128];
+    int np = 0;
+    for (const char *p = eval_str(v, js, buf, sizeof buf); *p != '\0' && np < 128;) {
+        float a, b;
+        if (SDL_sscanf(p, "%f,%f", &a, &b) != 2) {
+            break;
+        }
+        px[np] = a;
+        py[np] = b;
+        np++;
+        p = SDL_strchr(p, ';');
+        if (p == nullptr) {
+            break;
+        }
+        p++;
+    }
+    if (np < 2) {
+        printf("\nhover: no hover targets found in the page\n");
+        return;
+    }
+    float len = 0.0f, seg[128];
+    seg[0] = 0.0f;
+    for (int i = 1; i < np; i++) {
+        seg[i] = SDL_sqrtf((px[i] - px[i - 1]) * (px[i] - px[i - 1]) + (py[i] - py[i - 1]) * (py[i] - py[i - 1]));
+        len += seg[i];
+    }
+    const int total = SDL_min(n + SCN_WARM, SCN_MAX);
+    uint64_t t = 0;
+    bb_scn bs;
+    scn_begin(&bs, "hover");
+    emb_view_mouse_move(v, px[0], py[0], 0);
+    (void)run_until_idle(dev, v, le, &t);
+    for (int i = 0; i < total; i++) {
+        float d = len * (float)i / (float)(total - 1), x = px[np - 1], y = py[np - 1];
+        for (int k = 1; k < np; k++) {
+            if (d <= seg[k] || k == np - 1) {
+                const float f = seg[k] > 0.0f ? SDL_min(d / seg[k], 1.0f) : 1.0f;
+                x = px[k - 1] + (px[k] - px[k - 1]) * f;
+                y = py[k - 1] + (py[k] - py[k - 1]) * f;
+                break;
+            }
+            d -= seg[k];
+        }
+        const uint64_t m0 = SDL_GetPerformanceCounter();
+        emb_view_mouse_move(v, x, y, 0);
+        const double ev = ticks_ms(SDL_GetPerformanceCounter() - m0);
+        g_bb = i >= SCN_WARM ? &bs : nullptr;
+        (void)frame(dev, v, &t);
+        if (i >= SCN_WARM) {
+            scn_event(ev);
+        }
+    }
+    printf("\nhover: %d moves along %d targets (%.0f px)\n", total - SCN_WARM, np, (double)len);
+    scn_end(&bs);
+    emb_view_mouse_leave(v);
+    (void)run_until_idle(dev, v, le, &t);
+}
+
+/* --caret N: the hierarchy's search field has the focus; N frames paced at 60 Hz of the real clock (the caret blinks on it). */
+static void caret_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, int n)
+{
+    float x = 0, y = 0;
+    if (!center_of(v, "#hier-search", &x, &y)) {
+        printf("\ncaret: no #hier-search in the page\n");
+        return;
+    }
+    uint64_t t = 0;
+    emb_view_focus(v, true);
+    emb_view_mouse_move(v, x, y, 0);
+    emb_view_mouse_button(v, x, y, EMB_BUTTON_PRIMARY, true, 0);
+    emb_view_mouse_button(v, x, y, EMB_BUTTON_PRIMARY, false, 0);
+    (void)run_until_idle(dev, v, le, &t);
+    const int total = SDL_min(n + SCN_WARM, SCN_MAX);
+    bb_scn bs;
+    scn_begin(&bs, "caret");
+    const double period = 1000.0 / 60.0;
+    const uint64_t start = SDL_GetPerformanceCounter();
+    for (int i = 0; i < total; i++) {
+        g_bb = i >= SCN_WARM ? &bs : nullptr;
+        (void)frame(dev, v, &t);
+        const double left = period * (double)(i + 1) - ticks_ms(SDL_GetPerformanceCounter() - start);
+        if (left > 0.0) {
+            SDL_DelayNS((Uint64)(left * 1e6));
+        }
+    }
+    printf("\ncaret: %d frames paced at 60 Hz in the focused search field\n", total - SCN_WARM);
+    scn_end(&bs);
+}
+
+/* --scroll N: wheel events of 40 px over the first scrollable panel, one per frame, 16 down then 16 up. */
+static void scroll_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, int n)
+{
+    static const char js[] =
+        "(function(){var s=['#tree','.inspector','.as-content'];for(var i=0;i<s.length;i++){var e=document.querySelector(s[i]);"
+        "if(e&&e.scrollHeight>e.clientHeight+80){var r=e.getBoundingClientRect();"
+        "return (r.left+r.width/2)+','+(r.top+r.height/2)+','+s[i]}}return ''})()";
+    char buf[128];
+    float x = 0, y = 0;
+    const char *r = eval_str(v, js, buf, sizeof buf);
+    if (SDL_sscanf(r, "%f,%f", &x, &y) != 2) {
+        printf("\nscroll: no scrollable panel found in the page\n");
+        return;
+    }
+    const char *name = SDL_strrchr(r, ',') != nullptr ? SDL_strrchr(r, ',') + 1 : "?";
+    uint64_t t = 0;
+    emb_view_mouse_move(v, x, y, 0);
+    (void)run_until_idle(dev, v, le, &t);
+    const int total = SDL_min(n + SCN_WARM, SCN_MAX);
+    bb_scn bs;
+    scn_begin(&bs, "scroll");
+    for (int i = 0; i < total; i++) {
+        const uint64_t m0 = SDL_GetPerformanceCounter();
+        emb_view_wheel(v, x, y, 0.0f, ((i / 16) & 1) ? -40.0f : 40.0f);
+        const double ev = ticks_ms(SDL_GetPerformanceCounter() - m0);
+        g_bb = i >= SCN_WARM ? &bs : nullptr;
+        (void)frame(dev, v, &t);
+        if (i >= SCN_WARM) {
+            scn_event(ev);
+        }
+    }
+    printf("\nscroll: %d wheel events of 40 px over %s\n", total - SCN_WARM, name);
+    scn_end(&bs);
+    (void)run_until_idle(dev, v, le, &t);
+}
+
 /* --drag: the per-update cost of dragging the left splitter. Each update is one mousemove (the host merged the moves of its
  * frame) and one frame. Printed per move with --verbose; the averages skip the first move (the press's styles). */
 static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, int n, bool verbose)
@@ -244,6 +479,8 @@ static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, 
     (void)run_until_idle(dev, v, le, &t);
     emb_view_mouse_button(v, x0, y, EMB_BUTTON_PRIMARY, true, 0);
     (void)run_until_idle(dev, v, le, &t);
+    bb_scn bs;
+    scn_begin(&bs, "drag");
     double sum_move = 0, sum_frame = 0, max_move = 0, max_frame = 0, sum_mlay = 0, sum_flay = 0;
     double sum_sty = 0, sum_lay = 0, sum_dl = 0, sum_paint = 0;
     uint64_t mcalls = 0, fcalls = 0, mboxes = 0, fboxes = 0, kinds[EMBI_LAYOUT_PROF_KINDS] = {0};
@@ -251,8 +488,9 @@ static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, 
         printf("%4s %8s %5s %8s %7s %8s %5s %8s %7s %7s %7s %7s %7s\n", "move", "move_ms", "lays", "lay_ms", "boxes",
                "frame_ms", "lays", "lay_ms", "boxes", "sty_ms", "lo_ms", "dl_ms", "upd_ms");
     }
-    for (int i = 0; i < n; i++) {
-        const int k = (i + 1) % 100; /* out 150 px and back, so a long drag never reaches the splitter's limits */
+    for (int step = 0; step < n + SCN_WARM; step++) {
+        const int i = step - SCN_WARM; /* the first SCN_WARM moves are warm-up: not in the numbers */
+        const int k = (step + 1) % 100; /* out 150 px and back, so a long drag never reaches the splitter's limits */
         const float x = x0 + 3.0f * (float)(k < 50 ? k : 100 - k);
         embi_layout_prof p0, p1, p2;
         embi_layout_prof_get(le, &p0);
@@ -263,7 +501,9 @@ static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, 
         embi_style_restyle_stats rs;
         embi_style_restyle_stats_get(embi_doc_style_engine(v->doc), embi_doc_dom(v->doc), &rs);
         uint64_t ft = 0;
+        g_bb = i >= 0 ? &bs : nullptr;
         (void)frame(dev, v, &ft);
+        g_bb = nullptr;
         embi_layout_prof_get(le, &p2);
         const double frame_ms = ticks_ms(ft);
         emb_view_stats vs;
@@ -273,13 +513,14 @@ static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, 
         if (verbose) {
             printf("%4d %8.2f %5" PRIu64 " %8.2f %7" PRIu64 " %8.2f %5" PRIu64 " %8.2f %7" PRIu64 " %7.2f %7.2f %7.2f %7.2f"
                    "  move restyled %u (custom only %u)\n",
-                   i + 1, move_ms, p1.calls - p0.calls, ticks_ms(p1.ticks - p0.ticks), p1.boxes - p0.boxes, frame_ms,
+                   step + 1 - SCN_WARM, move_ms, p1.calls - p0.calls, ticks_ms(p1.ticks - p0.ticks), p1.boxes - p0.boxes, frame_ms,
                    p2.calls - p1.calls, ticks_ms(p2.ticks - p1.ticks), p2.boxes - p1.boxes, vs.style_ms, vs.layout_ms,
                    vs.display_list_ms, vs.paint_ms, rs.last_restyled, rs.last_custom_only);
         }
-        if (i == 0) {
+        if (i < 0) {
             continue;
         }
+        scn_event(move_ms);
         sum_move += move_ms;
         sum_frame += frame_ms;
         max_move = move_ms > max_move ? move_ms : max_move;
@@ -300,8 +541,9 @@ static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, 
     }
     emb_view_mouse_button(v, x0, y, EMB_BUTTON_PRIMARY, false, 0);
     (void)run_until_idle(dev, v, le, &t);
-    const double m = n > 1 ? (double)(n - 1) : 1.0;
-    printf("\ndrag of the left splitter: %d moves (averages over the moves after the first)\n", n);
+    const double m = n > 0 ? (double)n : 1.0;
+    printf("\ndrag of the left splitter: %d moves (averages over the moves after %d unmeasured warm-up moves)\n", n,
+           SCN_WARM);
     printf("  move:   %.2f ms (max %.2f), %.2f layouts %.2f ms, %.0f boxes\n", sum_move / m, max_move, (double)mcalls / m,
            sum_mlay / m, (double)mboxes / m);
     printf("  frame:  %.2f ms (max %.2f), %.2f layouts %.2f ms, %.0f boxes; last layout style %.2f layout %.2f, display "
@@ -312,12 +554,13 @@ static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, 
            "\n",
            (sum_move + sum_frame) / m, kinds[EMBI_LU_NONE], kinds[EMBI_LU_PAINT], kinds[EMBI_LU_SURGERY],
            kinds[EMBI_LAYOUT_PROF_PARTIAL], kinds[EMBI_LU_FULL]);
+    scn_end(&bs);
 }
 
 int main(int argc, char **argv)
 {
     const char *bundle = "../falcon-editor-bundle", *msgs_path = "../editor_edit_messages.jsonl";
-    int rounds = 1, drag = 0;
+    int rounds = 1, drag = 0, hover = 0, caret = 0, scroll = 0;
     bool system_fonts = false, quiet = false, verbose = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--bundle") == 0 && i + 1 < argc) {
@@ -329,6 +572,14 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--drag") == 0 && i + 1 < argc) {
             const int n = atoi(argv[++i]);
             drag = SDL_max(n, 0);
+        } else if (strcmp(argv[i], "--hover") == 0 && i + 1 < argc) {
+            hover = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--caret") == 0 && i + 1 < argc) {
+            caret = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--scroll") == 0 && i + 1 < argc) {
+            scroll = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--budget") == 0 && i + 1 < argc) {
+            g_budget_ms = atof(argv[++i]);
         } else if (strcmp(argv[i], "--system-fonts") == 0) {
             system_fonts = true;
         } else if (strcmp(argv[i], "--quiet") == 0) {
@@ -342,8 +593,8 @@ int main(int argc, char **argv)
             const int n = atoi(argv[++i]);
             g_gpu_load = SDL_max(n, 0);
         } else {
-            fprintf(stderr, "usage: %s [--bundle DIR] [--messages FILE] [--rounds N] [--in-flight N] [--gpu-load N] [--drag N] "
-                            "[--system-fonts] [--quiet] [--verbose]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--bundle DIR] [--messages FILE] [--rounds N] [--in-flight N] [--gpu-load N] [--hover N] [--caret N] "
+                            "[--scroll N] [--drag N] [--budget MS] [--system-fonts] [--quiet] [--verbose]\n", argv[0]);
             return 0;
         }
     }
@@ -531,6 +782,15 @@ int main(int argc, char **argv)
         embi_layout_stats(le, embi_doc_dom(v->doc), &nboxes, &nfrags, &bytes);
         printf("at the end: boxes %u, fragments %u, layout arenas %zu KB\n", nboxes, nfrags, bytes / 1024u);
     }
+    if (hover > 0) {
+        hover_bench(dev, v, le, hover);
+    }
+    if (caret > 0) {
+        caret_bench(dev, v, le, caret);
+    }
+    if (scroll > 0) {
+        scroll_bench(dev, v, le, scroll);
+    }
     if (drag > 0) {
         drag_bench(dev, v, le, drag, verbose);
     }
@@ -550,5 +810,5 @@ int main(int argc, char **argv)
     SDL_free(mdata);
     SDL_DestroyGPUDevice(dev);
     SDL_Quit();
-    return 0;
+    return g_budget_failed ? 1 : 0;
 }

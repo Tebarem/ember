@@ -1289,12 +1289,30 @@ bool embi_view_update(emb_view *v)
     return v->damage.any;
 }
 
+/* Copies the GPU work counters into the stats. */
+void embi_view_stats_gpu(emb_view *v)
+{
+    embi_gpu_counters c;
+    embi_gpu_counters_get(&c);
+    v->st.render_passes = c.render_passes;
+    v->st.copy_passes = c.copy_passes;
+    v->st.compute_passes = c.compute_passes;
+    v->st.gpu_draws = c.draws;
+    v->st.blits = c.blits;
+    v->st.upload_bytes = c.upload_bytes;
+}
+
 bool embi_view_frame(emb_view *v, SDL_GPUCommandBuffer *cmd)
 {
+    const uint64_t t0 = SDL_GetPerformanceCounter();
+    embi_gpu_counters_reset();
     bool changed = embi_view_update(v);
     /* IF1: the frames draw into their textures first: this view's list samples them. */
     embi_frames_draw(v, cmd);
-    return embi_view_draw(v, cmd, changed);
+    bool drew = embi_view_draw(v, cmd, changed);
+    embi_view_stats_gpu(v);
+    v->st.frame_cpu_ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+    return drew;
 }
 
 bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed)
@@ -1318,6 +1336,8 @@ bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed)
         v->st.items_recorded = 0;
         v->st.items_culled = 0;
         v->st.batches = 0;
+        v->st.record_ms = 0.0;
+        v->st.effects = false;
         return false;
     }
     embi_gfx_target t;
@@ -1336,6 +1356,8 @@ bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed)
     bool ok = embi_gfx_draw(gfx_of(v), cmd, &t, &v->dl[v->cur], &v->damage, embi_doc_group_mode, &gs);
     v->st.upload_ms = gs.upload_ms;
     v->st.gpu_ms = gs.record_ms;
+    v->st.record_ms = gs.record_ms;
+    v->st.effects = gs.effects;
     v->st.layers = gs.layers;
     v->st.draw_calls = gs.draw_calls;
     v->st.items_recorded = gs.items_recorded;

@@ -125,6 +125,7 @@ typedef struct embi_gfx_stats {
     uint32_t batches;     /* instanced batches of the frames */
     double record_ms;     /* time spent recording and ending frames, uploads included */
     double upload_ms;     /* the part of record_ms spent uploading decoded images to the atlas */
+    bool effects;         /* a layer, filter, mask, backdrop, plane, or a canvas or iframe texture was composited */
 } embi_gfx_stats;
 
 /* The layer decision of W4d for the group between LAYER_BEGIN at begin and LAYER_END at end: 0 empty, 1 fold, 2 target
