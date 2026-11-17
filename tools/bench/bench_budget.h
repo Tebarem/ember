@@ -40,7 +40,7 @@ typedef struct bb_scn {
     size_t n, ng, cap;
     uint32_t gpu_missing;   /* recorded frames whose fence did not come back: the GPU rule fails rather than skip them */
     uint32_t staged;        /* view frames that added stages below */
-    double paint_sum, damage_sum, record_sum; /* view frames: emb_view_stats paint_ms, damage_ms and record_ms */
+    double paint_sum, dl_sum, damage_sum, record_sum; /* view frames: emb_view_stats paint_ms, display_list_ms, damage_ms, record_ms */
     uint32_t idle;          /* frames that recorded nothing */
     bool gpu_measured;
     uint32_t max_draws, max_render_passes, max_copy_passes;
@@ -110,6 +110,7 @@ static inline void bb_add_view(bb_scn *s, bool changed, double gpu_ms, const emb
     if (changed) {
         s->staged++;
         s->paint_sum += vs->paint_ms;
+        s->dl_sum += vs->display_list_ms;
         s->damage_sum += vs->damage_ms;
         s->record_sum += vs->record_ms;
     }
@@ -149,11 +150,13 @@ static inline bool bb_report(bb_scn *s, double budget_ms)
            s->name, s->n, s->idle, c50, c95, cmax, gbuf, s->max_draws, s->max_render_passes, s->max_copy_passes,
            s->effect_frames);
     if (s->staged > 0) {
-        /* Where the CPU time of a recorded frame goes; the rest of frame_cpu_ms is timers, animations and rAF callbacks. */
+        /* Where the CPU time of a recorded frame goes. paint_ms is the whole update (timers, animations, style, layout,
+         * display list, damage) and the rest of frame_cpu_ms is the recording; style, layout and scripts are what the update
+         * spent besides the display list and the damage. */
         const double k = 1.0 / (double)s->staged;
-        printf("budget %s: mean per recorded frame: update (style, layout, display list) %.3f ms, damage %.3f ms, "
+        printf("budget %s: mean per recorded frame: style+layout+scripts %.3f ms, display list %.3f ms, damage %.3f ms, "
                "record %.3f ms\n",
-               s->name, s->paint_sum * k, s->damage_sum * k, s->record_sum * k);
+               s->name, (s->paint_sum - s->dl_sum - s->damage_sum) * k, s->dl_sum * k, s->damage_sum * k, s->record_sum * k);
     }
     if (budget_ms <= 0.0) {
         return true;
