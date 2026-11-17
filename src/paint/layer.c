@@ -240,16 +240,74 @@ static uint64_t mix_xform(uint64_t h, const float m[6])
     return h;
 }
 
-uint64_t embi_layer_item_hash(const embi_dl *d, uint32_t i, float ox, float oy)
+/* Hashing relative to a group's origin (rel != nullptr): every position is taken from the origin (sx, sy) and quantized to 1/128
+ * px, so a group that only moved (a scroll, a translation, a layout shift above it) hashes the same and float noise of the
+ * subtraction does not matter. The translation of a transform and the rects of the clips that cut an item are positions too.
+ * A clip that does not cut any pixel of the item is left out: a scroller's clip stays where it is while its content moves. */
+typedef struct grp_rel {
+    float sx, sy; /* the origin: the group's bounds corner, in canvas px */
+    float pad;    /* the margin the group's bounds grew by */
+} grp_rel;
+
+static uint64_t qrel(float v, float o)
+{
+    float q = (v - o) * 128.0f;
+    q = fminf(fmaxf(q, -1.0e9f), 1.0e9f);
+    return (uint64_t)(int64_t)lroundf(q);
+}
+
+/* v - o hashed: exactly (legacy), or quantized (relative). */
+static uint64_t mixpos(uint64_t h, float v, float o, const grp_rel *rel)
+{
+    return rel != nullptr ? mix(h, qrel(v, o)) : mixf(h, v - o);
+}
+
+static uint64_t mix_xform_rel(uint64_t h, const float m[6], const grp_rel *rel)
+{
+    if (rel == nullptr) {
+        return mix_xform(h, m);
+    }
+    for (int i = 0; i < 4; i++) {
+        h = mixf(h, m[i]);
+    }
+    h = mix(h, qrel(m[4], rel->sx));
+    return mix(h, qrel(m[5], rel->sy));
+}
+
+/* Whether the clip k leaves some pixel of the box u (canvas px) out. A clip with a rotation or a rounded corner always counts. */
+static bool clip_cuts(const embi_dl *d, const embi_dclip *k, const float u[4])
+{
+    const float *m = xform_m(d, k->xform);
+    if (m[0] != 1.0f || m[3] != 1.0f || m[1] != 0.0f || m[2] != 0.0f) {
+        return true;
+    }
+    for (int q = 0; q < 4; q++) {
+        if (k->radii[q] != 0.0f) {
+            return true;
+        }
+    }
+    float cb[4];
+    float cr[4] = {k->rect[0], k->rect[1], k->rect[0] + k->rect[2], k->rect[1] + k->rect[3]};
+    map_bbox(m, cr, cb);
+    return !(cb[0] <= u[0] && cb[1] <= u[1] && cb[2] >= u[2] && cb[3] >= u[3]);
+}
+
+static uint64_t item_hash(const embi_dl *d, uint32_t i, float ox, float oy, const grp_rel *rel)
 {
     const embi_ditem *it = &d->items.data[i];
+    if (rel != nullptr) {
+        /* An item without a transform is in canvas space and moves with the group; one with a transform is in its own space,
+         * which the transform's translation places. */
+        ox = it->xform == 0 ? rel->sx : 0.0f;
+        oy = it->xform == 0 ? rel->sy : 0.0f;
+    }
     uint64_t h = 0x243F6A8885A308D3ull;
     uint64_t head = (uint64_t)it->kind | ((uint64_t)it->sub << 8) | ((uint64_t)it->flags << 16);
     head |= (uint64_t)it->styles[0] << 24 | (uint64_t)it->styles[1] << 32 | (uint64_t)it->styles[2] << 40 |
             (uint64_t)it->styles[3] << 48;
     h = mix(h, head);
-    h = mixf(h, it->rect[0] - ox);
-    h = mixf(h, it->rect[1] - oy);
+    h = mixpos(h, it->rect[0], ox, rel);
+    h = mixpos(h, it->rect[1], oy, rel);
     h = mixf(h, it->rect[2]);
     h = mixf(h, it->rect[3]);
     for (int k = 0; k < 4; k++) {
@@ -273,10 +331,32 @@ uint64_t embi_layer_item_hash(const embi_dl *d, uint32_t i, float ox, float oy)
             h = mixf(h, it->f[k]);
         }
     }
-    h = mix_xform(h, xform_m(d, it->xform));
-    /* The clip chain: rects are absolute (a scroll does not move a clip), each with its transform. */
+    if (rel == nullptr || it->xform != 0) {
+        h = mix_xform_rel(h, xform_m(d, it->xform), rel);
+    }
+    /* The clip chain: rects are absolute (a scroll does not move a clip), each with its transform. Relative to a group, only the
+     * clips that cut the item count, and their rects are relative too. */
+    float ub[4];
+    const bool have_ub = rel != nullptr && embi_layer_item_bounds_pad(d, it, false, rel->pad, ub);
     for (uint32_t c = it->clip; c != 0 && c < d->clips.len; c = d->clips.data[c].parent) {
         const embi_dclip *k = &d->clips.data[c];
+        if (rel != nullptr) {
+            if (have_ub && !clip_cuts(d, k, ub)) {
+                continue;
+            }
+            const float kx = k->xform == 0 ? rel->sx : 0.0f, ky = k->xform == 0 ? rel->sy : 0.0f;
+            h = mix(h, qrel(k->rect[0], kx));
+            h = mix(h, qrel(k->rect[1], ky));
+            h = mixf(h, k->rect[2]);
+            h = mixf(h, k->rect[3]);
+            for (int q = 0; q < 4; q++) {
+                h = mixf(h, k->radii[q]);
+            }
+            if (k->xform != 0) {
+                h = mix_xform_rel(h, xform_m(d, k->xform), rel);
+            }
+            continue;
+        }
         for (int q = 0; q < 4; q++) {
             h = mixf(h, k->rect[q]);
             h = mixf(h, k->radii[q]);
@@ -328,9 +408,9 @@ uint64_t embi_layer_item_hash(const embi_dl *d, uint32_t i, float ox, float oy)
         if (it->aux < d->shadows.len) {
             const embi_dshadow *sh = &d->shadows.data[it->aux];
             for (int q = 0; q < 4; q++) {
-                h = mixf(h, q < 2 ? sh->shape[q] - (q == 0 ? ox : oy) : sh->shape[q]);
+                h = q < 2 ? mixpos(h, sh->shape[q], q == 0 ? ox : oy, rel) : mixf(h, sh->shape[q]);
                 h = mixf(h, sh->shape_radii[q]);
-                h = mixf(h, q < 2 ? sh->clip[q] - (q == 0 ? ox : oy) : sh->clip[q]);
+                h = q < 2 ? mixpos(h, sh->clip[q], q == 0 ? ox : oy, rel) : mixf(h, sh->clip[q]);
                 h = mixf(h, sh->clip_radii[q]);
             }
             h = mixf(h, sh->sigma);
@@ -343,8 +423,8 @@ uint64_t embi_layer_item_hash(const embi_dl *d, uint32_t i, float ox, float oy)
             h = mix(h, it->aux2); /* R4b: the canvas version, so a redraw of the canvas changes the item */
         }
         if (it->flags & EMBI_DF_TILE) {
-            h = mixf(h, it->f[0] - ox);
-            h = mixf(h, it->f[1] - oy);
+            h = mixpos(h, it->f[0], ox, rel);
+            h = mixpos(h, it->f[1], oy, rel);
         }
         break;
     }
@@ -363,11 +443,11 @@ uint64_t embi_layer_item_hash(const embi_dl *d, uint32_t i, float ox, float oy)
         }
         break;
     case EMBI_DI_GRADIENT:
-        h = mixf(h, it->f[0] - ox);
-        h = mixf(h, it->f[1] - oy);
+        h = mixpos(h, it->f[0], ox, rel);
+        h = mixpos(h, it->f[1], oy, rel);
         if (it->sub == EMBI_GRAD_LINEAR_DL) {
-            h = mixf(h, it->f[2] - ox);
-            h = mixf(h, it->f[3] - oy);
+            h = mixpos(h, it->f[2], ox, rel);
+            h = mixpos(h, it->f[3], oy, rel);
         }
         for (uint32_t s = 0; s < it->aux2 && it->aux + s < d->stops.len; s++) {
             h = mixf(h, d->stops.data[it->aux + s].offset);
@@ -378,14 +458,19 @@ uint64_t embi_layer_item_hash(const embi_dl *d, uint32_t i, float ox, float oy)
         /* aux is the index of the run in d->runs, a per-list counter that says nothing about what the run draws. The
          * run's content (its text bytes in the item's range, its glyphs, font and size) is what must be compared. */
         h = mix(h, embi_ditem_chash(it)); /* taken at emit: the run itself may be gone (a list is compared after the next layout) */
-        h = mixf(h, it->f[0] - ox);
-        h = mixf(h, it->f[1] - oy);
+        h = mixpos(h, it->f[0], ox, rel);
+        h = mixpos(h, it->f[1], oy, rel);
         break;
     }
     default:
         break;
     }
     return h;
+}
+
+uint64_t embi_layer_item_hash(const embi_dl *d, uint32_t i, float ox, float oy)
+{
+    return item_hash(d, i, ox, oy, nullptr);
 }
 
 uint64_t embi_layer_content_hash(const embi_dl *d, uint32_t first, uint32_t end)
@@ -413,6 +498,87 @@ uint64_t embi_layer_content_hash(const embi_dl *d, uint32_t first, uint32_t end)
     return h;
 }
 
+/* ------------------------------------------------------------------ group layers */
+
+static bool url_has(const embi_dl *d, const embi_ditem *it, const char *prefix, size_t n)
+{
+    embi_str u = embi_dl_url(d, it->aux);
+    return u.len >= n && memcmp(u.ptr, prefix, n) == 0;
+}
+
+bool embi_layer_group_bounds(const embi_dl *d, uint32_t first, uint32_t end, float pad, float out[4], uint32_t *flags)
+{
+    uint32_t fl = 0;
+    float u[4] = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+    if (end > d->items.len) {
+        end = d->items.len;
+    }
+    for (uint32_t i = first; i < end; i++) {
+        const embi_ditem *it = &d->items.data[i];
+        if (it->kind == EMBI_DI_LAYER_BEGIN) {
+            /* A nested filter, 3D plane or composite group can paint beyond its items' boxes or in another space. */
+            if (it->sub != 0 && it->sub != EMBI_LS_ISO && it->sub != EMBI_LS_SVGMASK) {
+                fl |= EMBI_GB_NOCACHE;
+            }
+            continue;
+        }
+        if (it->kind == EMBI_DI_BACKDROP) {
+            fl |= EMBI_GB_NOCACHE; /* reads what is under it */
+        }
+        if (it->kind == EMBI_DI_IMAGE) {
+            fl |= EMBI_GB_IMAGES;
+            if (url_has(d, it, "ember-frame:", 12)) {
+                fl |= EMBI_GB_NOCACHE; /* the texture of an iframe changes without the list changing */
+            }
+        }
+        float b[4];
+        float m = it->kind == EMBI_DI_TEXT ? 0.25f * it->rect[3] + pad : pad;
+        if (it->kind == EMBI_DI_DECORATION) {
+            /* A wavy line reaches its thickness below its rect; the last dash or dot of a line that goes on in the next run is
+             * drawn whole, up to three thicknesses past the end. */
+            if (it->sub == EMBI_DECO_WAVY) {
+                m += it->rect[3];
+            } else if (it->sub == EMBI_DECO_DASHED || it->sub == EMBI_DECO_DOTTED) {
+                m += 3.0f * it->rect[3];
+            }
+        }
+        if (!embi_layer_item_bounds_pad(d, it, true, m, b)) {
+            continue;
+        }
+        u[0] = fminf(u[0], b[0]);
+        u[1] = fminf(u[1], b[1]);
+        u[2] = fmaxf(u[2], b[2]);
+        u[3] = fmaxf(u[3], b[3]);
+    }
+    if (flags != nullptr) {
+        *flags = fl;
+    }
+    if (!(u[2] > u[0]) || !(u[3] > u[1]) || !isfinite(u[0] + u[1] + u[2] + u[3])) {
+        return false;
+    }
+    memcpy(out, u, sizeof u);
+    return true;
+}
+
+uint64_t embi_layer_group_hash(const embi_dl *d, uint32_t first, uint32_t end, const embi_group_key *k)
+{
+    if (end > d->items.len || first > end) {
+        return 0;
+    }
+    const grp_rel rel = {k->sx, k->sy, k->pad};
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t)(end - first);
+    h = mixf(h, k->scale);
+    h = mix(h, k->extra);
+    for (uint32_t i = first; i < end; i++) {
+        h = mix(h, item_hash(d, i, 0.0f, 0.0f, &rel));
+        const embi_ditem *it = &d->items.data[i];
+        if (it->kind == EMBI_DI_IMAGE && k->image_key != nullptr) {
+            h = mix(h, k->image_key(k->user, embi_dl_url(d, it->aux)));
+        }
+    }
+    return h;
+}
+
 /* ------------------------------------------------------------------ cached layers */
 
 void embi_layer_cache_init(embi_layer_cache *c, size_t budget)
@@ -421,11 +587,47 @@ void embi_layer_cache_init(embi_layer_cache *c, size_t budget)
     c->budget = budget;
 }
 
+static void drop_ent(embi_layer_cache *c, const embi_lc_ent *e)
+{
+    if (e->handle != 0 && c->drop != nullptr) {
+        c->drop(c->drop_user, e);
+    }
+}
+
 void embi_layer_cache_free(embi_layer_cache *c)
 {
+    for (uint32_t i = 0; i < c->ents.len; i++) {
+        drop_ent(c, &c->ents.data[i]);
+    }
     embi_vec_free(&c->ents);
     c->bytes = 0;
     c->frame = 0;
+}
+
+void embi_layer_cache_set_keep(embi_layer_cache *c, uint32_t frames)
+{
+    c->keep = frames;
+    c->keep_new = frames;
+}
+
+void embi_layer_cache_set_keep_new(embi_layer_cache *c, uint32_t frames)
+{
+    c->keep_new = frames;
+}
+
+void embi_layer_cache_set_drop(embi_layer_cache *c, void (*fn)(void *user, const embi_lc_ent *e), void *user)
+{
+    c->drop = fn;
+    c->drop_user = user;
+}
+
+void embi_layer_cache_clear(embi_layer_cache *c)
+{
+    for (uint32_t i = 0; i < c->ents.len; i++) {
+        drop_ent(c, &c->ents.data[i]);
+    }
+    c->ents.len = 0;
+    c->bytes = 0;
 }
 
 void embi_layer_cache_begin(embi_layer_cache *c)
@@ -434,12 +636,19 @@ void embi_layer_cache_begin(embi_layer_cache *c)
     c->evicted_last = 0;
     for (uint32_t i = 0; i < c->ents.len; i++) {
         c->ents.data[i].used = false;
+        c->ents.data[i].outside = false;
     }
 }
 
 /* The bytes of a w x h RGBA8 texture. A size whose product does not fit size_t (32-bit targets) saturates at SIZE_MAX / 4,
  * so the byte accounting never wraps. */
-static size_t layer_bytes(uint32_t w, uint32_t h)
+static size_t layer_bytes_of(uint32_t w, uint32_t h);
+static size_t ent_bytes(const embi_lc_ent *e)
+{
+    return e->tex_w != 0 && e->tex_h != 0 ? layer_bytes_of(e->tex_w, e->tex_h) : layer_bytes_of(e->w, e->h);
+}
+
+static size_t layer_bytes_of(uint32_t w, uint32_t h)
 {
     if (h != 0 && (uint64_t)w > ((uint64_t)SIZE_MAX / 4u) / h) {
         return SIZE_MAX / 4u;
@@ -465,11 +674,20 @@ bool embi_layer_cache_touch(embi_layer_cache *c, uint64_t key, uint32_t w, uint3
             continue;
         }
         bool again = e->w != w || e->h != h || e->hash != hash;
-        if (e->w != w || e->h != h) {
-            c->bytes = c->bytes - layer_bytes(e->w, e->h) + layer_bytes(w, h);
+        if (!again && e->last != c->frame) {
+            e->hits++;
         }
-        e->w = w;
-        e->h = h;
+        if (e->w != w || e->h != h) {
+            /* The texture no longer fits: it goes, and the caller binds a new one. */
+            c->bytes -= ent_bytes(e);
+            drop_ent(c, e);
+            e->handle = 0;
+            e->tex_w = 0;
+            e->tex_h = 0;
+            e->w = w;
+            e->h = h;
+            c->bytes += ent_bytes(e);
+        }
         e->hash = hash;
         e->used = true;
         e->last = c->frame;
@@ -484,30 +702,70 @@ bool embi_layer_cache_touch(embi_layer_cache *c, uint64_t key, uint32_t w, uint3
     e.used = true;
     e.last = c->frame;
     embi_vec_push(&c->ents, e);
-    c->bytes += layer_bytes(w, h);
+    c->bytes += ent_bytes(&e);
     return true;
+}
+
+void embi_layer_cache_bind(embi_layer_cache *c, uint64_t key, uint64_t handle, uint32_t tex_w, uint32_t tex_h)
+{
+    for (uint32_t i = 0; i < c->ents.len; i++) {
+        embi_lc_ent *e = &c->ents.data[i];
+        if (e->key == key) {
+            c->bytes -= ent_bytes(e);
+            e->handle = handle;
+            e->tex_w = tex_w;
+            e->tex_h = tex_h;
+            c->bytes += ent_bytes(e);
+            return;
+        }
+    }
+}
+
+void embi_layer_cache_set_rect(embi_layer_cache *c, uint64_t key, const int32_t rect[4])
+{
+    for (uint32_t i = 0; i < c->ents.len; i++) {
+        if (c->ents.data[i].key == key) {
+            memcpy(c->ents.data[i].rect, rect, sizeof c->ents.data[i].rect);
+            return;
+        }
+    }
+}
+
+void embi_layer_cache_mark_outside(embi_layer_cache *c, const int32_t covered[4])
+{
+    for (uint32_t i = 0; i < c->ents.len; i++) {
+        embi_lc_ent *e = &c->ents.data[i];
+        if (!e->used && (e->rect[2] <= covered[0] || e->rect[0] >= covered[2] || e->rect[3] <= covered[1] ||
+                         e->rect[1] >= covered[3])) {
+            e->outside = true;
+        }
+    }
 }
 
 static void remove_at(embi_layer_cache *c, uint32_t i)
 {
     embi_lc_ent *e = &c->ents.data[i];
-    c->bytes -= layer_bytes(e->w, e->h);
+    c->bytes -= ent_bytes(e);
+    drop_ent(c, e);
     c->ents.data[i] = c->ents.data[c->ents.len - 1];
     c->ents.len--;
 }
 
 void embi_layer_cache_end(embi_layer_cache *c)
 {
-    /* Entries that no frame used are dropped: a layer that is not painted needs no texture. */
+    /* Entries that no frame used for more than the grace are dropped: a layer that is not painted needs no texture. The
+     * entries of this frame stay until here, so a texture a composite of this frame samples is released only after the frame
+     * recorded it. */
     for (uint32_t i = 0; i < c->ents.len;) {
-        if (!c->ents.data[i].used) {
+        const embi_lc_ent *e = &c->ents.data[i];
+        if (!e->used && c->frame - e->last > ((e->hits != 0 || e->outside) ? c->keep : c->keep_new)) {
             remove_at(c, i);
             c->evicted_last++;
         } else {
             i++;
         }
     }
-    /* Over the byte budget, the least recently used entries go, first found on ties. */
+    /* Over the byte budget, the least recently used entries go, first found on ties (the ones of this frame last). */
     while (c->bytes > c->budget && c->ents.len > 0) {
         uint32_t best = 0;
         for (uint32_t i = 1; i < c->ents.len; i++) {

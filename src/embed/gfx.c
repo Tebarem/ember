@@ -3,9 +3,11 @@
  *
  * Replay. The list is walked in order. Every item maps to the renderer's calls (fills, borders, gradients, atlas images,
  * text through the text system, decorations and triangles as fills or outlines). A frame is one renderer frame; the
- * renderer allows one open frame, so a group that needs an intermediate target (EMBI_GROUP_TARGET, W4d) ends the
- * frame in progress, renders the group into a pooled layer texture, begins a new frame on the target and composites
- * the layer into it. Frames of a partial redraw are region frames, so the rect is cleared once and the rest is kept.
+ * renderer allows one open frame. A plain opacity group that needs an intermediate target (EMBI_GROUP_TARGET, W4d) is
+ * rendered before the main frame, into a cached layer the size of the group (see "cached opacity groups"), and the main
+ * frame composites it without a split. The other groups with a layer (filters, masks, planes, backdrops) end the frame in
+ * progress, render into a pooled layer texture, begin a new frame on the target and composite the layer into it. Frames of a
+ * partial redraw are region frames, so the rect is cleared once and the rest is kept.
  *
  * Opacity. A group that folds (EMBI_GROUP_FOLD) multiplies the alpha of each of its items. The frame's transforms and
  * clips are numbered per frame, so the replay maps the list's indices to the frame's as it goes (per frame arrays).
@@ -24,6 +26,7 @@
 #include "layout/text_shim.h"
 #include "paint/damage.h"
 #include "paint/dl.h"
+#include "paint/layer_cache.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -44,6 +47,28 @@
 #define EMBI_GFX_MAX_DASHES 4096u   /* dashes or dots of one decoration line; more are drawn as a solid line */
 #define EMBI_GFX_CULL_MARGIN 32.0f  /* CSS px an item may reach beyond its rect (glyph overhang, outlines) */
 #define EMBI_GFX_UNMAPPED 0xFFFFFFFFu
+/* The cached layers of opacity groups: the bytes of textures they may hold, the frames a layer nobody drew stays, and how
+ * long a page that stopped drawing keeps them. */
+#define EMBI_GFX_GROUP_CACHE_BYTES ((size_t)32 << 20)
+#define EMBI_GFX_GROUP_KEEP_FRAMES 120u
+#define EMBI_GFX_GROUP_KEEP_NEW_FRAMES 3u /* a layer that was never found again goes back to the pool after this many draws */
+
+/* How a group of the list was decided before the frames (the pre-pass of embi_gfx_draw). */
+enum {
+    GP_EMPTY,  /* nothing to draw */
+    GP_FOLD,   /* its alpha folds into its items */
+    GP_INLINE, /* a target group drawn in place (the depth limit) */
+    GP_OLD,    /* a target group drawn through render_group: it cannot be cached */
+    GP_SKIP,   /* a target group outside the view or the damage */
+    GP_LAYER,  /* a target group whose layer is ready: one composite */
+};
+
+typedef struct gprep {
+    uint32_t begin;   /* the index of its LAYER_BEGIN */
+    uint8_t state;    /* GP_* */
+    int32_t lay[4];   /* the layer's device rect in the target (x0, y0, x1, y1) */
+    embi_layer L;     /* GP_LAYER: the layer (the cache owns the texture) */
+} gprep;
 
 struct embi_gfx {
     embi_svgcache *svgs;               /* R4c: parsed SVG images by URL */
@@ -76,6 +101,12 @@ struct embi_gfx {
     /* IF1: the textures of the iframes' documents ("ember-frame:" items), looked up by the iframe element. */
     SDL_GPUTexture *(*frame_tex)(void *user, const void *key, uint32_t *w, uint32_t *h);
     void *frame_user;
+    /* The cached layers of opacity groups, and the groups of the draw in progress (sorted by list index). */
+    embi_layer_cache lcache;
+    EMBI_VEC(gprep) gp;
+    bool group_layers;       /* false: every target group is drawn through render_group (the tests compare both) */
+    uint64_t last_draw_ms;   /* SDL_GetTicks of the last draw, for the idle trim */
+    uint32_t gc_hits, gc_misses; /* group layers found in the cache / rendered, since the renderer was made */
 };
 
 /* One frame stream: a target and the frame being recorded into it, with the index maps of that frame. */
@@ -352,7 +383,8 @@ static uint32_t frame_xform(seg *s, uint32_t dl_index)
             m[5] -= (float)s->oy / s->scale;
         }
         s->xmap[dl_index] = embi_frame_xform(s->f, m);
-        if (scroll_still(s->d, dl_index)) {
+        /* The shift of a layer is a whole number of device px: it does not move text off its fit. */
+        if (scroll_still(s->d, dl_index) || (dl_index == 0 && shifted)) {
             embi_frame_xform_set_still(s->f, s->xmap[dl_index]);
         }
     }
@@ -1777,6 +1809,259 @@ static void render_backdrop(seg *s, const embi_ditem *it, float alpha, SDL_GPUTe
     embi_vec_push(&s->pending, L);
 }
 
+/* ------------------------------------------------------------------ cached opacity groups */
+
+/* A group that needs an intermediate target (EMBI_GROUP_TARGET) is rendered into a layer of its own size, cached by what it
+ * draws, and composited into the frame that is open: the frame is not split. Before the first frame of a draw, a pre-pass walks
+ * the list and decides every plain opacity group, rendering the layers that are not cached yet (the nested groups of a layer
+ * first: they are composited into it). The replay then finds each group's decision by its index (gp_find).
+ *
+ * Only the groups reached through plain opacity groups are decided: what lies in a filter, a mask, a plane or an isolated SVG
+ * group is replayed in a space of its own and keeps the render_group path.
+ *
+ * The cache key is the content (embi_layer_group_hash: the items relative to the group's origin, the device scale, the text
+ * antialiasing, the layer's size and sub-pixel phase, the state of its images), not an element identity: the display list
+ * carries no stable identity for a plain group, and a group that is the same picture elsewhere (a scroll, a move, the same icon
+ * twice) is then the same entry. A layer is never rendered into again: a changed group is another key and another texture.
+ * Small layers (up to 256 px) could share one atlas texture, so that they batch under one texture id; each has a pooled
+ * texture of its own for now (at least 64 x 64), since rendering into a sub-rect of a shared target needs a per-frame origin
+ * the renderer's frames do not have. */
+
+static const gprep *gp_find(const embi_gfx *gx, uint32_t begin)
+{
+    uint32_t lo = 0, hi = gx->gp.len;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        const gprep *g = &gx->gp.data[mid];
+        if (g->begin == begin) {
+            return g;
+        }
+        if (g->begin < begin) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return nullptr;
+}
+
+typedef struct prep_ctx {
+    embi_gfx *gx;
+    const embi_dl *d;
+    seg base;          /* the root stream, no frame open: the layers' streams are made from it */
+    embi_gfx_group_fn group;
+    int32_t view[4];   /* the target, device px */
+    bool cull;         /* only the groups that touch cull_rect (the region of the draw) are needed */
+    int32_t cull_rect[4];
+} prep_ctx;
+
+/* The state of an image item for the key of a layer: loading, loaded, failed, the frame of an animation. An image that was never
+ * requested is requested now, as drawing it would. */
+static uint64_t gfx_image_key(void *user, embi_str raw)
+{
+    embi_gfx *gx = user;
+    if (raw.len >= 6 && memcmp(raw.ptr, "ember-", 6) == 0) {
+        return 0; /* a canvas carries its version in the item; an iframe makes the group uncacheable */
+    }
+    embi_str url = gx->resolve != nullptr ? gx->resolve(gx->user, raw) : raw;
+    uint32_t iw = 0, ih = 0;
+    embi_image_state st = embi_image_cache_query(gx->images, url, &iw, &ih);
+    if (st == EMBI_IMAGE_NONE) {
+        fetch_into_cache(gx, url);
+        st = embi_image_cache_query(gx->images, url, &iw, &ih);
+    }
+    return (uint64_t)st | ((uint64_t)(embi_image_cache_frame(gx->images, url) & 0xFFFFu) << 8) | ((uint64_t)iw << 24) |
+           ((uint64_t)ih << 44);
+}
+
+static void prep_walk(prep_ctx *pc, uint32_t begin, uint32_t end, uint32_t depth);
+
+/* Decides the target group whose items start at `first` and end before j, at nesting depth: its layer is found in the cache or
+ * rendered, and the entry gi of the table says so. */
+static void prep_group(prep_ctx *pc, uint32_t gi, uint32_t first, uint32_t j, uint32_t depth)
+{
+    embi_gfx *gx = pc->gx;
+    const embi_dl *d = pc->d;
+    const float scale = pc->base.scale;
+    const float pad = fmaxf(1.0f, 1.0f / scale);
+    float b[4];
+    uint32_t fl = 0;
+    if (!embi_layer_group_bounds(d, first, j, pad, b, &fl)) {
+        gx->gp.data[gi].state = GP_SKIP;
+        return;
+    }
+    if ((fl & EMBI_GB_NOCACHE) != 0) {
+        gx->gp.data[gi].state = GP_OLD;
+        return;
+    }
+    /* The device rect of the bounds, cut to the target. The picture of a group is the same wherever the damage is, so only the
+     * view cuts it (a nested group has no damage of its own: it is part of its parent's picture). */
+    irect box = {(int32_t)floorf(fmaxf(b[0] * scale, -1e8f)), (int32_t)floorf(fmaxf(b[1] * scale, -1e8f)),
+                 (int32_t)ceilf(fminf(b[2] * scale, 1e8f)), (int32_t)ceilf(fminf(b[3] * scale, 1e8f))};
+    const irect view = {pc->view[0], pc->view[1], pc->view[2], pc->view[3]};
+    irect lay = irect_clip(box, view);
+    if (irect_empty(&lay)) {
+        gx->gp.data[gi].state = GP_SKIP;
+        return;
+    }
+    if (depth == 0 && pc->cull) {
+        const irect cr = {pc->cull_rect[0], pc->cull_rect[1], pc->cull_rect[2], pc->cull_rect[3]};
+        irect need = irect_clip(lay, cr);
+        if (irect_empty(&need)) {
+            gx->gp.data[gi].state = GP_SKIP;
+            return;
+        }
+    }
+    if (lay.x1 - lay.x0 > (int32_t)EMBI_LAYER_MAX_SIDE || lay.y1 - lay.y0 > (int32_t)EMBI_LAYER_MAX_SIDE) {
+        gx->gp.data[gi].state = GP_OLD;
+        return;
+    }
+    const uint32_t w = (uint32_t)(lay.x1 - lay.x0), h = (uint32_t)(lay.y1 - lay.y0);
+    /* The sub-pixel phase of the group's origin in the layer (and the cut of a group wider than the view) is part of its
+     * picture. */
+    const float phx = b[0] * scale - (float)lay.x0, phy = b[1] * scale - (float)lay.y0;
+    uint64_t extra = (uint64_t)w | ((uint64_t)h << 20) | ((uint64_t)((uint32_t)gx->text_aa & 7u) << 40) |
+                     ((uint64_t)gx->animating << 43);
+    extra = embi_hash64(extra ^ ((uint64_t)(int64_t)lroundf(fminf(fmaxf(phx, -1e9f), 1e9f) * 128.0f) * 0x9E3779B97F4A7C15ull));
+    extra = embi_hash64(extra ^ (uint64_t)(int64_t)lroundf(fminf(fmaxf(phy, -1e9f), 1e9f) * 128.0f));
+    embi_group_key gk = {b[0], b[1], pad, scale, extra, (fl & EMBI_GB_IMAGES) != 0 ? gfx_image_key : nullptr, gx};
+    uint64_t key = embi_layer_group_hash(d, first, j, &gk);
+    if ((fl & EMBI_GB_IMAGES) != 0) {
+        key = embi_hash64(key ^ ((uint64_t)gx->image_gen << 1 | 1u)); /* a url may decode to other pixels (forget, reset) */
+    }
+    key |= 1u; /* never 0 */
+
+    const bool changed = embi_layer_cache_touch(&gx->lcache, key, w, h, key);
+    const embi_lc_ent *e = embi_layer_cache_find(&gx->lcache, key);
+    embi_layer L;
+    memset(&L, 0, sizeof L);
+    if (!changed && e != nullptr && e->handle != 0) {
+        L.tex = (SDL_GPUTexture *)(uintptr_t)e->handle;
+        L.w = w;
+        L.h = h;
+        L.tex_w = e->tex_w;
+        L.tex_h = e->tex_h;
+        gx->gc_hits++;
+    } else {
+        /* Not cached: the groups nested in it are composited into it, so they come first. */
+        prep_walk(pc, first, j, depth + 1);
+        bool aq = embi_layer_acquire(gx->pool, w, h, &L);
+        if (!aq) {
+            gx->gp.data[gi].state = GP_OLD;
+            return;
+        }
+        seg ls;
+        pc->base.depth = depth;
+        layer_seg_open(&ls, &pc->base, &L, &lay, 0);
+        replay_range(&ls, first, j, 1.0f);
+        layer_seg_close(&ls);
+        pc->base.st->layers++;
+        pc->base.st->effects = true;
+        embi_layer_cache_bind(&gx->lcache, key, (uint64_t)(uintptr_t)L.tex, L.tex_w, L.tex_h);
+        gx->gc_misses++;
+    }
+    const int32_t lrect[4] = {lay.x0, lay.y0, lay.x1, lay.y1};
+    embi_layer_cache_set_rect(&gx->lcache, key, lrect);
+    gprep *g = &gx->gp.data[gi];
+    g->state = GP_LAYER;
+    g->lay[0] = lay.x0;
+    g->lay[1] = lay.y0;
+    g->lay[2] = lay.x1;
+    g->lay[3] = lay.y1;
+    g->L = L;
+}
+
+static void prep_walk(prep_ctx *pc, uint32_t begin, uint32_t end, uint32_t depth)
+{
+    embi_gfx *gx = pc->gx;
+    const embi_dl *d = pc->d;
+    if (end > d->items.len) {
+        end = d->items.len;
+    }
+    for (uint32_t i = begin; i < end;) {
+        const embi_ditem *it = &d->items.data[i];
+        if (it->kind != EMBI_DI_LAYER_BEGIN) {
+            i++;
+            continue;
+        }
+        const uint32_t j = it->aux;
+        if (j <= i || j >= d->items.len || d->items.data[j].kind != EMBI_DI_LAYER_END) {
+            i++;
+            continue;
+        }
+        if (it->sub != 0 || !(it->f[0] > 0.0f)) {
+            i = j + 1; /* a filter, mask, plane, isolation, or a group that shows nothing: replay decides it */
+            continue;
+        }
+        uint32_t first = i + 1;
+        while (first < j && d->items.data[first].kind == EMBI_DI_BACKDROP) {
+            first++;
+        }
+        const int mode = pc->group != nullptr ? pc->group(d, i, j) : 1;
+        gprep g;
+        memset(&g, 0, sizeof g);
+        g.begin = i;
+        g.state = mode == 0 ? GP_EMPTY : mode == 1 ? GP_FOLD : GP_OLD;
+        embi_vec_push(&gx->gp, g);
+        const uint32_t gi = gx->gp.len - 1;
+        /* Only the children of target groups that get a layer are walked (in prep_group). A target group under a fold parent
+         * cannot occur (a nested group makes its parent a target). One under a parent drawn in place (the depth limit) is
+         * replayed in that parent's stream, where it keeps the render_group path that splits the frame: it has no layer of
+         * its own to render before the frame. */
+        if (mode >= 2) {
+            if (depth >= EMBI_GFX_MAX_LAYER_DEPTH) {
+                gx->gp.data[gi].state = GP_INLINE;
+            } else if (gx->group_layers) {
+                prep_group(pc, gi, first, j, depth);
+            }
+        }
+        i = j + 1;
+    }
+}
+
+/* Decides the plain opacity groups of the list before its first frame (see above). cull_rect: the device rect the draw covers. */
+static void prep_groups(const seg *root, const int32_t cull_rect[4], bool cull)
+{
+    embi_gfx *gx = root->gx;
+    gx->gp.len = 0;
+    if (!gx->group_layers) {
+        return;
+    }
+    prep_ctx pc;
+    memset(&pc, 0, sizeof pc);
+    pc.gx = gx;
+    pc.d = root->d;
+    pc.base = *root;
+    pc.base.f = nullptr;
+    pc.base.pending.data = nullptr;
+    pc.base.pending.len = 0;
+    pc.base.pending.cap = 0;
+    pc.group = root->group;
+    pc.view[0] = 0;
+    pc.view[1] = 0;
+    pc.view[2] = (int32_t)root->tw;
+    pc.view[3] = (int32_t)root->th;
+    pc.cull = cull;
+    if (cull) {
+        memcpy(pc.cull_rect, cull_rect, sizeof pc.cull_rect);
+    }
+    prep_walk(&pc, 0, root->d->items.len, 0);
+    if (cull) {
+        /* The layers of groups the damage does not reach were not touched, and nothing replaced them. */
+        embi_layer_cache_mark_outside(&gx->lcache, cull_rect);
+    }
+}
+
+/* Composites the ready layer of a group into the stream with its opacity. */
+static void composite_group(seg *s, const gprep *g, float opacity)
+{
+    const float sc = s->scale;
+    const float src[4] = {0.0f, 0.0f, (float)g->L.w, (float)g->L.h};
+    const float dst[4] = {(float)g->lay[0] / sc, (float)g->lay[1] / sc, (float)g->L.w / sc, (float)g->L.h / sc};
+    const float radii[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    embi_frame_layer(s->f, &g->L, src, dst, radii, opacity, frame_xform(s, 0), 0);
+}
+
 static void replay_range(seg *s, uint32_t begin, uint32_t end, float alpha)
 {
     const embi_dl *d = s->d;
@@ -1845,6 +2130,24 @@ static void replay_range(seg *s, uint32_t begin, uint32_t end, float alpha)
                 if (s->f != nullptr && s->depth < EMBI_GFX_MAX_LAYER_DEPTH && !culled(s, &d->items.data[first])) {
                     render_backdrop(s, &d->items.data[first], opacity, s->target, s->ox, s->oy, s->cw, s->ch);
                 }
+            }
+            const gprep *gp = gp_find(s->gx, i);
+            if (gp != nullptr && gp->state != GP_OLD) {
+                switch (gp->state) {
+                case GP_FOLD:
+                case GP_INLINE:
+                    replay_range(s, first, j, opacity);
+                    break;
+                case GP_LAYER:
+                    if (s->f != nullptr) {
+                        composite_group(s, gp, opacity);
+                    }
+                    break;
+                default: /* empty, or outside what the draw shows */
+                    break;
+                }
+                i = j + 1;
+                continue;
             }
             int mode = s->group != nullptr ? s->group(d, i, j) : 1;
             if (mode == 0) {
@@ -1932,6 +2235,8 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
     gx->text_aa = t->text_aa;
     gx->animating = t->animating;
     gx->cmd = cmd;
+    gx->last_draw_ms = SDL_GetTicks();
+    embi_layer_cache_begin(&gx->lcache);
     if (gx->canvas != nullptr) {
         embi_canvas_gpu_flush(gx->canvas, cmd); /* the canvases' recorded drawing, before any frame of the view */
     }
@@ -1977,6 +2282,7 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
         s.cull_rect[1] = 0;
         s.cull_rect[2] = (int32_t)t->w;
         s.cull_rect[3] = (int32_t)t->h;
+        prep_groups(&s, s.cull_rect, true);
         seg_begin(&s);
         if (s.f != nullptr) {
             replay_range(&s, 0, d->items.len, 1.0f);
@@ -2021,6 +2327,7 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
             s.cull_rect[2] = u[2];
             s.cull_rect[3] = u[3];
             s.clear_pending = true;
+            prep_groups(&s, s.cull_rect, true);
             seg_begin(&s);
             if (s.f == nullptr) {
                 ok = false;
@@ -2034,6 +2341,8 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
     SDL_free(s.xmap);
     SDL_free(s.cmap);
     embi_vec_free(&s.pending);
+    gx->gp.len = 0;
+    embi_layer_cache_end(&gx->lcache); /* the textures of the layers it drops were composited by the frames above */
     st->record_ms += (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
     return ok;
 }
@@ -2066,6 +2375,52 @@ bool embi_gfx_blit(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src,
 
 /* ------------------------------------------------------------------ lifetime */
 
+/* A cached group layer leaves the cache: its texture goes back to the pool. */
+static void group_layer_drop(void *user, const embi_lc_ent *e)
+{
+    embi_gfx *gx = user;
+    embi_layer L = {.tex = (SDL_GPUTexture *)(uintptr_t)e->handle, .w = e->w, .h = e->h, .tex_w = e->tex_w, .tex_h = e->tex_h};
+    embi_layer_release(gx->pool, &L);
+}
+
+void embi_gfx_set_group_layers(embi_gfx *gx, bool on)
+{
+    if (gx != nullptr) {
+        gx->group_layers = on;
+    }
+}
+
+void embi_gfx_group_cache_info(const embi_gfx *gx, embi_gfx_gcache_info *out)
+{
+    memset(out, 0, sizeof *out);
+    if (gx == nullptr) {
+        return;
+    }
+    out->entries = gx->lcache.ents.len;
+    out->bytes = gx->lcache.bytes;
+    out->hits = gx->gc_hits;
+    out->misses = gx->gc_misses;
+    out->pool_bytes = embi_layer_pool_bytes(gx->pool);
+    for (uint32_t i = 0; i < gx->lcache.ents.len; i++) {
+        const embi_lc_ent *e = &gx->lcache.ents.data[i];
+        if (e->used) {
+            out->used++;
+            if (e->w > out->max_w) {
+                out->max_w = e->w;
+            }
+            if (e->h > out->max_h) {
+                out->max_h = e->h;
+            }
+            if (e->tex_w > out->max_tex_w) {
+                out->max_tex_w = e->tex_w;
+            }
+            if (e->tex_h > out->max_tex_h) {
+                out->max_tex_h = e->tex_h;
+            }
+        }
+    }
+}
+
 embi_gfx *embi_gfx_create(const embi_gfx_cfg *cfg)
 {
     embi_gfx *gx = embi_alloc(sizeof *gx);
@@ -2084,6 +2439,11 @@ embi_gfx *embi_gfx_create(const embi_gfx_cfg *cfg)
     size_t layer_bytes = cfg->layer_bytes != 0 ? cfg->layer_bytes : EMBI_GFX_DEFAULT_BUDGET;
     embi_renderer_warm(gx->r); /* the first frame's buffers are made while the page loads */
     gx->pool = embi_layer_pool_create(cfg->gpu, cfg->format, layer_bytes);
+    embi_layer_cache_init(&gx->lcache, layer_bytes < EMBI_GFX_GROUP_CACHE_BYTES ? layer_bytes : EMBI_GFX_GROUP_CACHE_BYTES);
+    embi_layer_cache_set_keep(&gx->lcache, EMBI_GFX_GROUP_KEEP_FRAMES);
+    embi_layer_cache_set_keep_new(&gx->lcache, EMBI_GFX_GROUP_KEEP_NEW_FRAMES);
+    embi_layer_cache_set_drop(&gx->lcache, group_layer_drop, gx);
+    gx->group_layers = SDL_getenv("EMBER_NO_GROUP_LAYERS") == nullptr; /* the switch lets the benches compare the two paths */
     size_t image_bytes = cfg->image_bytes != 0 ? cfg->image_bytes : EMBI_GFX_DEFAULT_BUDGET;
     gx->image_bytes = image_bytes;
     gx->svgs = embi_svgcache_create();
@@ -2143,6 +2503,8 @@ void embi_gfx_destroy(embi_gfx *gx)
     if (gx->fx != nullptr) {
         embi_fx_destroy(gx->fx);
     }
+    embi_layer_cache_free(&gx->lcache); /* gives its textures back to the pool */
+    embi_vec_free(&gx->gp);
     if (gx->pool != nullptr) {
         embi_layer_pool_destroy(gx->pool);
     }
@@ -2301,6 +2663,10 @@ void embi_gfx_trim_idle(embi_gfx *gx)
 {
     if (gx != nullptr) {
         const uint64_t now = SDL_GetTicks();
+        /* A page that stopped drawing gives its group layers back (they then wait in the pool for the idle rule). */
+        if (gx->lcache.ents.len > 0 && gx->last_draw_ms + EMBI_GFX_LAYER_KEEP_MS <= now) {
+            embi_layer_cache_clear(&gx->lcache);
+        }
         embi_layer_pool_trim_unused(gx->pool, now, EMBI_GFX_LAYER_KEEP_MS);
         if (gx->canvas != nullptr) {
             embi_canvas_gpu_trim(gx->canvas, now);

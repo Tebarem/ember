@@ -59,33 +59,4 @@ uint64_t embi_layer_item_hash(const embi_dl *d, uint32_t i, float ox, float oy);
  * Transforms and clip rects are hashed as they are. */
 uint64_t embi_layer_content_hash(const embi_dl *d, uint32_t first, uint32_t end);
 
-/* The cached layers of a document: one entry per layer key (the fragment, as an integer), with the texture size in
- * device px and the content hash it was recorded with. Entries not used in a frame are dropped at its end, and
- * the least recently used ones beyond the byte budget too. */
-typedef struct embi_lc_ent {
-    uint64_t key;
-    uint32_t w, h;
-    uint64_t hash;
-    uint64_t last; /* the frame it was last used in */
-    bool used;     /* used in the current frame */
-} embi_lc_ent;
-
-typedef struct embi_layer_cache {
-    EMBI_VEC(embi_lc_ent) ents;
-    uint64_t frame;
-    size_t bytes;  /* texture bytes of the entries (w * h * 4 each) */
-    size_t budget; /* the byte budget (default 64 MB) */
-    uint32_t evicted_last; /* entries evicted by the last end_frame (for the tests and the stats) */
-} embi_layer_cache;
-
-void embi_layer_cache_init(embi_layer_cache *c, size_t budget);
-void embi_layer_cache_free(embi_layer_cache *c);
-/* Starts a frame: the entries become unused until touched. */
-void embi_layer_cache_begin(embi_layer_cache *c);
-/* Uses the layer key in this frame at size w x h with content hash. Returns true when the layer must be recorded
- * (it is new, its size changed, or its content hash changed) and false when the texture can be composited as it is. */
-bool embi_layer_cache_touch(embi_layer_cache *c, uint64_t key, uint32_t w, uint32_t h, uint64_t hash);
-/* Ends a frame: drops the entries not used in it and evicts least recently used ones while over budget. */
-void embi_layer_cache_end(embi_layer_cache *c);
-/* The entry of key, or nullptr. */
-const embi_lc_ent *embi_layer_cache_find(const embi_layer_cache *c, uint64_t key);
+#include "paint/layer_cache.h"
