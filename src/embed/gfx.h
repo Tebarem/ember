@@ -138,6 +138,19 @@ typedef int (*embi_gfx_group_fn)(const embi_dl *d, uint32_t begin, uint32_t end)
 bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, const embi_dl *d,
                    const embi_damage *dm, embi_gfx_group_fn group, embi_gfx_stats *st);
 
+/* What the cache of opacity-group layers holds. used: the entries the last draw used; max_w, max_h: the largest content
+ * of those, max_tex_*: the largest texture; hits and misses count the layers found in the cache and the ones rendered. */
+typedef struct embi_gfx_gcache_info {
+    uint32_t entries, used;
+    size_t bytes, pool_bytes;
+    uint32_t max_w, max_h, max_tex_w, max_tex_h;
+    uint32_t hits, misses;
+} embi_gfx_gcache_info;
+void embi_gfx_group_cache_info(const embi_gfx *gx, embi_gfx_gcache_info *out);
+/* Turns the cached group layers off (false) or on: off, every target group is drawn through the intermediate view-sized layer
+ * that splits the frame (for tests that compare the two). */
+void embi_gfx_set_group_layers(embi_gfx *gx, bool on);
+
 /* Copies the sw x sh texture src over the whole dst (dw x dh device px), in the renderer's format. */
 bool embi_gfx_blit(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src, uint32_t sw, uint32_t sh,
                    SDL_GPUTexture *dst, uint32_t dw, uint32_t dh);
