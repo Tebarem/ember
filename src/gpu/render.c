@@ -23,15 +23,18 @@
  *   blob buffer, and a one-element frame-params buffer. The vertex stage uses no uniform buffers,
  *   so every backend sees the same slot numbers (shaders/lib/bind.slang).
  * - The prim data for each batch is its own GPU buffer, so the shader indexes from 0 and no
- *   base-offset uniform is needed. A batch breaks where its texture changes: the atlas array is one
- *   texture whatever its layer, so images on different atlas pages share a batch, and a solo image
- *   or a layer (a texture of its own) starts one. It also breaks at EMBI_BATCH_MAX_PRIMS prims and
- *   at the clear prim of a region frame. A prim that samples no texture joins the batch of its
- *   neighbors. A batch with no texture binds the renderer's 1x1 blank array, which only image prims
- *   sample. A frame under the cap with one texture is one batch and one draw.
+ *   base-offset uniform is needed. A batch samples up to EMBI_DRAW_TEXS (12) textures, each bound
+ *   as a 2D array at its own slot (the atlas array, a solo image or a layer, each one array). Image
+ *   prims carry a texture id (their texture's index in the frame's texture list) next to their atlas
+ *   layer in the kind word, not a slot, so a prim does not depend on the batch it lands in. A batch
+ *   has a window of up to 12 distinct textures and a lookup table (id of each slot) that the vertex
+ *   shader searches to pass the slot on to the fragment shader. A batch breaks where a prim needs a
+ *   13th texture, where the pipeline changes (the transparent region clear, LCD text, a mask
+ *   composite) and at EMBI_BATCH_MAX_PRIMS prims. A prim that samples no texture joins any batch.
+ *   Unused slots bind the renderer's 1x1 blank array, which no prim samples. A frame with at most 12
+ *   textures and one pipeline is one batch and one draw.
  * - Textures are sampled as 2D arrays (one layer per atlas page; a solo image or a layer has one
- *   layer). Image prims carry their layer in the kind word and their texture slot in the batch
- *   tags. The atlas texture is resolved when the frame ends, after the atlas's pending growth
+ *   layer). The atlas texture is resolved when the frame ends, after the atlas's pending growth
  *   copies are recorded into the frame's command buffer, so an atlas that grew during the
  *   frame is bound at its current size.
  * - Each frame is uploaded at once. The CPU arrays go through one ring transfer buffer (embi_upload_map), in a
@@ -62,7 +65,7 @@
 #define EMBI_BATCH_MAX_PRIMS (1u << 20)    /* 64 MiB of prims per batch buffer */
 #define EMBI_RENDER_MAX_GRADIENTS (1u << 20) /* 32 MiB of gradient records */
 #define EMBI_RENDER_MAX_STOPS (1u << 22)     /* 32 MiB of stops */
-#define EMBI_RENDER_MAX_TEXS 4096u           /* distinct textures (atlas, solo pages, layers) per frame */
+#define EMBI_RENDER_MAX_TEXS EMBI_TEX_ID_MAX /* distinct textures (atlas, solo pages, layers) per frame: the id is 16 bits */
 #define EMBI_NO_TEX UINT32_MAX               /* a prim or batch that samples no texture */
 
 /* Largest byte size each storage buffer can reach, from the element caps above. Each is at most
@@ -97,10 +100,15 @@ typedef struct embi_gbuf {
 /* R4c: the ubershader with the destination-in blend (out = dst * src.a), for the composite of a mask layer. */
 #define EMBI_PIPE_DSTIN 3u
 
+/* Words of a batch's texture lookup table (shaders/box.slang gVsTexLut): one per bound slot, padded to 16. */
+#define EMBI_LUT_WORDS 16u
+static_assert(EMBI_DRAW_TEXS <= EMBI_LUT_WORDS, "the lookup table holds a word per bound slot");
+
 typedef struct embi_batch {
     uint32_t first;
     uint32_t count;
-    uint32_t tex; /* index into the frame's texture list, or EMBI_NO_TEX */
+    uint32_t texs[EMBI_DRAW_TEXS]; /* the window: the frame texture ids bound at slots 0..ntex-1 */
+    uint8_t ntex;
     uint8_t pipe; /* EMBI_PIPE_* */
 } embi_batch;
 
@@ -110,6 +118,7 @@ typedef struct embi_batch {
 typedef struct embi_tex_ref {
     SDL_GPUTexture *tex;
     embi_atlas *atlas;
+    embi_atlas *owner; /* the atlas whose staged uploads the frame flushes before it draws (shared or solo page) */
 } embi_tex_ref;
 
 /* Per prim, parallel to the prim array: the pipeline, and the texture slot the prim samples. */
@@ -187,6 +196,7 @@ struct embi_renderer {
     embi_gbuf frame_buf;
     embi_gbuf slug_dummy;          /* bound as the slug buffer until the first blob exists */
     EMBI_VEC(embi_gbuf) prim_bufs; /* one per batch */
+    EMBI_VEC(embi_gbuf) lut_bufs;  /* one per batch: its texture lookup table (64 bytes) */
     EMBI_VEC(embi_batch) batches;
 
     uint32_t last_draws;
@@ -639,7 +649,12 @@ static int SDLCALL embi_warm_main(void *arg)
         const embi_gbuf zero = {0};
         embi_vec_push(&r->prim_bufs, zero);
     }
-    bool ok = embi_gbuf_ensure(c, dev, &r->prim_bufs.data[0], (size_t)EMBI_WARM_PRIMS * sizeof(embi_prim), EMBI_MAXB_PRIMS);
+    if (r->lut_bufs.len == 0) {
+        const embi_gbuf zero = {0};
+        embi_vec_push(&r->lut_bufs, zero);
+    }
+    bool ok = embi_gbuf_ensure(c, dev, &r->lut_bufs.data[0], EMBI_LUT_WORDS * sizeof(uint32_t), EMBI_LUT_WORDS * sizeof(uint32_t));
+    ok = ok && embi_gbuf_ensure(c, dev, &r->prim_bufs.data[0], (size_t)EMBI_WARM_PRIMS * sizeof(embi_prim), EMBI_MAXB_PRIMS);
     ok = ok && embi_gbuf_ensure(c, dev, &r->xform_buf, (size_t)EMBI_WARM_XFORMS * sizeof(embi_xform), EMBI_MAXB_XFORMS);
     ok = ok && embi_gbuf_ensure(c, dev, &r->clip_buf, (size_t)EMBI_WARM_CLIPS * sizeof(embi_clip), EMBI_MAXB_CLIPS);
     ok = ok && embi_gbuf_ensure(c, dev, &r->border_buf, (size_t)EMBI_WARM_BORDERS * sizeof(embi_border), EMBI_MAXB_BORDERS);
@@ -657,7 +672,8 @@ static int SDLCALL embi_warm_main(void *arg)
                              embi_align16((size_t)EMBI_WARM_CLIPS * sizeof(embi_clip)) +
                              embi_align16((size_t)EMBI_WARM_BORDERS * sizeof(embi_border)) +
                              embi_align16((size_t)EMBI_WARM_GRADIENTS * sizeof(embi_gradient)) +
-                             embi_align16((size_t)EMBI_WARM_STOPS * sizeof(embi_stop)) + 256u;
+                             embi_align16((size_t)EMBI_WARM_STOPS * sizeof(embi_stop)) + 256u +
+                             EMBI_LUT_WORDS * sizeof(uint32_t);
         ok = embi_upload_ensure(r, total);
     }
     SDL_AddAtomicInt(c, (int)embi_slug_prewarm(r->slug));
@@ -737,6 +753,10 @@ void embi_renderer_destroy(embi_renderer *r)
         embi_gbuf_release(dev, &r->prim_bufs.data[i]);
     }
     embi_vec_free(&r->prim_bufs);
+    for (uint32_t i = 0; i < r->lut_bufs.len; i++) {
+        embi_gbuf_release(dev, &r->lut_bufs.data[i]);
+    }
+    embi_vec_free(&r->lut_bufs);
     embi_vec_free(&r->batches);
     embi_gbuf_release(dev, &r->xform_buf);
     embi_gbuf_release(dev, &r->clip_buf);
@@ -1499,12 +1519,12 @@ static float embi_clamp01(float x)
     return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
 }
 
-/* Index of the texture an image samples in the frame's texture list, adding it when it is new. A
- * shared region names the atlas (resolved at frame end); any other region names its texture. */
+/* Index of the texture an image samples in the frame's texture list (its texture id, see embi_tex_index), adding it when
+ * it is new. A shared region names the atlas (resolved at frame end); any other region names its texture. */
 static bool embi_frame_tex_slot(embi_frame *f, const embi_atlas_region *img, uint32_t *slot)
 {
-    const embi_tex_ref want = img->atlas != nullptr ? (embi_tex_ref){.tex = nullptr, .atlas = img->atlas}
-                                                    : (embi_tex_ref){.tex = img->tex, .atlas = nullptr};
+    const embi_tex_ref want = img->atlas != nullptr ? (embi_tex_ref){.tex = nullptr, .atlas = img->atlas, .owner = img->atlas}
+                                                    : (embi_tex_ref){.tex = img->tex, .atlas = nullptr, .owner = img->owner};
     for (uint32_t i = 0; i < f->texs.len; i++) {
         const embi_tex_ref *t = &embi_vec_at(&f->texs, i);
         if (t->tex == want.tex && t->atlas == want.atlas) {
@@ -1693,7 +1713,7 @@ void embi_frame_image_ex(embi_frame *f, const float rect[4], const float radii[4
      * sub-rect from inverting. */
     const bool sub = u0 > 0.0f || v0 > 0.0f || u1 < 1.0f || v1 < 1.0f;
     if (!nearest && !sub) {
-        pr.kind = EMBI_PRIM_IMAGE | (layer << 8);
+        pr.kind = EMBI_PRIM_IMAGE | (embi_tex_index(layer, slot) << 8);
     } else {
         if (f->borders.len >= EMBI_RENDER_MAX_BORDERS) {
             f->overflow = true;
@@ -1710,7 +1730,7 @@ void embi_frame_image_ex(embi_frame *f, const float rect[4], const float radii[4
         rec.clamp[3] = SDL_max(pr.extra[3] - hy, my);
         rec.texel[0] = 1.0f / pw;
         rec.texel[1] = 1.0f / ph;
-        rec.layer = layer;
+        rec.layer = embi_tex_index(layer, slot);
         rec.nearest = nearest ? 1u : 0u;
         embi_border b;
         static_assert(sizeof b == sizeof rec, "an image record reuses the border record");
@@ -1784,7 +1804,7 @@ void embi_frame_image_proj(embi_frame *f, const float rect[4], embi_atlas_region
         pr.rect[i] = rect[i];
     }
     pr.color = tint_rgba;
-    pr.kind = EMBI_PRIM_PLANE | (layer << 8);
+    pr.kind = EMBI_PRIM_PLANE | (embi_tex_index(layer, slot) << 8);
     pr.xform = xi;
     pr.clip = clip;
     pr.extra[0] = ((float)img.x + u0 * iw) / pw;
@@ -2003,11 +2023,24 @@ void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves
 
 /* Upload, batch and draw --------------------------------------------------- */
 
-/* Splits the prims into batches. A batch ends at the cap, when the pipeline changes, or when a prim
- * samples a different texture than the batch already holds. A prim that samples no texture (a
- * fill, border, gradient or outline) takes the batch's texture. Batches are contiguous runs of the
- * prim array, so each one uploads as one range. The region clear is prim 0 and is skipped unless
- * the frame clears, so the runs that follow it still start at prim 1. */
+/* True when texture `tex` (a frame texture id) is in the batch's window. */
+static bool embi_batch_has_tex(const embi_batch *b, uint32_t tex)
+{
+    for (uint32_t k = b->ntex; k-- > 0;) {
+        if (b->texs[k] == tex) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Splits the prims into batches. A batch has a window of up to EMBI_DRAW_TEXS distinct textures, which the draw binds at
+ * its slots 0..ntex-1. The prims hold their texture id, not a slot (they do not depend on the batch they land in), and the
+ * batch's lookup table maps id to slot in the vertex shader. A batch ends at the cap, when the pipeline changes, or when a
+ * prim samples a texture that is not in the window while the window is full. A prim that samples no texture (a fill,
+ * border, gradient or outline) joins any batch. Batches are contiguous runs of the prim array, so each one uploads as one
+ * range. The region clear is prim 0 and is skipped unless the frame clears, so the runs that follow it still start at
+ * prim 1. */
 static void embi_build_batches(embi_renderer *r)
 {
     const embi_frame *f = &r->frame;
@@ -2021,15 +2054,15 @@ static void embi_build_batches(embi_renderer *r)
         if (!cut) {
             const embi_batch *last = &embi_vec_at(&r->batches, r->batches.len - 1);
             cut = last->count >= EMBI_BATCH_MAX_PRIMS || last->pipe != tg.pipe ||
-                  (tg.tex != EMBI_NO_TEX && last->tex != EMBI_NO_TEX && last->tex != tg.tex);
+                  (tg.tex != EMBI_NO_TEX && last->ntex >= EMBI_DRAW_TEXS && !embi_batch_has_tex(last, tg.tex));
         }
         if (cut) {
-            const embi_batch b = {.first = i, .count = 0, .tex = EMBI_NO_TEX, .pipe = tg.pipe};
-            embi_vec_push(&r->batches, b);
+            embi_batch nb = {.first = i, .count = 0, .ntex = 0, .pipe = tg.pipe};
+            embi_vec_push(&r->batches, nb);
         }
         embi_batch *b = &embi_vec_at(&r->batches, r->batches.len - 1);
-        if (tg.tex != EMBI_NO_TEX) {
-            b->tex = tg.tex;
+        if (tg.tex != EMBI_NO_TEX && !embi_batch_has_tex(b, tg.tex)) {
+            b->texs[b->ntex++] = tg.tex;
         }
         b->count++;
     }
@@ -2052,8 +2085,8 @@ static void embi_frame_hide_outlines(embi_frame *f)
     }
 }
 
-/* The texture a batch binds: the batch's texture slot, resolved now. A batch with none binds the
- * blank array. An atlas slot resolves to the atlas array as it is at this point. */
+/* The texture of frame texture id `slot`, resolved now. EMBI_NO_TEX (an unused slot of a window) is the blank array. An
+ * atlas resolves to the atlas array as it is at this point. */
 static SDL_GPUTexture *embi_batch_texture(const embi_renderer *r, uint32_t slot)
 {
     if (slot == EMBI_NO_TEX) {
@@ -2110,6 +2143,11 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
     f->region_clear = f->region && clear;
     if (f->region) {
         embi_vec_at(&f->prims, 0).color = clear_rgba; /* prim 0 is the region clear */
+        if (clear && (clear_rgba >> 24) == 255u) {
+            /* An opaque clear color is a plain fill: source-over with alpha 1 replaces the pixels, so the clear joins the
+             * main batch. A transparent clear needs the replacing pipeline, a batch of its own. */
+            embi_vec_at(&f->tags, 0).pipe = EMBI_PIPE_BOX;
+        }
     }
 
     /* The blobs go up first, in their own copy pass, so the outline prims know whether they can
@@ -2133,6 +2171,15 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
         if (i >= r->prim_bufs.len) {
             const embi_gbuf zero = {0};
             embi_vec_push(&r->prim_bufs, zero);
+        }
+        if (i >= r->lut_bufs.len) {
+            const embi_gbuf zero = {0};
+            embi_vec_push(&r->lut_bufs, zero);
+        }
+        ok = embi_gbuf_ensure(&r->buffer_creates, dev, &r->lut_bufs.data[i], EMBI_LUT_WORDS * sizeof(uint32_t),
+                              EMBI_LUT_WORDS * sizeof(uint32_t));
+        if (!ok) {
+            break;
         }
         ok = embi_gbuf_ensure(&r->buffer_creates, dev, &r->prim_bufs.data[i],
                               (size_t)embi_vec_at(&r->batches, i).count * sizeof(embi_prim),
@@ -2161,7 +2208,8 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
     const size_t off_stops = embi_align16(off_grads + (size_t)ng * sizeof(embi_gradient));
     const size_t off_frame = embi_align16(off_stops + (size_t)ns * sizeof(embi_stop));
     const size_t off_chan = embi_align16(off_frame + sizeof(embi_frame_params));
-    const size_t total = off_chan + 3u * 16u;
+    const size_t off_luts = off_chan + 3u * 16u;
+    const size_t total = off_luts + (size_t)nb * EMBI_LUT_WORDS * sizeof(uint32_t);
     ok = ok && embi_upload_ensure(r, total);
     if (!ok) {
         embi_log_error("render: embi_frame_end: buffer setup failed, frame dropped");
@@ -2207,14 +2255,27 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
             SDL_memcpy(mapped + off_chan + 16u * c, chan, sizeof chan);
         }
     }
+    for (uint32_t i = 0; i < nb; i++) {
+        /* The lookup table of batch i: the frame texture id bound at each slot, 0xFFFFFFFF for a slot with none. */
+        const embi_batch *b = &embi_vec_at(&r->batches, i);
+        uint32_t lut[EMBI_LUT_WORDS];
+        for (uint32_t k = 0; k < EMBI_LUT_WORDS; k++) {
+            lut[k] = UINT32_MAX;
+        }
+        for (uint32_t k = 0; k < b->ntex; k++) {
+            lut[k] = b->texs[k];
+        }
+        SDL_memcpy(mapped + off_luts + (size_t)i * sizeof lut, lut, sizeof lut);
+    }
     SDL_UnmapGPUTransferBuffer(dev, r->upload);
 
-    /* Growth copies of every atlas the frame samples go into cmd before the frame's own copies and
-     * the render pass. A failed copy leaves the layers pending; the frame still draws. */
+    /* Growth copies and staged uploads of every atlas the frame samples go into cmd before the frame's own copies and
+     * the render pass (a solo page names its atlas through owner). A failed copy leaves them pending; the frame still
+     * draws. */
     for (uint32_t i = 0; i < f->texs.len; i++) {
         const embi_tex_ref *t = &embi_vec_at(&f->texs, i);
-        if (t->atlas != nullptr && !embi_atlas_flush(t->atlas, cmd)) {
-            embi_log_error("render: embi_frame_end: an atlas growth copy failed");
+        if (t->owner != nullptr && !embi_atlas_flush(t->owner, cmd)) {
+            embi_log_error("render: embi_frame_end: an atlas upload or growth copy failed");
         }
     }
     SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(cmd);
@@ -2238,6 +2299,16 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
          * create a buffer per layer (and per frame in flight). The GPU runs the copy after the work recorded before it
          * that reads the buffer (SDL puts the barrier in). */
         SDL_UploadToGPUBuffer(cp, &src, &dst, false);
+        const SDL_GPUTransferBufferLocation lsrc = {
+            .transfer_buffer = r->upload,
+            .offset = (Uint32)(base + off_luts + (size_t)i * EMBI_LUT_WORDS * sizeof(uint32_t)),
+        };
+        const SDL_GPUBufferRegion ldst = {
+            .buffer = r->lut_bufs.data[i].buf,
+            .offset = 0,
+            .size = EMBI_LUT_WORDS * sizeof(uint32_t),
+        };
+        SDL_UploadToGPUBuffer(cp, &lsrc, &ldst, false);
     }
     const struct {
         SDL_GPUBuffer *buf;
@@ -2319,11 +2390,16 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
     SDL_GPUGraphicsPipeline *bound = nullptr;
     for (uint32_t i = 0; i < nb; i++) {
         const embi_batch *b = &embi_vec_at(&r->batches, i);
-        const SDL_GPUTextureSamplerBinding ts = {.texture = embi_batch_texture(r, b->tex),
-                                                 .sampler = r->sampler};
-        SDL_BindGPUFragmentSamplers(pass, 0, &ts, 1);
-        SDL_GPUBuffer *vs_bufs[3] = {r->prim_bufs.data[i].buf, r->xform_buf.buf, r->frame_buf.buf};
-        SDL_BindGPUVertexStorageBuffers(pass, 0, vs_bufs, 3);
+        /* The window's textures at slots 0..ntex-1, the blank array in the others (never sampled). */
+        SDL_GPUTextureSamplerBinding ts[EMBI_DRAW_TEXS];
+        for (uint32_t k = 0; k < EMBI_DRAW_TEXS; k++) {
+            ts[k].texture = embi_batch_texture(r, k < b->ntex ? b->texs[k] : EMBI_NO_TEX);
+            ts[k].sampler = r->sampler;
+        }
+        SDL_BindGPUFragmentSamplers(pass, 0, ts, EMBI_DRAW_TEXS);
+        SDL_GPUBuffer *vs_bufs[5] = {r->prim_bufs.data[i].buf, r->xform_buf.buf, r->frame_buf.buf,
+                                     r->lut_bufs.data[i].buf, r->border_buf.buf};
+        SDL_BindGPUVertexStorageBuffers(pass, 0, vs_bufs, 5);
         /* An LCD batch is drawn once per color channel; the others once. */
         const bool lcd = b->pipe == EMBI_PIPE_LCD;
         const bool three = lcd && r->lcd_pipeline[0] != nullptr;

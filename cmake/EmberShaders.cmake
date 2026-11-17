@@ -119,6 +119,17 @@ function(ember_add_shaders)
                 "EMBI_MAX_CLIP_DEPTH (render_types.h: '${_depth_c}') must equal MAX_CLIP_DEPTH "
                 "(shaders/lib/types.slang: '${_depth_s}')")
         endif()
+        # So does the number of textures a draw binds.
+        file(STRINGS "${_types_h}" _texs_c REGEX "^#define EMBI_DRAW_TEXS [0-9]+")
+        file(STRINGS "${_types_s}" _texs_s REGEX "^static const uint DRAW_TEXS = [0-9]+;")
+        string(REGEX REPLACE "[^0-9]" "" _texs_c "${_texs_c}")
+        string(REGEX REPLACE "[^0-9]" "" _texs_s "${_texs_s}")
+        if(NOT _texs_c MATCHES "^[0-9]+$" OR NOT _texs_s MATCHES "^[0-9]+$"
+           OR NOT _texs_c EQUAL _texs_s)
+            message(FATAL_ERROR
+                "EMBI_DRAW_TEXS (render_types.h: '${_texs_c}') must equal DRAW_TEXS "
+                "(shaders/lib/types.slang: '${_texs_s}')")
+        endif()
     endif()
 
     # Formats.

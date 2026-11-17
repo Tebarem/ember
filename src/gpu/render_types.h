@@ -10,9 +10,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "gpu/atlas.h" /* EMBI_ATLAS_MAX_SHARED */
+
 /* Primitive kinds. Bits 0..6 of embi_prim.kind hold one of these (the paint or box kind), bit 7
  * is EMBI_PRIM_OUTLINE, and bits 8..31 hold the index of the per-kind record: the border record,
- * the gradient record, or the atlas layer of an image. */
+ * the gradient record, or the atlas layer and texture id of an image (embi_tex_index). */
 enum {
     EMBI_PRIM_FILL = 0,
     EMBI_PRIM_BORDER = 1,
@@ -23,7 +25,7 @@ enum {
     EMBI_PRIM_SHADOW = 6, /* analytic box shadow (embi_frame_shadow): its record is in the border buffer */
     /* A layer or image drawn through a projective map (R3c, 3D transforms). The prim's xform index names two
      * consecutive xform records: the first holds the affine rows of the map (X, Y), the second the w row (see
-     * embi_frame_image_proj). The index bits hold the atlas layer, as for an image. */
+     * embi_frame_image_proj). The index bits hold the atlas layer and texture id, as for an image. */
     EMBI_PRIM_PLANE = 12,
     /* An image that needs its own record (a sub-rect uv, or nearest sampling): the index bits hold the record index in
      * the border buffer (embi_image_rec), which carries the atlas layer and the sampling state. */
@@ -34,6 +36,35 @@ enum {
  * gradient). A box prim has this bit clear. */
 #define EMBI_PRIM_OUTLINE 0x80u
 #define EMBI_PRIM_KIND_MASK 0x7Fu
+
+/* Textures a draw samples: the fragment stage binds this many 2D array textures (shaders/box.slang). Must equal
+ * DRAW_TEXS in shaders/lib/types.slang. A batch (one draw) has a window of at most this many distinct textures. */
+#define EMBI_DRAW_TEXS 12
+
+/* The index of an image prim (EMBI_PRIM_IMAGE, EMBI_PRIM_PLANE: the kind word's bits 8..31) and the `layer` field of an
+ * image record (embi_image_rec) hold two fields: the atlas layer in the low 8 bits (the atlas has at most 64 layers) and
+ * a texture id in bits 8..23. The texture id is the prim's index in the frame's texture list (embi_frame_tex_slot), at
+ * most EMBI_TEX_ID_MAX. It names the texture, not a bound slot: the prim does not change with the batch it lands in. The
+ * vertex shader maps the id to the slot of the batch through the batch's lookup table. Same as embiTexLayer and embiTexId
+ * in shaders/lib/types.slang. */
+#define EMBI_TEX_LAYER_BITS 8u
+#define EMBI_TEX_ID_BITS 16u
+#define EMBI_TEX_ID_MAX ((1u << EMBI_TEX_ID_BITS) - 1u)
+
+static inline uint32_t embi_tex_index(uint32_t layer, uint32_t tex_id)
+{
+    return (layer & ((1u << EMBI_TEX_LAYER_BITS) - 1u)) | (tex_id << EMBI_TEX_LAYER_BITS);
+}
+
+static inline uint32_t embi_tex_layer(uint32_t index)
+{
+    return index & ((1u << EMBI_TEX_LAYER_BITS) - 1u);
+}
+
+static inline uint32_t embi_tex_id(uint32_t index)
+{
+    return (index >> EMBI_TEX_LAYER_BITS) & EMBI_TEX_ID_MAX;
+}
 
 /* Longest clip chain the fragment shader walks. Must equal MAX_CLIP_DEPTH in
  * shaders/lib/types.slang; the configure step checks it (cmake/EmberShaders.cmake). */
@@ -167,6 +198,8 @@ typedef struct embi_qcurve {
     float x1, y1;
 } embi_qcurve;
 
+static_assert(EMBI_TEX_LAYER_BITS + EMBI_TEX_ID_BITS == 24, "the layer and the texture id fill the 24 index bits");
+static_assert(EMBI_ATLAS_MAX_SHARED <= (1u << EMBI_TEX_LAYER_BITS), "the atlas layers fit the layer field");
 static_assert(sizeof(embi_prim) == 64, "embi_prim must be 64 bytes");
 static_assert(offsetof(embi_prim, outline) == 48, "outline words start at byte 48");
 static_assert(sizeof(embi_qcurve) == 24, "embi_qcurve must be 24 bytes");

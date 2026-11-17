@@ -86,6 +86,25 @@ static const uint KIND_IMAGE_REC = 13;
 static const uint KIND_OUTLINE = 0x80u;
 static const uint KIND_MASK = 0x7Fu;
 
+// Textures per draw (EMBI_DRAW_TEXS in render_types.h): the fragment stage binds this many
+// sampled texture arrays, and a batch's lookup table has one word per bound slot.
+static const uint DRAW_TEXS = 12;
+
+// The image index (the kind word's bits 8.., 24 bits) of an IMAGE or PLANE prim, and the layer field
+// of an image record (EMBI_PRIM_IMAGE_REC), hold two fields: the atlas layer in the low 8 bits and
+// the texture id (the texture's index in the frame's texture list) in bits 8..23. Same as
+// embi_tex_index(), embi_tex_layer() and embi_tex_id() in render_types.h. The id is not a bound
+// slot: the vertex shader maps it to the slot of the batch (texSlot in box.slang).
+uint embiTexLayer(uint index)
+{
+    return index & 255u;
+}
+
+uint embiTexId(uint index)
+{
+    return (index >> 8) & 0xFFFFu;
+}
+
 // Unpacks an RGBA8 value (r in the low byte) into floats in [0, 1].
 float4 embiUnpackRGBA8(uint c)
 {
@@ -150,7 +169,7 @@ Border loadBorder(ByteAddressBuffer b, uint i)
 }
 
 // An image record (EMBI_PRIM_IMAGE_REC, embi_image_rec in render_types.h): the uv clamp rect, the size of one
-// texel in uv, the atlas layer and the nearest flag.
+// texel in uv, the atlas layer (low 8 bits) with the texture id (bits 8..23) in `layer`, and the nearest flag.
 struct ImageRec {
     float4 clamp;
     float2 texel;
