@@ -36,9 +36,14 @@
 // The sampler is linear, clamp to edge. A composited layer (see gpu/layer.h) is an image of its own
 // texture, so it takes this path with its opacity as the tint.
 //
+// Textures: a draw binds up to 12 (EMBI_DRAW_TEXS) texture arrays, one per slot. An image prim carries the
+// id of its texture (not a slot) next to its atlas layer, see embiTexId in lib/types.slang. The vertex
+// shader looks the id up in the batch's table (gVsTexLut, word k = the id bound at slot k) and passes the
+// slot to the fragment shader, which samples that slot. A frame of up to 12 textures is one draw.
+//
 // Output is premultiplied. The pipeline blends ONE, ONE_MINUS_SRC_ALPHA.
-//! vs: samplers=0 storage_textures=0 storage_buffers=3 uniform_buffers=0
-//! fs: samplers=1 storage_textures=0 storage_buffers=8 uniform_buffers=0
+//! vs: samplers=0 storage_textures=0 storage_buffers=5 uniform_buffers=0
+//! fs: samplers=12 storage_textures=0 storage_buffers=8 uniform_buffers=0
 
 #include "lib/paint.slang"
 #include "lib/outline.slang"
@@ -47,15 +52,20 @@
 EMB_VS_SSBO(gVsPrims, 0);
 EMB_VS_SSBO(gVsXforms, 1);
 EMB_VS_SSBO(gVsFrame, 2);
+// The batch's texture lookup table: 16 words, word k = the id of the texture bound at slot k (0xFFFFFFFF for none).
+EMB_VS_SSBO(gVsTexLut, 3);
+// The border buffer again (the fragment stage has it too): the vertex shader reads the image records
+// of EMBI_PRIM_IMAGE_REC prims for their texture id.
+EMB_VS_SSBO(gVsBorders, 4);
 
 // The Slug blob buffer (src/gpu/slug.c). Fragment storage slot 6, after the six shared slots of
 // paint.slang. Every batch binds it, even one without outlines.
-EMB_FS_SSBO(fsSlugData, 7, 107, 6);
+EMB_FS_SSBO(fsSlugData, 18, 118, 6);
 
 // Fragment storage slot 7: one float, the subpixel offset in device px (-1/3, 0, 1/3) of the color
 // channel the current LCD text draw writes (render.c draws LCD text prims three times, with write
 // masks R, G and B, binding a different buffer each time). Unused by every other prim.
-EMB_FS_SSBO(fsChan, 8, 108, 7);
+EMB_FS_SSBO(fsChan, 19, 119, 7);
 
 // Text prims (solid outline prims with the text bits in the kind word's index field, mirrored from
 // render.c): bit 0 text, bit 1 LCD, bits 2..9 total stem darkening in 1/512 device px.
@@ -65,17 +75,34 @@ static const uint TEXT_LCD_BIT = 2u;
 static const float DARKEN_BOOST = 0.84;
 
 
-// Atlas pages: one 2D array texture, one layer per shared page (src/gpu/atlas.c). The layer is the
-// third coordinate of the sample. Sampled through the combined form on SPIR-V and the separate
-// texture and sampler on DXIL and Metal. The two spellings are needed because Slang's Sampler2DArray
-// puts its sampler in space0 on DXIL, while SDL reads fragment samplers from space2. __target_switch
-// keeps one set per target, and an unused global is dropped from the output, so the other set's
-// binding numbers never reach the shader. The vk binding numbers of the separate set are distinct
-// from the combined one only to keep Slang from reporting overlaps. A solo image or a layer is a
-// one-layer array of its own, sampled at layer 0 through the same bindings.
-[[vk::binding(0, 2)]] Sampler2DArray<float4> gFsAtlasCombined : register(t31, space2);
-[[vk::binding(20, 2)]] Texture2DArray<float4> gFsAtlasTex : register(t0, space2);
-[[vk::binding(21, 2)]] SamplerState gFsAtlasSamp : register(s0, space2);
+// Sampled textures: EMBI_DRAW_TEXS = 12 slots, each a 2D array texture (one layer per shared atlas page; a
+// solo image or a layer is a one-layer array of its own, sampled at layer 0), all with one sampler. The
+// layer is the third coordinate of the sample. Sampled through the combined form on SPIR-V and the
+// separate texture and sampler on DXIL and Metal. The two spellings are needed because Slang's
+// Sampler2DArray puts its sampler in space0 on DXIL, while SDL reads fragment samplers from space2.
+// __target_switch keeps one set per target, and an unused global is dropped from the output, so the
+// other set's binding numbers never reach the shader. EMB_TEX arguments: the slot k (the SPIR-V
+// binding and the DXIL and Metal t and s register), a DXIL register for the combined form, and
+// distinct SPIR-V bindings for the texture and the sampler of the separate form (only to keep Slang
+// from reporting overlaps). See lib/bind.slang.
+#define EMB_TEX(k, rc, vt, vs) \
+    [[vk::binding(k, 2)]] Sampler2DArray<float4> gFsTexC##k : register(t##rc, space2); \
+    [[vk::binding(vt, 2)]] Texture2DArray<float4> gFsTexT##k : register(t##k, space2); \
+    [[vk::binding(vs, 2)]] SamplerState gFsTexS##k : register(s##k, space2)
+
+EMB_TEX(0, 32, 20, 40);
+EMB_TEX(1, 33, 21, 41);
+EMB_TEX(2, 34, 22, 42);
+EMB_TEX(3, 35, 23, 43);
+EMB_TEX(4, 36, 24, 44);
+EMB_TEX(5, 37, 25, 45);
+EMB_TEX(6, 38, 26, 46);
+EMB_TEX(7, 39, 27, 47);
+EMB_TEX(8, 40, 28, 48);
+EMB_TEX(9, 41, 29, 49);
+EMB_TEX(10, 42, 30, 50);
+EMB_TEX(11, 43, 31, 51);
+
 
 struct VSOut {
     float4 pos : SV_Position;
@@ -83,7 +110,48 @@ struct VSOut {
     float2 em : TEXCOORD1;      // outline only: the em point
     nointerpolation uint prim : TEXCOORD2;
     nointerpolation float2 foot : TEXCOORD3;   // outline only: device px per em unit, along em x, y
+    nointerpolation uint tex : TEXCOORD4;      // image prims: the bound slot (0..11) of the prim's texture
 };
+
+// The slot of the batch's lookup table that holds texture id `id` (the id a prim carries, see
+// embiTexId). 0 when the table has no such id (a prim whose texture is not bound samples slot 0).
+uint texSlot(uint id)
+{
+    uint slot = 0u;
+    for (uint q = 0u; q < 3u; q++) {
+        const uint4 w = gVsTexLut.Load4(q * 16u);
+        if (w.x == id) {
+            slot = q * 4u;
+        }
+        if (w.y == id) {
+            slot = q * 4u + 1u;
+        }
+        if (w.z == id) {
+            slot = q * 4u + 2u;
+        }
+        if (w.w == id) {
+            slot = q * 4u + 3u;
+        }
+    }
+    return slot;
+}
+
+// The texture id of an image prim (IMAGE, PLANE, IMAGE_REC), 0 for any other prim.
+uint primTexId(Prim p)
+{
+    if ((p.kind & KIND_OUTLINE) != 0u) {
+        return 0u;
+    }
+    const uint kind = p.kind & KIND_MASK;
+    const uint index = p.kind >> 8;
+    if (kind == KIND_IMAGE || kind == KIND_PLANE) {
+        return embiTexId(index);
+    }
+    if (kind == KIND_IMAGE_REC) {
+        return embiTexId(loadImageRec(gVsBorders, index).layer);
+    }
+    return 0u;
+}
 
 
 [shader("vertex")]
@@ -101,6 +169,7 @@ VSOut vsMain(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     o.em = float2(0.0, 0.0);
     o.foot = float2(0.0, 0.0);
     o.local = float2(0.0, 0.0);
+    o.tex = texSlot(primTexId(p));
 
     if ((p.kind & KIND_MASK) == KIND_PLANE && (p.kind & KIND_OUTLINE) == 0u) {
         // A projective plane (3D transforms): X and Y from the first xform record, W = a lx + b ly + c from the
@@ -173,16 +242,42 @@ VSOut vsMain(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 }
 
 
-// Samples layer `layer` of the atlas at uv. The result is premultiplied, as the atlas stores it.
-float4 sampleAtlas(float2 uv, uint layer)
+// Samples layer `layer` of the texture bound at `slot` at uv. The result is premultiplied, as the atlas stores it.
+float4 sampleTex(uint slot, float2 uv, uint layer)
 {
     const float3 uvl = float3(uv, float(layer));
     __target_switch
     {
     case spirv:
-        return gFsAtlasCombined.SampleLevel(uvl, 0);
+        switch (slot) {
+        case 0u: return gFsTexC0.SampleLevel(uvl, 0);
+        case 1u: return gFsTexC1.SampleLevel(uvl, 0);
+        case 2u: return gFsTexC2.SampleLevel(uvl, 0);
+        case 3u: return gFsTexC3.SampleLevel(uvl, 0);
+        case 4u: return gFsTexC4.SampleLevel(uvl, 0);
+        case 5u: return gFsTexC5.SampleLevel(uvl, 0);
+        case 6u: return gFsTexC6.SampleLevel(uvl, 0);
+        case 7u: return gFsTexC7.SampleLevel(uvl, 0);
+        case 8u: return gFsTexC8.SampleLevel(uvl, 0);
+        case 9u: return gFsTexC9.SampleLevel(uvl, 0);
+        case 10u: return gFsTexC10.SampleLevel(uvl, 0);
+        default: return gFsTexC11.SampleLevel(uvl, 0);
+        }
     default:
-        return gFsAtlasTex.SampleLevel(gFsAtlasSamp, uvl, 0);
+        switch (slot) {
+        case 0u: return gFsTexT0.SampleLevel(gFsTexS0, uvl, 0);
+        case 1u: return gFsTexT1.SampleLevel(gFsTexS1, uvl, 0);
+        case 2u: return gFsTexT2.SampleLevel(gFsTexS2, uvl, 0);
+        case 3u: return gFsTexT3.SampleLevel(gFsTexS3, uvl, 0);
+        case 4u: return gFsTexT4.SampleLevel(gFsTexS4, uvl, 0);
+        case 5u: return gFsTexT5.SampleLevel(gFsTexS5, uvl, 0);
+        case 6u: return gFsTexT6.SampleLevel(gFsTexS6, uvl, 0);
+        case 7u: return gFsTexT7.SampleLevel(gFsTexS7, uvl, 0);
+        case 8u: return gFsTexT8.SampleLevel(gFsTexS8, uvl, 0);
+        case 9u: return gFsTexT9.SampleLevel(gFsTexS9, uvl, 0);
+        case 10u: return gFsTexT10.SampleLevel(gFsTexS10, uvl, 0);
+        default: return gFsTexT11.SampleLevel(gFsTexS11, uvl, 0);
+        }
     }
 }
 
@@ -547,7 +642,7 @@ float4 fsMain(VSOut i) : SV_Target
             uv = (floor(uv / rec.texel) + 0.5) * rec.texel;
         }
         uv = clamp(uv, rec.clamp.xy, rec.clamp.zw);
-        pm = sampleAtlas(uv, rec.layer) * premul(embiUnpackRGBA8(p.color));
+        pm = sampleTex(i.tex, uv, embiTexLayer(rec.layer)) * premul(embiUnpackRGBA8(p.color));
     } else if (!outline && (kind == KIND_IMAGE || kind == KIND_PLANE)) {
         // The sample point is the local point clamped to the rect, so the anti-aliasing fringe
         // takes the edge texels instead of reaching into the neighboring atlas slots.
@@ -555,7 +650,7 @@ float4 fsMain(VSOut i) : SV_Target
         const float2 st = (lp - p.rect.xy) / p.rect.zw;
         const float2 uv = lerp(p.extra.xy, p.extra.zw, st);
         // Modulate by the tint (premultiplied too). White, opaque is the identity.
-        pm = sampleAtlas(uv, index) * premul(embiUnpackRGBA8(p.color));
+        pm = sampleTex(i.tex, uv, embiTexLayer(index)) * premul(embiUnpackRGBA8(p.color));
     }
 
     // Clip chain. Each clip is anti-aliased in its own space, and the walk is bounded by the

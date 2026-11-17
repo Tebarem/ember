@@ -496,8 +496,8 @@ EMB_TEST(batch_image_drawn_after_growth_in_same_frame)
 
 #define SOLO_W 1100u /* a side above the solo limit: a texture of its own */
 
-/* An atlas image, a solo image, then another atlas image of the same page: the solo image breaks
- * the batch before it, and the second atlas image breaks it again. Three draws. */
+/* An atlas image, a solo image, then another atlas image of the same page: the solo image takes its
+ * own texture slot, and the batch's lookup table sends each prim to its texture. One draw. */
 static void scene_atlas_solo_atlas(embi_frame *f, void *user)
 {
     const embi_atlas_region *reg = user; /* reg[0] and reg[2]: atlas, reg[1]: solo */
@@ -511,7 +511,7 @@ static void scene_atlas_solo_atlas(embi_frame *f, void *user)
     embi_frame_image(f, rb, zero, reg[2], uv, RGBA(255, 255, 255, 255), 0, 0);
 }
 
-EMB_TEST(batch_atlas_solo_atlas_is_three_draws)
+EMB_TEST(batch_atlas_solo_atlas_is_one_draw)
 {
     brig rg;
     if (!brig_open(&rg, 32, 8)) {
@@ -538,7 +538,7 @@ EMB_TEST(batch_atlas_solo_atlas_is_three_draws)
     SDL_free(px);
 
     const uint32_t draws = brig_frame(&rg, cmd, scene_atlas_solo_atlas, reg);
-    EMB_CHECK_EQ_INT(draws, 3);
+    EMB_CHECK_EQ_INT(draws, 1);
 
     uint8_t *out = brig_read(&rg);
     EMB_REQUIRE(out != nullptr);
@@ -555,8 +555,8 @@ EMB_TEST(batch_atlas_solo_atlas_is_three_draws)
     brig_close(&rg);
 }
 
-/* A region frame: the region clear is its own draw, and the atlas image is the second. */
-EMB_TEST(batch_region_frame_is_two_draws)
+/* A region frame with an opaque clear color: the region clear is a plain fill in the main batch, so it is one draw. */
+EMB_TEST(batch_region_frame_is_one_draw)
 {
     brig rg;
     if (!brig_open(&rg, 64, 16)) {
@@ -595,7 +595,7 @@ EMB_TEST(batch_region_frame_is_two_draws)
     embi_frame_end(f, cmd, rg.tex, true, RGBA(0, 0, 255, 255));
     SDL_SubmitGPUCommandBuffer(cmd);
     SDL_WaitForGPUIdle(rg.dev);
-    EMB_CHECK_EQ_INT(embi_renderer_last_draw_calls(rg.r), 2);
+    EMB_CHECK_EQ_INT(embi_renderer_last_draw_calls(rg.r), 1);
 
     uint8_t *out = brig_read(&rg);
     EMB_REQUIRE(out != nullptr);

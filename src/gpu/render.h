@@ -4,7 +4,7 @@
  * atlas images) and outlines (glyphs and paths, see gpu/path.h and gpu/slug.h) through one
  * ubershader pipeline, with transforms, rounded-rect clips, and one upload pass per frame. Prims
  * are drawn in the order they were recorded. A frame draws in as few batches as its textures
- * allow.
+ * allow (up to 12 textures per draw).
  *
  * Usage, one frame:
  *     embi_frame *f = embi_frame_begin(r, w, h, scale);
@@ -168,8 +168,8 @@ void embi_frame_image_proj(embi_frame *f, const float rect[4], embi_atlas_region
  * (0, 0) is the top-left of the image and (1, 1) the bottom-right. Pass {0, 0, 1, 1} for the whole
  * image. Sampling is linear and clamped to the edge. The sampled texel is multiplied by tint
  * (RGBA8 non-premultiplied, so white is the identity). img must come from embi_atlas_alloc and
- * have been uploaded. Images of different atlas pages share a batch (the pages are layers of one
- * array), while a solo image or a layer (a texture of its own) starts a new batch. */
+ * have been uploaded. A draw samples up to EMBI_DRAW_TEXS (12) textures (an atlas array, a solo image or a layer each count
+ * one), so images of different atlas pages, solo images and layers share one draw; a 13th texture starts a new one. */
 void embi_frame_image(embi_frame *f, const float rect[4], const float radii[4],
                       embi_atlas_region img, const float uv[4], uint32_t tint_rgba, uint32_t xform,
                       uint32_t clip);

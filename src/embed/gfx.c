@@ -2041,23 +2041,26 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
 bool embi_gfx_blit(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src, uint32_t sw, uint32_t sh,
                    SDL_GPUTexture *dst, uint32_t dw, uint32_t dh)
 {
-    embi_layer L;
-    memset(&L, 0, sizeof L);
-    L.tex = src;
-    L.w = sw;
-    L.h = sh;
-    L.tex_w = sw;
-    L.tex_h = sh;
-    embi_frame *f = embi_frame_begin(gx->r, dw, dh, 1.0f);
-    if (f == nullptr) {
+    if (gx == nullptr || cmd == nullptr || src == nullptr || dst == nullptr || sw == 0 || sh == 0 || dw == 0 || dh == 0) {
         return false;
     }
-    const float srcr[4] = {0.0f, 0.0f, (float)sw, (float)sh};
-    const float dstr[4] = {0.0f, 0.0f, (float)dw, (float)dh};
-    const float radii[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    embi_frame_layer(f, &L, srcr, dstr, radii, 1.0f, 0, 0);
-    embi_frame_end(f, cmd, dst, true, 0);
-    embi_gpu_ctr_.blits++; /* the present copy is a fullscreen draw of the renderer, not SDL_BlitGPUTexture: counted here */
+    /* The present copy is one SDL_BlitGPUTexture of the whole source over the whole destination, not a frame of the
+     * renderer: no pipeline, prim or storage buffer is set up. The view texture (SAMPLER | COLOR_TARGET) and the
+     * swapchain share the renderer's format (view.c takes it from the swapchain), so the blit converts nothing; the
+     * destination is overwritten, so its old contents are not loaded. The filter only matters when the sizes differ. */
+    SDL_GPUBlitInfo bi;
+    memset(&bi, 0, sizeof bi);
+    bi.source.texture = src;
+    bi.source.w = sw;
+    bi.source.h = sh;
+    bi.destination.texture = dst;
+    bi.destination.w = dw;
+    bi.destination.h = dh;
+    bi.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    bi.flip_mode = SDL_FLIP_NONE;
+    bi.filter = (sw != dw || sh != dh) ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+    bi.cycle = false;
+    embi_gpu_blit(cmd, &bi);
     return true;
 }
 

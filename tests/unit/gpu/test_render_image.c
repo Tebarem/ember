@@ -516,7 +516,7 @@ EMB_TEST(image_solo_page_for_a_wide_image_samples_its_halves)
     rig_close(&rg);
 }
 
-static void scene_three_draws(embi_frame *f, void *user)
+static void scene_three_images(embi_frame *f, void *user)
 {
     (void)user;
     const float radii[4] = {0, 0, 0, 0};
@@ -529,14 +529,14 @@ static void scene_three_draws(embi_frame *f, void *user)
     embi_frame_image(f, c, radii, g_tiny_reg, uv, RGBA(255, 255, 255, 255), 0, 0);
 }
 
-EMB_TEST(page_changes_split_batches)
+EMB_TEST(page_changes_share_one_batch)
 {
     rig rg;
     if (!rig_open(&rg, 32, 16)) {
         rig_close(&rg);
         EMB_SKIP("no GPU device");
     }
-    /* Shared page, then a solo page, then the shared page again: three batches. */
+    /* Shared page, then a solo page, then the shared page again: each texture takes a slot of one draw. */
     const uint32_t w = 1100;
     g_wide = SDL_calloc((size_t)w * 2u, 4u);
     EMB_REQUIRE(g_wide != nullptr);
@@ -545,8 +545,8 @@ EMB_TEST(page_changes_split_batches)
     uploads up = {.atlas = rg.atlas,
                   .n = 2,
                   .item = {{&g_tiny_reg, g_tiny, 16}, {&g_wide_reg, g_wide, w * 4u}}};
-    const uint32_t draws = rig_draw(&rg, &up, scene_three_draws, nullptr, true, 0);
-    EMB_CHECK_EQ_INT(draws, 3);
+    const uint32_t draws = rig_draw(&rg, &up, scene_three_images, nullptr, true, 0);
+    EMB_CHECK_EQ_INT(draws, 1);
     SDL_free(g_wide);
     g_wide = nullptr;
     rig_close(&rg);
