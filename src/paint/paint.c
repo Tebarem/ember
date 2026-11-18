@@ -256,9 +256,8 @@ bool embi_pb_color(const embi_style *s, const embi_value *v, uint32_t *rgba)
     return true;
 }
 
-float embi_pb_opacity(const embi_style *s)
+static float opacity_of(const embi_value *v)
 {
-    const embi_value *v = s != nullptr ? embi_style_value(s, EMBI_PROP_opacity) : nullptr;
     if (v == nullptr || v->kind != EMBI_V_NUMBER) {
         return 1.0f;
     }
@@ -267,6 +266,28 @@ float embi_pb_opacity(const embi_style *s)
         return 0.0f;
     }
     return a > 1.0f ? 1.0f : a;
+}
+
+float embi_pb_opacity(const embi_style *s)
+{
+    return opacity_of(s != nullptr ? embi_style_value(s, EMBI_PROP_opacity) : nullptr);
+}
+
+/* The animated value of prop of the element of f that is newer than the box style (a compositor animation sampled without
+ * a restyle), or nullptr. */
+static const embi_value *live_of(const embi_pst *p, const embi_frag *f, embi_prop_id prop)
+{
+    if (p->se == nullptr || f->box == nullptr || f->box->el == nullptr || f->box->pe != 0) {
+        return nullptr;
+    }
+    return embi_style_live_value(p->se, f->box->el, prop);
+}
+
+/* The opacity of the box of f: its live one when its animation was sampled after its style was written. */
+static float frag_alpha(const embi_pst *p, const embi_frag *f, const embi_style *s)
+{
+    const embi_value *lv = live_of(p, f, EMBI_PROP_opacity);
+    return lv != nullptr ? opacity_of(lv) : embi_pb_opacity(s);
 }
 
 bool embi_pb_hidden(const embi_style *s)
@@ -889,6 +910,9 @@ static void rec_push(embi_pst *p, const embi_frag *k, uint8_t kind, uint32_t fir
     memset(&r, 0, sizeof r);
     r.f = k;
     r.el = embi_pb_frag_element(k);
+    if (p->grp != 0) {
+        flags |= EMBI_PRF_GROUPED;
+    }
     r.first = first;
     r.count = p->d->items.len - first;
     r.ctx = p->cur_ctx;
@@ -1712,7 +1736,7 @@ static const embi_frag *paint_inline_group(embi_pst *p, const embi_frag *g, floa
                                            uint32_t xf, uint32_t clip)
 {
     embi_dl *d = p->d;
-    float alpha = embi_pb_opacity(fstyle(g));
+    float alpha = frag_alpha(p, g, fstyle(g));
     uint32_t begin = d->items.len;
     bool layer = alpha < 1.0f;
     if (layer) {
@@ -1950,6 +1974,10 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
 {
     embi_dl *d = p->d;
     const embi_style *s = fstyle(f);
+    const bool plain = p->rec_plain;
+    const uint32_t xf_lo = plain ? p->rec_xf_lo : 0, xf_own = plain ? p->rec_xf_own : 0;
+    p->rec_plain = false;
+    const uint32_t clip_lo = d->clips.len;
     clip_parent = abs_clip(p, f, kx, ky, xf, clip_parent);
     uint32_t ctx_index = d->ctxs.len;
     embi_dctx c = {d->items.len, 0, parent_ctx};
@@ -1967,7 +1995,8 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
         embi_vec_push(p->prec, mk);
     }
     if (p->rec != nullptr) {
-        embi_pctx_rec r = {f, kx, ky, p->rec_xf_parent, p->rec_clip_parent, parent_ctx, 0};
+        embi_pctx_rec r = {f, kx, ky, p->rec_xf_parent, p->rec_clip_parent, parent_ctx, 0, xf_lo, 0, clip_lo, 0, xf_own,
+                           (uint8_t)((plain ? EMBI_PCF_PLAIN : 0u) | (p->grp != 0 ? EMBI_PCF_GRPIN : 0u))};
         embi_vec_push(p->rec, r);
     }
     uint32_t begin = d->items.len;
@@ -1984,8 +2013,13 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
     embi_pb_comp_scan(es, &cc);
     bool comp = embi_pb_comp_group(&cc);
     bool layer = alpha < 1.0f || fx_n > 0 || comp;
-    if (layer) {
+    /* The content of a plain opacity group is recorded like any other: its items keep their places unless the group closes
+     * as one item or none (below). A filter or a composite group moves what is inside. */
+    const bool hold = layer && (fx_n > 0 || comp);
+    if (hold) {
         p->no_rec++;
+    } else if (layer) {
+        p->grp++;
     }
     const uint32_t nblend0 = p->nblend;
     if (comp) {
@@ -2074,6 +2108,8 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
     p->cur_ctx = saved_ctx;
     if (p->rec != nullptr) {
         p->rec->data[ctx_index].sub_end = d->ctxs.len;
+        p->rec->data[ctx_index].xf_hi = d->xforms.len;
+        p->rec->data[ctx_index].clip_hi = d->clips.len;
     }
     /* A stacking context is an isolated group: when a blend group, or a backdrop-filter below a backdrop root, is inside a
      * context that has no group of its own, its items get one (composite.c). The root context never isolates. */
@@ -2114,11 +2150,88 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
         }
     }
     if (layer) {
-        p->no_rec--;
+        if (hold) {
+            p->no_rec--;
+        } else {
+            p->grp--;
+        }
         finish_layer(p, begin, ctx_index, alpha);
+        const bool kept = begin < d->items.len && d->items.data[begin].kind == EMBI_DI_LAYER_BEGIN &&
+                          d->ctxs.data[ctx_index].first == begin;
+        if (!hold && !kept && p->prec != nullptr && p->prec->len > rmark + 1u) {
+            /* the group closed as one item or none: the items the records name moved. The records go, the marker stays, and
+             * the elements are repainted by context. */
+            for (uint32_t k = rmark + 1u; k < p->prec->len; k++) {
+                const embi_prec *dr = &p->prec->data[k];
+                if (dr->el == nullptr || p->unrec == nullptr) {
+                    continue;
+                }
+                bool added = false;
+                uint64_t *v = embi_hashmap_ref(p->unrec, (uint64_t)(uintptr_t)dr->el, 1, &added);
+                *v |= 1u | (uint64_t)(dr->flags & (EMBI_PRF_CTL | EMBI_PRF_FOCUSED));
+            }
+            p->prec->len = rmark + 1u;
+        }
+        if (p->rec != nullptr && kept && d->items.data[begin].sub == 0 && !hold) {
+            p->rec->data[ctx_index].flags |= EMBI_PCF_LAYER; /* a plain opacity group: its f[0] is the opacity */
+        }
     } else {
         d->ctxs.data[ctx_index].end = d->items.len;
     }
+}
+
+/* The own transform of the stacking context f under xf_parent: 0 when it has none, 1 with the matrix in m, -1 when it is a
+ * plane of a 3D context or does not draw (see paint_int.h). It follows paint_ctx step by step, for a transform that moves in
+ * place. */
+int embi_paint_ctx_matrix(embi_pst *p, const embi_frag *f, float kx, float ky, uint32_t xf_parent, const embi_value *live,
+                          float m[6])
+{
+    const embi_style *s = fstyle(f);
+    if (s == nullptr) {
+        return 0;
+    }
+    float bb[4] = {kx, ky, f->w, f->h};
+    bool own = embi_lay_has_transform(s);
+    bool part = p->c3 != nullptr && embi_p3_participant(p, f);
+    if (!own && !part && !embi_lay_preserve3d_used(s)) {
+        return 0;
+    }
+    embi_m4 om, pm, rel;
+    embi_lay_box_matrix_live(s, live, bb, p->vw, p->vh, p->rem, &om);
+    if (!embi_m4_invertible(&om)) {
+        return -1;
+    }
+    if (parent_perspective(p, f, &pm)) {
+        embi_m4_mul(&pm, &om, &rel);
+    } else {
+        rel = om;
+    }
+    if (part) {
+        return -1;
+    }
+    double h[9];
+    embi_m4_plane(&rel, h);
+    if (!embi_lay_preserve3d_used(s) && embi_lay_backface_hidden(s) && embi_h3_det(h) < 0.0) {
+        return -1;
+    }
+    bool affine = fabs(h[6]) < 1e-9 && fabs(h[7]) < 1e-9 && h[8] > 0.0;
+    if (!affine || embi_lay_preserve3d_used(s)) {
+        return -1;
+    }
+    double mm[9] = {h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8]};
+    if (xf_parent != 0) {
+        const float *pmf = p->d->xforms.data[xf_parent].m;
+        double pa[9] = {pmf[0], pmf[2], pmf[4], pmf[1], pmf[3], pmf[5], 0.0, 0.0, 1.0};
+        embi_h3_mul(pa, mm, mm);
+    }
+    double w = fabs(mm[8]) > 1e-12 ? mm[8] : 1.0;
+    m[0] = (float)(mm[0] / w);
+    m[1] = (float)(mm[3] / w);
+    m[2] = (float)(mm[1] / w);
+    m[3] = (float)(mm[4] / w);
+    m[4] = (float)(mm[2] / w);
+    m[5] = (float)(mm[5] / w);
+    return 1;
 }
 
 /* Paints the stacking context f (its box at kx, ky) under the transform and clip of its parent state. */
@@ -2129,6 +2242,7 @@ static void paint_ctx(embi_pst *p, const embi_frag *f, float kx, float ky, uint3
     float bb[4] = {kx, ky, f->w, f->h};
     uint32_t xf;
     p->d->cur_scroll = embi_pb_xform_scroll(p->d, xf_parent);
+    p->rec_plain = false;
     if (f == p->root && p->html != nullptr) {
         /* The document element's own opacity and transform apply to the one context of root and html. */
         xf = embi_pb_box_xform(p, s, bb, xf_parent);
@@ -2143,16 +2257,20 @@ static void paint_ctx(embi_pst *p, const embi_frag *f, float kx, float ky, uint3
         return;
     }
     xf = xf_parent;
+    p->rec_xf_lo = p->d->xforms.len;
+    p->rec_xf_own = 0;
+    bool persp = false;
     if (s != nullptr) {
         bool own = embi_lay_has_transform(s);
         bool part = p->c3 != nullptr && embi_p3_participant(p, f);
         if (own || part || embi_lay_preserve3d_used(s)) {
             embi_m4 om, pm, rel;
-            embi_lay_box_matrix(s, bb, p->vw, p->vh, p->rem, &om);
+            embi_lay_box_matrix_live(s, live_of(p, f, EMBI_PROP_transform), bb, p->vw, p->vh, p->rem, &om);
             if (!embi_m4_invertible(&om)) {
                 return; /* a singular transform (scale3d(2, 2, 0)) draws nothing */
             }
             if (parent_perspective(p, f, &pm)) {
+                persp = true;
                 embi_m4_mul(&pm, &om, &rel);
             } else {
                 rel = om;
@@ -2173,11 +2291,13 @@ static void paint_ctx(embi_pst *p, const embi_frag *f, float kx, float ky, uint3
                 return;
             }
             xf = xform_of_plane(p, h, xf_parent);
+            p->rec_xf_own = xf;
         }
     }
     p->rec_xf_parent = xf_parent;
     p->rec_clip_parent = clip_parent;
-    embi_pb_paint_body(p, f, kx, ky, bb, xf, clip_parent, parent_ctx, embi_pb_opacity(s));
+    p->rec_plain = !persp && p->c3 == nullptr; /* a perspective or a 3D context is not repeated outside the walk */
+    embi_pb_paint_body(p, f, kx, ky, bb, xf, clip_parent, parent_ctx, frag_alpha(p, f, s));
 }
 
 /* Whether the box background of a style paints anything (for the propagation to the canvas). */

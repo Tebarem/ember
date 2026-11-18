@@ -57,6 +57,11 @@ typedef struct tlens {
 } tlens;
 
 typedef EMBI_VEC(uint32_t) u32_vec;
+/* A transform entry that an animation moved, with the matrix it had. */
+typedef struct anim_undo {
+    uint32_t xf;
+    float m[6];
+} anim_undo;
 
 struct embi_paint_cache {
     embi_dl master;
@@ -66,6 +71,8 @@ struct embi_paint_cache {
     bool idx_valid;            /* emap and ctl_ids describe prec */
     embi_hashmap emap;         /* element -> 1 + the index of its last record (the others by embi_prec.next) */
     u32_vec ctl_ids; /* the records of form controls */
+    embi_hashmap cmap;         /* element -> 1 + its stacking context (UINT32_MAX: it has several) */
+    u32_vec crec;              /* context -> the index of its marker record (UINT32_MAX: none) */
     bool layers_valid;
     u32_vec layer_pos; /* the items of the master that are layer markers */
     embi_hashmap unrec;        /* elements that have a part not recorded (inside a group, a table part, hidden) */
@@ -103,6 +110,8 @@ struct embi_paint_cache {
     EMBI_VEC(embi_ditem) pitems;
     EMBI_VEC(rect4) pdmg;
     EMBI_VEC(embi_ditem) old_copy;
+    EMBI_VEC(anim_undo) a_undo;   /* the transform entries an animation moved: what to put back */
+    u32_vec a_top, a_set;         /* the contexts an animation update moves (outermost first) and those it names */
 };
 
 embi_paint_cache *embi_paint_cache_create(void)
@@ -143,6 +152,11 @@ void embi_paint_cache_free(embi_paint_cache *c)
     embi_vec_free(&c->pitems);
     embi_vec_free(&c->pdmg);
     embi_vec_free(&c->old_copy);
+    embi_vec_free(&c->a_undo);
+    embi_vec_free(&c->a_top);
+    embi_vec_free(&c->a_set);
+    embi_vec_free(&c->crec);
+    embi_hashmap_free(&c->cmap);
     embi_free(c, sizeof *c);
 }
 
@@ -565,6 +579,8 @@ static bool rebuild_ctx(embi_paint_cache *c, const embi_layout_engine *e, const 
     uint32_t vclip;
     bool ok = embi_paint_begin(&p, &s, e, doc, cfg, false, &vclip);
     if (ok) {
+        /* the group the context sits in is not repainted: its records are still flagged as those of a group */
+        p.grp = (r.flags & EMBI_PCF_GRPIN) != 0 ? 1u : 0u;
         embi_paint_reenter(&p, r.f, r.kx, r.ky, r.xf_parent, r.clip_parent, 0);
         embi_paint_end(&p);
     }
@@ -697,6 +713,24 @@ static void index_build(embi_paint_cache *c)
         *head = (uint64_t)i + 1u;
         if ((r->flags & EMBI_PRF_CTL) != 0) {
             embi_vec_push(&c->ctl_ids, i);
+        }
+    }
+    /* the contexts: by element, and the marker record of each */
+    embi_hashmap_clear(&c->cmap);
+    embi_vec_clear(&c->crec);
+    for (uint32_t k = 0; k < c->rec.len; k++) {
+        embi_vec_push(&c->crec, UINT32_MAX);
+        const embi_element *el = c->rec.data[k].f != nullptr ? embi_pb_frag_element(c->rec.data[k].f) : nullptr;
+        if (el != nullptr) {
+            bool added = false;
+            uint64_t *v = embi_hashmap_ref(&c->cmap, (uint64_t)(uintptr_t)el, 0, &added);
+            *v = added ? (uint64_t)k + 1u : (uint64_t)UINT32_MAX;
+        }
+    }
+    for (uint32_t i = 0; i < c->prec.len; i++) {
+        const embi_prec *r = &c->prec.data[i];
+        if (r->kind == EMBI_PR_CTX && r->ctx < c->crec.len) {
+            c->crec.data[r->ctx] = i;
         }
     }
     c->idx_valid = true;
@@ -978,7 +1012,7 @@ static bool plan_element(embi_paint_cache *c, plan *pl, const embi_element *el)
     }
     for (uint32_t i = (uint32_t)head; i != 0; i = c->prec.data[i - 1].next) {
         const embi_prec *r = &c->prec.data[i - 1];
-        if ((r->flags & EMBI_PRF_UNSAFE) != 0 || (r->kind == EMBI_PR_SELF && embi_paint_frag_risky(&pl->p, r->f))) {
+        if ((r->flags & (EMBI_PRF_UNSAFE | EMBI_PRF_GROUPED)) != 0 || (r->kind == EMBI_PR_SELF && embi_paint_frag_risky(&pl->p, r->f))) {
             return false;
         }
     }
@@ -1506,6 +1540,325 @@ int embi_paint_document_patch(embi_paint_cache *c, embi_dl *list, uint32_t *cont
     c->last_patch = true;
     c->painted = true;
     *content_len = c->master.items.len;
+    *rects = (const float (*)[4])c->pdmg.data;
+    *nrects = c->pdmg.len;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ compositor animations */
+
+/* Whether snap_rect (paint.c) moves the edges of the rects under this transform: a pure translation. */
+static bool xf_translation(const float *m)
+{
+    return !(fabsf(m[0] - 1.0f) > 1e-5f || fabsf(m[1]) > 1e-5f || fabsf(m[2]) > 1e-5f || fabsf(m[3] - 1.0f) > 1e-5f);
+}
+
+static float anim_opacity(const embi_value *v)
+{
+    if (v == nullptr || v->kind != EMBI_V_NUMBER) {
+        return 1.0f;
+    }
+    float a = (float)v->num;
+    return !(a >= 0.0f) ? 0.0f : (a > 1.0f ? 1.0f : a);
+}
+
+/* The union of the bounds of the items of context k in the master (page px); false when none has an area. */
+static bool ctx_bounds(const embi_paint_cache *c, float scale, uint32_t k, float out[4])
+{
+    const embi_dl *m = &c->master;
+    bool any = false;
+    const float pad = 1.0f / scale;
+    for (uint32_t i = m->ctxs.data[k].first; i < m->ctxs.data[k].end; i++) {
+        const embi_ditem *it = &m->items.data[i];
+        if (it->kind == EMBI_DI_LAYER_BEGIN || it->kind == EMBI_DI_LAYER_END) {
+            continue;
+        }
+        float b[4];
+        if (!embi_layer_item_bounds_pad(m, it, true, it->kind == EMBI_DI_TEXT ? pad + 0.25f * it->rect[3] : pad, b)) {
+            continue;
+        }
+        if (!any) {
+            memcpy(out, b, sizeof b);
+            any = true;
+        } else {
+            out[0] = fminf(out[0], b[0]);
+            out[1] = fminf(out[1], b[1]);
+            out[2] = fmaxf(out[2], b[2]);
+            out[3] = fmaxf(out[3], b[3]);
+        }
+    }
+    return any;
+}
+
+static void anim_undo_all(embi_paint_cache *c)
+{
+    for (uint32_t i = c->a_undo.len; i > 0; i--) {
+        const anim_undo *u = &c->a_undo.data[i - 1];
+        memcpy(c->master.xforms.data[u->xf].m, u->m, sizeof u->m);
+    }
+    embi_vec_clear(&c->a_undo);
+    embi_vec_clear(&c->ops);
+    embi_vec_clear(&c->pitems);
+}
+
+int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *content_len, embi_layout_engine *e,
+                             const embi_document *doc, const embi_paint_cfg *cfg, const embi_style_live *upd, uint32_t nupd,
+                             const float (**rects)[4], uint32_t *nrects)
+{
+    uint64_t serial = 0;
+    embi_element *const *els = nullptr;
+    uint32_t nels = 0;
+    *nrects = 0;
+    *rects = nullptr;
+    bool lay_ok = embi_layout_paint_dirty(e, doc, &serial, &els, &nels);
+    if (nupd == 0 || nels != 0 || c->touch != 0 || !lay_ok || !c->painted || !c->valid || c->doc != doc || c->serial != serial ||
+        !cfg_same(c, cfg) || c->run_epoch != embi_layout_run_epoch((embi_layout_engine *)(uintptr_t)e, doc) ||
+        list != c->sync_list || c->sync_gen != c->gen || *content_len != c->master.items.len ||
+        list->items.len < *content_len || !master_ok(c)) {
+        return 0;
+    }
+    index_build(c);
+    embi_dl *m = &c->master;
+    /* the contexts the updates name */
+    embi_vec_clear(&c->a_set);
+    for (uint32_t i = 0; i < nupd; i++) {
+        uint64_t v = 0;
+        if (!embi_hashmap_get(&c->cmap, (uint64_t)(uintptr_t)upd[i].el, &v) || v == 0 || v == UINT32_MAX) {
+            return 0; /* a box that makes no stacking context of its own (or several): its paint is built by the context */
+        }
+        const uint32_t k = (uint32_t)v - 1u;
+        if (k == 0 || (c->rec.data[k].flags & EMBI_PCF_PLAIN) == 0 || embi_pb_named(upd[i].el, "html") ||
+            embi_pb_named(upd[i].el, "body") || c->crec.data[k] == UINT32_MAX) {
+            return 0;
+        }
+        embi_vec_push(&c->a_set, k);
+    }
+    qsort(c->a_set.data, c->a_set.len, sizeof(uint32_t), cmp_u32);
+    /* the outermost of them: a context moves what it nests */
+    embi_vec_clear(&c->a_top);
+    for (uint32_t i = 0, reach = 0; i < c->a_set.len; i++) {
+        const uint32_t k = c->a_set.data[i];
+        if (c->a_top.len > 0 && k < reach) {
+            continue;
+        }
+        embi_vec_push(&c->a_top, k);
+        reach = c->rec.data[k].sub_end;
+    }
+    const bool verify = embi_incr_verify_mode() != 0;
+    const float scale = cfg != nullptr && cfg->scale > 0.0f ? cfg->scale : 1.0f;
+    embi_dl before;
+    memset(&before, 0, sizeof before);
+    if (verify) {
+        dl_copy(&before, list);
+    }
+    embi_vec_clear(&c->pdmg);
+    embi_vec_clear(&c->a_undo);
+    embi_vec_clear(&c->ops);
+    embi_vec_clear(&c->pitems);
+    {
+        for (uint32_t i = 0; i < c->a_top.len; i++) {
+            rect4 b;
+            if (ctx_bounds(c, scale, c->a_top.data[i], b.r)) {
+                embi_vec_push(&c->pdmg, b);
+            }
+        }
+    }
+    plan pl = {0};
+    if (!plan_open(c, e, doc, cfg, &pl)) {
+        if (verify) {
+            embi_dl_free(&before);
+        }
+        return 0;
+    }
+    bool ok = true;
+    uint32_t replayed = 0;
+    /* the transforms: each context of the subtree gets the matrix its style and live value give, under its parent's entry */
+    for (uint32_t t = 0; t < c->a_top.len && ok; t++) {
+        const uint32_t top = c->a_top.data[t];
+        const embi_pctx_rec *tr = &c->rec.data[top];
+        const uint32_t undo0 = c->a_undo.len;
+        uint32_t nown = 0;
+        for (uint32_t j = top; j < tr->sub_end && ok; j++) {
+            const embi_pctx_rec *rj = &c->rec.data[j];
+            if ((rj->flags & EMBI_PCF_PLAIN) == 0) {
+                ok = false;
+                break;
+            }
+            const embi_element *el = embi_pb_frag_element(rj->f);
+            const embi_value *live = el != nullptr && rj->f->box->pe == 0
+                                         ? embi_style_live_value(pl.p.se, el, EMBI_PROP_transform)
+                                         : nullptr;
+            float mx[6];
+            const int rc = embi_paint_ctx_matrix(&pl.p, rj->f, rj->kx, rj->ky, rj->xf_parent, live, mx);
+            if (rc < 0 || (rc == 1) != (rj->xf_own != 0) || (rc == 1 && rj->xf_own >= m->xforms.len)) {
+                ok = false;
+                break;
+            }
+            if (rc == 1) {
+                nown++;
+                float *cur = m->xforms.data[rj->xf_own].m;
+                if (memcmp(cur, mx, sizeof mx) != 0) {
+                    anim_undo u;
+                    u.xf = rj->xf_own;
+                    memcpy(u.m, cur, sizeof u.m);
+                    embi_vec_push(&c->a_undo, u);
+                    memcpy(cur, mx, sizeof mx);
+                }
+            }
+        }
+        if (!ok) {
+            break;
+        }
+        if (c->a_undo.len == undo0) {
+            continue; /* no transform of the subtree moved (an opacity only) */
+        }
+        /* every entry the context made is the own entry of a context of its subtree, and what it paints is all in records */
+        if (nown != tr->xf_hi - tr->xf_lo || tr->clip_hi != tr->clip_lo) {
+            ok = false;
+            break;
+        }
+        uint32_t nlayer = 0, counted = 0;
+        for (uint32_t j = top; j < tr->sub_end; j++) {
+            nlayer += (c->rec.data[j].flags & EMBI_PCF_LAYER) != 0 ? 1u : 0u;
+        }
+        for (uint32_t i = c->crec.data[top] + 1; i < c->prec.len && c->prec.data[i].ctx >= top && c->prec.data[i].ctx < tr->sub_end; i++) {
+            if (c->prec.data[i].kind != EMBI_PR_CTX) {
+                counted += c->prec.data[i].count;
+            }
+        }
+        if (m->ctxs.data[top].end - m->ctxs.data[top].first != counted + 2u * nlayer) {
+            ok = false;
+            break;
+        }
+        /* a box that is snapped to the device grid under a translation is made again where an edge of it moved */
+        for (uint32_t i = c->crec.data[top] + 1; i < c->prec.len && ok; i++) {
+            const embi_prec *r = &c->prec.data[i];
+            if (r->ctx < top || r->ctx >= tr->sub_end) {
+                break;
+            }
+            if (r->kind != EMBI_PR_SELF || r->count == 0) {
+                continue;
+            }
+            bool moved = false, snaps = false;
+            for (uint32_t u = undo0; u < c->a_undo.len; u++) {
+                if (c->a_undo.data[u].xf == r->xf) {
+                    moved = true;
+                    snaps = xf_translation(c->a_undo.data[u].m) || xf_translation(m->xforms.data[r->xf].m);
+                }
+            }
+            if (!moved || !snaps) {
+                continue;
+            }
+            embi_dl *s = &pl.s;
+            const tlens sv = tlens_of(s);
+            s->items.len = 0;
+            s->ctxs.len = 0;
+            pl.p.cur_ctx = r->ctx;
+            pl.p.ctl_flags = 0;
+            embi_paint_replay(&pl.p, r);
+            bool same_shape = s->items.len == r->count && s->ctxs.len == 0 && s->scrolls.len == sv.scrolls &&
+                              s->planes.len == sv.planes && s->fx_items == sv.fx_items && s->xforms.len == sv.xforms &&
+                              !has_layer(s->items.data, s->items.len);
+            for (uint32_t q = 0; same_shape && q < r->count; q++) {
+                same_shape = s->items.data[q].kind == m->items.data[r->first + q].kind;
+            }
+            if (!same_shape) {
+                ok = false;
+                break;
+            }
+            if (memcmp(s->items.data, m->items.data + r->first, (size_t)r->count * sizeof(embi_ditem)) != 0) {
+                patch_op op = {i, r->first, r->count, r->count, c->pitems.len, r->flags};
+                embi_vec_reserve(&c->pitems, c->pitems.len + r->count);
+                memcpy(&c->pitems.data[c->pitems.len], s->items.data, (size_t)r->count * sizeof(embi_ditem));
+                c->pitems.len += r->count;
+                embi_vec_push(&c->ops, op);
+                replayed += r->count;
+            }
+        }
+    }
+    /* the opacities */
+    for (uint32_t i = 0; i < nupd && ok; i++) {
+        if (upd[i].opacity == nullptr) {
+            continue;
+        }
+        uint64_t v = 0;
+        (void)embi_hashmap_get(&c->cmap, (uint64_t)(uintptr_t)upd[i].el, &v);
+        const embi_pctx_rec *r = &c->rec.data[(uint32_t)v - 1u];
+        if ((r->flags & EMBI_PCF_LAYER) == 0 || !(anim_opacity(upd[i].opacity) < 1.0f)) {
+            ok = false;
+        }
+    }
+    plan_close(c, &pl);
+    if (!ok) {
+        anim_undo_all(c);
+        if (verify) {
+            embi_dl_free(&before);
+        }
+        return 0;
+    }
+    /* commit: the transforms, the repainted boxes and the opacities, in the master and in the list handed out */
+    for (uint32_t i = 0; i < c->a_undo.len; i++) {
+        const uint32_t x = c->a_undo.data[i].xf;
+        if (x < list->xforms.len) {
+            memcpy(list->xforms.data[x].m, m->xforms.data[x].m, sizeof list->xforms.data[x].m);
+        }
+    }
+    if (c->ops.len > 0) {
+        list_take_tables(list, m);
+        for (uint32_t i = 0; i < c->ops.len; i++) {
+            const patch_op *op = &c->ops.data[i];
+            const embi_ditem *nw = c->pitems.data + op->off;
+            memcpy(&m->items.data[op->pos], nw, (size_t)op->new_n * sizeof *nw);
+            memcpy(&list->items.data[op->pos], nw, (size_t)op->new_n * sizeof *nw);
+        }
+    }
+    for (uint32_t i = 0; i < nupd; i++) {
+        if (upd[i].opacity == nullptr) {
+            continue;
+        }
+        uint64_t v = 0;
+        (void)embi_hashmap_get(&c->cmap, (uint64_t)(uintptr_t)upd[i].el, &v);
+        const uint32_t first = m->ctxs.data[(uint32_t)v - 1u].first;
+        const float a = anim_opacity(upd[i].opacity);
+        m->items.data[first].f[0] = a;
+        list->items.data[first].f[0] = a;
+    }
+    /* the damage: what the contexts covered before, and what they cover now */
+    {
+        for (uint32_t i = 0; i < c->a_top.len; i++) {
+            rect4 b;
+            if (ctx_bounds(c, scale, c->a_top.data[i], b.r)) {
+                embi_vec_push(&c->pdmg, b);
+            }
+        }
+    }
+    if (verify) {
+        verify_patch(c, e, doc, cfg, list, &before);
+        embi_dl_free(&before);
+    }
+    embi_vec_clear(&c->a_undo);
+    embi_vec_clear(&c->ops);
+    embi_vec_clear(&c->pitems);
+    c->last_patch_items = replayed;
+    c->n_incr++;
+    c->n_patch++;
+    c->last_incr = true;
+    c->last_patch = true;
+    c->painted = true;
+    c->rebuilt = 0;
+    *content_len = m->items.len;
+    if (c->pdmg.len > 16) {
+        /* many contexts moved: one rectangle around what they covered and cover */
+        rect4 u = c->pdmg.data[0];
+        for (uint32_t i = 1; i < c->pdmg.len; i++) {
+            u.r[0] = fminf(u.r[0], c->pdmg.data[i].r[0]);
+            u.r[1] = fminf(u.r[1], c->pdmg.data[i].r[1]);
+            u.r[2] = fmaxf(u.r[2], c->pdmg.data[i].r[2]);
+            u.r[3] = fmaxf(u.r[3], c->pdmg.data[i].r[3]);
+        }
+        c->pdmg.len = 1;
+        c->pdmg.data[0] = u;
+    }
     *rects = (const float (*)[4])c->pdmg.data;
     *nrects = c->pdmg.len;
     return 1;

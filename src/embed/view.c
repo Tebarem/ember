@@ -1060,6 +1060,40 @@ void embi_view_layout(emb_view *v)
     }
 }
 
+/* Takes the layout serial and the run epoch of the document and notes what they say of the list on screen: a layout that
+ * rebuilt the fragments changed the picture; one that freed shaped runs left the list naming freed runs. */
+static void note_layout_serial(emb_view *v, uint64_t *serial, uint64_t *epoch)
+{
+    *serial = embi_doc_layout_serial(v->doc);
+    *epoch = embi_doc_run_epoch(v->doc);
+    if (*serial != v->prev_serial) {
+        v->paint_dirty = true;
+    }
+    if (v->have_prev && *epoch != v->prev_runs) {
+        v->have_prev = false;
+        v->force_full = true;
+        v->paint_dirty = true;
+        v->paint_other = true;
+    }
+}
+
+/* Copies the scrollbar items the list on screen has after its content into the kept scratch (*tail, *n). */
+static void save_tail(emb_view *v, embi_ditem **tail, uint32_t *n)
+{
+    const embi_dl *cl = &v->dl[v->cur];
+    *n = cl->items.len - v->content_len[v->cur];
+    if (*n > v->tail_cap) {
+        SDL_free(v->tail_buf);
+        v->tail_cap = *n + 16u;
+        v->tail_buf = SDL_malloc((size_t)v->tail_cap * sizeof(embi_ditem));
+        EMBI_ASSERT(v->tail_buf != nullptr);
+    }
+    *tail = *n > 0 ? v->tail_buf : nullptr;
+    if (*n > 0) {
+        memcpy(*tail, cl->items.data + v->content_len[v->cur], (size_t)*n * sizeof **tail);
+    }
+}
+
 bool embi_view_update(emb_view *v)
 {
     uint64_t t0 = SDL_GetPerformanceCounter();
@@ -1175,23 +1209,26 @@ bool embi_view_update(emb_view *v)
      * that rebuilt the fragments changed the picture: it is painted again (compared with the list on screen). One that freed
      * shaped runs (a tree built again sweeps the runs it no longer uses) left the list on screen naming freed runs: that list
      * is neither compared (damage.c hashes its runs' text) nor reused for a scroll, and the whole view is drawn. */
-    const uint64_t lay_serial = embi_doc_layout_serial(v->doc);
-    const uint64_t run_epoch = embi_doc_run_epoch(v->doc);
-    if (lay_serial != v->prev_serial) {
-        v->paint_dirty = true;
-    }
-    if (v->have_prev && run_epoch != v->prev_runs) {
-        v->have_prev = false;
-        v->force_full = true;
-        v->paint_dirty = true;
-        v->paint_other = true;
-    }
+    uint64_t lay_serial = 0, run_epoch = 0;
+    note_layout_serial(v, &lay_serial, &run_epoch);
     const bool scroll_pending = v->scroll_dirty;
     v->scroll_dirty = false;
     if (embi_gfx_moving_pending(gfx_of(v)) && !embi_view_animating(v)) {
         v->force_full = true; /* the last draw left layers composited at fractional places: the exact picture is drawn */
     }
-    if (!v->paint_dirty && !v->force_full && !v->style_paint && !scroll_pending && !sb_dirty && v->have_prev &&
+    /* Compositor animations: the animator sampled elements (transform and opacity only) without a restyle. When nothing else
+     * changed the picture, their stacking contexts are updated in the list on screen below; otherwise they are restyled now
+     * (the style engine marks them) and the frame paints as usual. */
+    bool comp_ok = embi_doc_comp_pending(v->doc);
+    if (comp_ok && (v->paint_dirty || v->paint_other || v->force_full || v->style_paint || v->forms_touch || !v->have_prev ||
+                    scroll_pending || sb_dirty || kids_changed || anim_kept ||
+                    v->content_len[v->cur] > v->dl[v->cur].items.len)) {
+        embi_doc_flush_anim(v->doc);
+        embi_view_layout(v);
+        note_layout_serial(v, &lay_serial, &run_epoch);
+        comp_ok = false;
+    }
+    if (!v->paint_dirty && !v->force_full && !v->style_paint && !scroll_pending && !sb_dirty && !comp_ok && v->have_prev &&
         (kids_changed || anim_kept)) {
         /* IF1: only the pictures of frames (or of animated images a frame shows) changed: the list on screen stays, and the
          * damage is the rects of the items that show them. */
@@ -1203,7 +1240,7 @@ bool embi_view_update(emb_view *v)
         v->st.paint_ms = ticks_to_ms(SDL_GetPerformanceCounter() - t0);
         return v->damage.any;
     }
-    if (!v->paint_dirty && !v->force_full && !v->style_paint && !scroll_pending && !sb_dirty) {
+    if (!v->paint_dirty && !v->force_full && !v->style_paint && !scroll_pending && !sb_dirty && !comp_ok) {
         v->st.damage_rects = 0;
         /* CF2: a frame with nothing to paint while nothing animates is idle time: the realm does one step of the work the
          * next interaction would otherwise pay for (embi_doc_idle). */
@@ -1225,28 +1262,34 @@ bool embi_view_update(emb_view *v)
     memset(&sdmg, 0, sizeof sdmg);
     embi_ditem *old_tail = nullptr; /* the scrollbar items the list on screen has after its content (kept scratch) */
     uint32_t old_n = 0;
-    const bool in_place = (scroll_pending || sb_dirty) && !v->paint_dirty && !v->force_full && !v->style_paint && v->have_prev &&
-                          v->content_len[v->cur] <= v->dl[v->cur].items.len;
-    /* a hover, a control's state or the caret changed single elements: the list on screen is patched in place. */
-    const bool patchable = (v->style_paint || v->forms_touch) && !v->paint_other && !v->force_full && v->have_prev &&
-                           !scroll_pending && !sb_dirty && v->content_len[v->cur] <= v->dl[v->cur].items.len;
     const float(*prects)[4] = nullptr;
     uint32_t nprects = 0;
     uint32_t patched_len = v->content_len[v->cur];
     bool patched = false;
+    if (comp_ok) {
+        /* the moved contexts of the list on screen are updated in place: no restyle, no layout, no build */
+        save_tail(v, &old_tail, &old_n);
+        const int r = embi_doc_paint_anim(v->doc, &v->dl[v->cur], &patched_len, (float)v->css_w, (float)v->css_h, EMBI_VIEW_FOCUS,
+                                          &prects, &nprects, &paint_ms);
+        if (r != 0) {
+            patched = true;
+            embi_doc_updates_done(v->doc);
+        } else {
+            /* it cannot be done in place: the elements are restyled, painted as usual */
+            old_tail = nullptr;
+            old_n = 0;
+            embi_doc_flush_anim(v->doc);
+            embi_view_layout(v);
+            note_layout_serial(v, &lay_serial, &run_epoch);
+        }
+    }
+    const bool in_place = !patched && (scroll_pending || sb_dirty) && !v->paint_dirty && !v->force_full && !v->style_paint &&
+                          v->have_prev && v->content_len[v->cur] <= v->dl[v->cur].items.len;
+    /* a hover, a control's state or the caret changed single elements: the list on screen is patched in place. */
+    const bool patchable = !patched && (v->style_paint || v->forms_touch) && !v->paint_other && !v->force_full && v->have_prev &&
+                           !scroll_pending && !sb_dirty && v->content_len[v->cur] <= v->dl[v->cur].items.len;
     if (in_place || patchable) {
-        const embi_dl *cl = &v->dl[v->cur];
-        old_n = cl->items.len - v->content_len[v->cur];
-        if (old_n > v->tail_cap) {
-            SDL_free(v->tail_buf);
-            v->tail_cap = old_n + 16u;
-            v->tail_buf = SDL_malloc((size_t)v->tail_cap * sizeof(embi_ditem));
-            EMBI_ASSERT(v->tail_buf != nullptr);
-        }
-        old_tail = old_n > 0 ? v->tail_buf : nullptr;
-        if (old_n > 0) {
-            memcpy(old_tail, cl->items.data + v->content_len[v->cur], (size_t)old_n * sizeof *old_tail);
-        }
+        save_tail(v, &old_tail, &old_n);
     }
     if (in_place) {
         reused = embi_doc_paint_scroll(v->doc, &v->dl[v->cur], v->content_len[v->cur], (float)v->css_w, (float)v->css_h,

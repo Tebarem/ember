@@ -413,6 +413,23 @@ EMB_TEST(an_element_inside_an_opacity_group_is_built_by_context)
     run_misc(st, sizeof st / sizeof st[0]);
 }
 
+EMB_TEST(a_context_rebuilt_inside_an_opacity_group_keeps_its_records_grouped)
+{
+    /* the descendant is recorded inside the group of #o, so its change is built by the nearest context (#c, a context of its
+     * own below the group): the records it makes must carry the same flags as a full build gives them (verified by the engine) */
+    embi_incr_set_verify(1);
+    const char *page = "<style>body{margin:0} .r{color:#f00;background-color:#fcc}</style><div id=o style='opacity:.5'>"
+                       "<div id=c style='position:relative;z-index:0;top:3px'><p id=d>hover me</p><p>other</p></div><p>sibling</p></div>";
+    rig r;
+    rig_open(&r, page);
+    set_class(&r.h, "d", "r");
+    EMB_CHECK(expect_path(&r, P_CTX, "descendant in a context below a group"));
+    set_class(&r.h, "d", "");
+    EMB_CHECK(expect_path(&r, P_CTX, "and back"));
+    rig_close(&r);
+    embi_incr_set_verify(0);
+}
+
 EMB_TEST(text_decoration_on_an_element_with_a_child_is_built_by_context)
 {
     const mstep st[] = {{"d", "d", P_CTX}, {"d", "", P_CTX}, {"d", "d r", P_CTX}, {"dsp", "r", P_FULL}, {"d", "", P_CTX}};
@@ -624,6 +641,7 @@ static void unrecorded_control(const char *html, const char *id)
 
 EMB_TEST(a_control_inside_an_opacity_group_is_built_by_context_on_a_tick)
 {
+    embi_incr_set_verify(1); /* every update is compared with a full build by the engine itself */
     unrecorded_control("<style>body{margin:0} input{display:block;width:200px}</style><div style='opacity:.9'><input id=u value=ab></div>"
                        "<input id=v value=cd>",
                        "u");

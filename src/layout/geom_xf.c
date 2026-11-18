@@ -52,7 +52,8 @@ static const embi_frag *start_frag(const embi_element *el)
 
 /* Maps the rectangle through the transforms from the fragment start up the chain. Returns the bounding box. painted: the
  * rectangle and the boxes of the transforms are at their painted positions (embi_lay_frag_painted_origin). */
-static embi_rectf map_rect(const embi_frag *start, bool painted, float vw, float vh, float rem, embi_rectf r)
+static embi_rectf map_rect(const embi_style_engine *se, const embi_frag *start, bool painted, float vw, float vh, float rem,
+                           embi_rectf r)
 {
     double px[4] = {r.x, r.x + r.w, r.x + r.w, r.x};
     double py[4] = {r.y, r.y, r.y + r.h, r.y + r.h};
@@ -68,7 +69,7 @@ static embi_rectf map_rect(const embi_frag *start, bool painted, float vw, float
         origin_of(f, painted, &ox, &oy);
         float bb[4] = {ox, oy, f->w, f->h};
         embi_m4 m;
-        if (!embi_lay_box_matrix(f->box->style, bb, vw, vh, rem, &m)) {
+        if (!embi_lay_box_matrix_box(se, f->box, bb, vw, vh, rem, &m)) {
             continue;
         }
         for (int i = 0; i < 4; i++) {
@@ -117,7 +118,7 @@ static bool box_xf(const embi_layout_engine *e, const embi_element *el, bool pai
     const embi_frag *start;
     float vw, vh, rem;
     if (xf_setup(e, el, &start, &vw, &vh, &rem)) {
-        *out = map_rect(start, painted, vw, vh, rem, *out);
+        *out = map_rect(embi_layout_style_engine(e), start, painted, vw, vh, rem, *out);
     }
     return true;
 }
@@ -129,7 +130,7 @@ static uint32_t rects_xf(const embi_layout_engine *e, const embi_element *el, bo
     float vw, vh, rem;
     if (n != 0 && xf_setup(e, el, &start, &vw, &vh, &rem)) {
         for (uint32_t i = 0; i < n && i < cap; i++) {
-            out[i] = map_rect(start, painted, vw, vh, rem, out[i]);
+            out[i] = map_rect(embi_layout_style_engine(e), start, painted, vw, vh, rem, out[i]);
         }
     }
     return n;

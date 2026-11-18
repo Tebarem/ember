@@ -93,6 +93,22 @@ void embi_animator_set_env(embi_animator *an, const embi_style_env *env);
 void embi_animator_frame(embi_animator *an, double now_ms);
 /* After the frame's style update: readies the animations created since embi_animator_frame, with the frame's time. */
 void embi_animator_frame_end(embi_animator *an);
+/* The compositor path. A frame step samples the elements whose animations animate only transform and opacity (and that a
+ * restyle already gave their animated style) without marking them for a restyle: their live values are newer than their style
+ * slots until something restyles them. The painter applies them to the display list in place (embi_animator_updates).
+ * embi_animator_flush makes them restyle at the next resolve (the style engine calls it from embi_style_resolve_document, so
+ * every reader of styles sees them); embi_animator_live is what the painter and the hit test read in the meantime. */
+bool embi_animator_comp_pending(const embi_animator *an);
+/* The elements sampled by the last frame step, with their values (valid until the next frame step). */
+const embi_style_live *embi_animator_updates(const embi_animator *an, uint32_t *n);
+/* The updates were applied to the list on screen. */
+void embi_animator_updates_done(embi_animator *an);
+/* True while an element's style slot is older than its live values. */
+bool embi_animator_stale(const embi_animator *an);
+/* Marks the elements with live values for a restyle and invalidates the document. A no-op when nothing lags. */
+void embi_animator_flush(embi_animator *an);
+/* The number of elements sampled without a restyle since the animator was made (tests, stats). */
+uint64_t embi_animator_comp_samples(const embi_animator *an);
 /* The time of the last frame, ms. */
 double embi_animator_time(const embi_animator *an);
 /* True while something needs another frame: a running animation or transition that can still change a value, a pending

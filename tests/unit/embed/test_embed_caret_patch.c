@@ -4,6 +4,8 @@
  */
 #include "input_rig.h"
 
+#include "style/style.h"
+
 #include <SDL3/SDL_timer.h>
 
 EMB_TEST(caret_blink_is_a_patch_with_a_small_damage)
@@ -42,6 +44,7 @@ EMB_TEST(caret_blink_is_a_patch_with_a_small_damage)
 
 EMB_TEST(a_caret_blink_in_a_field_inside_an_opacity_group_still_changes_the_picture)
 {
+    embi_incr_set_verify(1); /* every update is compared with a full build by the engine itself */
     /* the field's items are not recorded (they sit in a group): the blink is built by context, never lost */
     emb_runtime *rt = emb_runtime_create(nullptr);
     EMB_REQUIRE(rt != nullptr);

@@ -85,6 +85,7 @@ static el_state *st_get(embi_animator *an, embi_element *el)
         st->el = el;
         st->base_gen = ++an->gen_counter;
         embi_arena_init(&st->tar, 1024);
+        embi_arena_init(&st->cvar, 512);
         embi_hashmap_put(&an->states, (uint64_t)(uintptr_t)el, (uint64_t)(uintptr_t)st);
     }
     return st;
@@ -111,8 +112,37 @@ static void st_release_base(embi_animator *an, el_state *st)
     }
 }
 
+/* Takes st out of the lists that name it for the compositor path. */
+static void st_unlive(embi_animator *an, el_state *st)
+{
+    if (st->stale) {
+        st->stale = false;
+        for (uint32_t i = 0; i < an->stale.len; i++) {
+            if (an->stale.data[i] == st) {
+                an->stale.data[i] = an->stale.data[--an->stale.len];
+                break;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < an->upd.len; i++) {
+        if (an->upd.data[i].el == st->el) {
+            an->upd.data[i] = an->upd.data[--an->upd.len];
+            i--;
+        }
+    }
+    for (uint32_t i = 0; i < an->tick.len; i++) {
+        if (an->tick.data[i] == st) {
+            an->tick.data[i] = an->tick.data[--an->tick.len];
+            break;
+        }
+    }
+}
+
 static void st_free(embi_animator *an, el_state *st)
 {
+    st_unlive(an, st);
+    embi_vec_free(&st->ceffs);
+    embi_arena_free(&st->cvar);
     st_release_base(an, st);
     embi_hashmap_remove(&an->states, (uint64_t)(uintptr_t)st->el);
     embi_vec_free(&st->anims);
@@ -642,6 +672,8 @@ static void hook_gone(void *user, embi_element *el);
 static const embi_style *hook_apply(void *user, embi_style_engine *e, embi_element *el, const embi_style *old_slot,
                                     const embi_style *base, const embi_style *parent, bool is_root);
 static bool hook_idle(void *user, const embi_element *el);
+static void hook_flush(void *user);
+static const embi_value *hook_live(void *user, const embi_element *el, embi_prop_id prop);
 
 embi_animator *embi_animator_new(embi_style_engine *se, const embi_animator_host *host)
 {
@@ -658,7 +690,8 @@ embi_animator *embi_animator_new(embi_style_engine *se, const embi_animator_host
     embi_hashmap_init(&an->pstyle);
     embi_arena_init(&an->scratch, 4096);
     embi_arena_init(&an->kfar, 4096);
-    embi_style_anim_hooks h = {.user = an, .apply = hook_apply, .gone = hook_gone, .idle = hook_idle};
+    embi_style_anim_hooks h = {.user = an, .apply = hook_apply, .gone = hook_gone, .idle = hook_idle, .flush = hook_flush,
+                               .live = hook_live};
     embi_style_set_anim_hooks(se, &h);
     return an;
 }
@@ -693,6 +726,9 @@ void embi_animator_reset(embi_animator *an)
         st_free(an, st);
     }
     embi_vec_free(&list);
+    an->stale.len = 0;
+    an->upd.len = 0;
+    an->tick.len = 0;
     while (an->all.len > 0) {
         embi_an *a = an->all.data[an->all.len - 1];
         a->target = nullptr;
@@ -750,6 +786,9 @@ void embi_animator_free(embi_animator *an)
     embi_vec_free(&an->all);
     embi_vec_free(&an->events);
     embi_vec_free(&an->effs);
+    embi_vec_free(&an->tick);
+    embi_vec_free(&an->stale);
+    embi_vec_free(&an->upd);
     embi_vec_free(&an->tspec);
     embi_overlay_free(&an->ov);
     embi_hashmap_free(&an->states);
@@ -1582,6 +1621,221 @@ static void debug_poison_check(embi_animator *an, const el_state *st, const embi
     embi_arena_debug_poison_note(k);
 }
 
+/* ------------------------------------------------------------------ the compositor path */
+
+static bool xf_active(const embi_value *v)
+{
+    return v != nullptr && v->kind != EMBI_V_NONE && !kw_is(v, EMBI_KW_none);
+}
+
+/* Whether the style has a translate, rotate or scale (layout's embi_lay_has_transform, without the transform). */
+static bool xf_other(const embi_style *s)
+{
+    return xf_active(embi_style_value(s, EMBI_PROP_translate)) || xf_active(embi_style_value(s, EMBI_PROP_rotate)) ||
+           xf_active(embi_style_value(s, EMBI_PROP_scale));
+}
+
+/* A restyle of the element just gave its style the animated values (result): notes whether the next frames may sample it
+ * without one. That needs every running effect and transition to animate only transform and opacity, and the effects to
+ * be the ones this restyle sampled. The live values the element held are in the slot now. */
+static void comp_note(embi_animator *an, el_state *st, const embi_style *result)
+{
+    if (st->stale) {
+        st_unlive(an, st);
+    }
+    st->cv_mask = 0;
+    st->comp_ok = false;
+    /* Only elements with a box of their own whose readers all see live values (embi_lay_box_matrix_box, the painter): not
+     * the children of an svg or of display: contents (no box), and not the elements whose style the page background and
+     * the canvas read (the root element and its children). */
+    {
+        const embi_element *el = st->el;
+        const embi_node *par = el->base.parent;
+        if (el->box == nullptr || par == nullptr || !embi_is_element(par) || par->parent == nullptr || !embi_is_element(par->parent)) {
+            return;
+        }
+    }
+    if (an->effs.len + st->trans.n == 0) {
+        return;
+    }
+    uint8_t mask = 0;
+    bool ok = true;
+    for (uint32_t i = 0; i < an->effs.len && ok; i++) {
+        const embi_kf_set *kf = an->effs.data[i].kf;
+        for (uint32_t k = 0, n = embi_kf_prop_count(kf); k < n && ok; k++) {
+            embi_prop_id p = embi_kf_prop_at(kf, k);
+            if (p == EMBI_PROP_transform) {
+                mask |= EMBI_COMP_XF;
+            } else if (p == EMBI_PROP_opacity) {
+                mask |= EMBI_COMP_OP;
+            } else {
+                ok = false;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < st->trans.n && ok; i++) {
+        embi_prop_id p = st->trans.v[i].prop;
+        if (p == EMBI_PROP_transform) {
+            mask |= EMBI_COMP_XF;
+        } else if (p == EMBI_PROP_opacity) {
+            mask |= EMBI_COMP_OP;
+        } else {
+            ok = false;
+        }
+    }
+    if (!ok || mask == 0) {
+        return;
+    }
+    st->ceffs.len = 0;
+    for (uint32_t i = 0; i < an->effs.len; i++) {
+        embi_vec_push(&st->ceffs, an->effs.data[i]);
+    }
+    const embi_value *ov = embi_style_value(result, EMBI_PROP_opacity);
+    st->comp_mask = mask;
+    st->comp_xf_on = xf_active(embi_style_value(result, EMBI_PROP_transform)) || xf_other(result);
+    st->comp_op_tr = ov != nullptr && ov->kind == EMBI_V_NUMBER && ov->num < 1.0;
+    st->comp_ver = st->ver;
+    st->comp_gen = st->base_gen;
+    st->comp_ok = true;
+}
+
+/* Samples the element's effects and transitions at the frame's time without a restyle and keeps the transform and opacity
+ * as live values. False (nothing changed) when the element needs a restyle: the effects are not the ones of its last
+ * restyle, or a value would change what layout or the painter build for it (a transform or an opacity that crosses none or
+ * 1). */
+static bool comp_try(embi_animator *an, el_state *st)
+{
+    if (!st->comp_ok || st->comp_ver != st->ver || st->comp_gen != st->base_gen || st->base == nullptr) {
+        return false;
+    }
+    embi_arena *ar = &an->scratch;
+    sample_user su = {st->base, st};
+    const embi_value *col = embi_style_value(st->base, EMBI_PROP_color);
+    embi_anim_env env;
+    memset(&env, 0, sizeof env);
+    env.user = &su;
+    env.base = env_base;
+    env.important = env_important;
+    env.current = (col != nullptr && col->kind == EMBI_V_COLOR && col->color.space != EMBI_CS_CURRENT) ? &col->color : nullptr;
+    an->ov.n = 0;
+    embi_anim_sample_effects(ar, &env, st->ceffs.data, st->ceffs.len, &st->trans, an->time, &an->ov);
+    const embi_value *xf = nullptr, *op = nullptr;
+    bool ok = true;
+    for (uint32_t i = 0; i < an->ov.n; i++) {
+        if (an->ov.e[i].prop == EMBI_PROP_transform) {
+            xf = &an->ov.e[i].value;
+        } else if (an->ov.e[i].prop == EMBI_PROP_opacity) {
+            op = &an->ov.e[i].value;
+        } else {
+            ok = false;
+        }
+    }
+    const uint8_t mask = st->comp_mask;
+    if ((xf != nullptr && (mask & EMBI_COMP_XF) == 0) || (op != nullptr && (mask & EMBI_COMP_OP) == 0)) {
+        ok = false;
+    }
+    if (ok && (mask & EMBI_COMP_XF) != 0) {
+        if (xf == nullptr) {
+            xf = embi_style_value(st->base, EMBI_PROP_transform);
+        }
+        ok = xf != nullptr && (xf_active(xf) || xf_other(st->base)) == st->comp_xf_on;
+    }
+    if (ok && (mask & EMBI_COMP_OP) != 0) {
+        if (op == nullptr) {
+            op = embi_style_value(st->base, EMBI_PROP_opacity);
+        }
+        ok = op != nullptr && op->kind == EMBI_V_NUMBER && (op->num < 1.0) == st->comp_op_tr;
+    }
+    if (ok) {
+        embi_arena_reset(&st->cvar);
+        if ((mask & EMBI_COMP_XF) != 0) {
+            embi_value_copy(&st->cvar, xf, &st->cv_xf);
+        }
+        if ((mask & EMBI_COMP_OP) != 0) {
+            embi_value_copy(&st->cvar, op, &st->cv_op);
+            clamp_value(EMBI_PROP_opacity, &st->cv_op);
+        }
+        st->cv_mask = mask;
+        if (!st->stale) {
+            st->stale = true;
+            embi_vec_push(&an->stale, st);
+        }
+        embi_style_live u = {st->el, (mask & EMBI_COMP_XF) != 0 ? &st->cv_xf : nullptr,
+                             (mask & EMBI_COMP_OP) != 0 ? &st->cv_op : nullptr};
+        embi_vec_push(&an->upd, u);
+        an->comp_samples++;
+    }
+    an->ov.n = 0;
+    embi_arena_reset(ar);
+    return ok;
+}
+
+static void hook_flush(void *user)
+{
+    embi_animator_flush(user);
+}
+
+static const embi_value *hook_live(void *user, const embi_element *el, embi_prop_id prop)
+{
+    const embi_animator *an = user;
+    if (an->stale.len == 0) {
+        return nullptr;
+    }
+    const el_state *st = st_find(an, el);
+    if (st == nullptr || !st->stale) {
+        return nullptr;
+    }
+    if (prop == EMBI_PROP_transform) {
+        return (st->cv_mask & EMBI_COMP_XF) != 0 ? &st->cv_xf : nullptr;
+    }
+    if (prop == EMBI_PROP_opacity) {
+        return (st->cv_mask & EMBI_COMP_OP) != 0 ? &st->cv_op : nullptr;
+    }
+    return nullptr;
+}
+
+bool embi_animator_comp_pending(const embi_animator *an)
+{
+    return an->upd.len > 0;
+}
+
+const embi_style_live *embi_animator_updates(const embi_animator *an, uint32_t *n)
+{
+    *n = an->upd.len;
+    return an->upd.data;
+}
+
+void embi_animator_updates_done(embi_animator *an)
+{
+    an->upd.len = 0;
+}
+
+bool embi_animator_stale(const embi_animator *an)
+{
+    return an->stale.len > 0;
+}
+
+uint64_t embi_animator_comp_samples(const embi_animator *an)
+{
+    return an->comp_samples;
+}
+
+void embi_animator_flush(embi_animator *an)
+{
+    if (an->stale.len == 0) {
+        return;
+    }
+    an->upd.len = 0;
+    while (an->stale.len > 0) {
+        el_state *st = an->stale.data[--an->stale.len];
+        st->stale = false;
+        embi_style_mark_element(an->se, st->el);
+    }
+    if (an->host.invalidate != nullptr) {
+        an->host.invalidate(an->host.user);
+    }
+}
+
 /* No state: hook_apply gave the element its base style back the last time (a state is made when it overlays anything). */
 static bool hook_idle(void *user, const embi_element *el)
 {
@@ -1766,6 +2020,7 @@ static const embi_style *hook_apply(void *user, embi_style_engine *e, embi_eleme
     if (moving || st->trans.n > 0) {
         motion_note(an, el);
     }
+    comp_note(an, st, result);
 
     /* The state keeps its own reference on the base style (the before-change style of the next restyle). A base that only equals
      * the kept one in content replaces it too, so the kept style does not hold on to the groups (and the value blocks they pin,
@@ -1832,6 +2087,8 @@ static void hook_gone(void *user, embi_element *el)
     if (st->anims.len == 0) {
         st_free(an, st);
     } else {
+        st_unlive(an, st); /* the detached element is not sampled without a restyle, nor held for a flush */
+        st->comp_ok = false;
         st->base_gen = ++an->gen_counter;
     }
     an->quiet = q;
@@ -1939,6 +2196,27 @@ static void compute_want(embi_animator *an)
     an->want = want;
 }
 
+/* Whether el is in a document tree. */
+static bool connected(const embi_element *el)
+{
+    const embi_node *n = &el->base;
+    while (n->parent != nullptr) {
+        n = n->parent;
+    }
+    return n->type == EMBI_NODE_DOCUMENT;
+}
+
+/* Notes that the animations of st's element move (or need a restyle) in this frame step. */
+static void tick_note(embi_animator *an, el_state *st, uint8_t flags)
+{
+    if (st->tick_no != an->frame_no) {
+        st->tick_no = an->frame_no;
+        st->tick_flags = 0;
+        embi_vec_push(&an->tick, st);
+    }
+    st->tick_flags |= flags;
+}
+
 void embi_animator_frame(embi_animator *an, double now_ms)
 {
     sweep(an);
@@ -1981,40 +2259,56 @@ void embi_animator_frame(embi_animator *an, double now_ms)
         an->replace_dirty = false;
         replace_pass(an);
     }
-    /* transitions */
+    /* The elements whose transitions or animations move: the compositor path samples those it can without a restyle, the
+     * others are marked for one. */
+    an->tick.len = 0;
+    an->upd.len = 0;
     embi_hashmap_iter it = embi_hashmap_iter_begin(&an->states);
     uint64_t k = 0, v = 0;
     bool any = false;
     while (embi_hashmap_iter_next(&it, &k, &v)) {
         el_state *st = (el_state *)(uintptr_t)v;
         if (st->trans.n > 0) {
-            motion_note(an, st->el);
+            const uint32_t before = st->trans.n;
             embi_trans_events tev = {0};
             embi_trans_advance(&st->trans, an->time, &tev);
+            const bool quiet = tev.n == 0 && st->trans.n == before;
             queue_trans_events(an, st->el, &tev);
             embi_trans_events_free(&tev);
-            embi_style_mark_element(an->se, st->el);
-            an->marked++;
-            any = true;
+            tick_note(an, st, quiet ? EMBI_TICK_MOVE : EMBI_TICK_MOVE | EMBI_TICK_RESTYLE);
         }
     }
-    /* mark the elements whose animated values move or change phase */
+    /* the elements whose animated values move or change phase */
     for (uint32_t i = 0; i < an->all.len; i++) {
         embi_an *a = an->all.data[i];
         if (a->target == nullptr || !a->has_effect) {
             continue;
         }
-        bool mark = anim_moving(a);
-        if (!mark && a->pending_task == 0) {
+        const bool moving = anim_moving(a);
+        bool phase_diff = false;
+        if (a->pending_task == 0) {
             embi_anim_sample s;
             bool res;
             embi_an_effect_local(a, &s, &res);
-            uint8_t ph = res ? s.phase : EMBI_AN_NO_PHASE;
-            mark = ph != a->applied_phase;
+            phase_diff = (res ? s.phase : EMBI_AN_NO_PHASE) != a->applied_phase;
         }
-        if (mark) {
-            motion_note(an, a->target);
-            embi_style_mark_element(an->se, a->target);
+        if ((moving && connected(a->target)) || phase_diff) { /* a detached element is not styled: nothing to sample */
+            el_state *st = st_find(an, a->target);
+            if (st != nullptr) {
+                tick_note(an, st, phase_diff ? EMBI_TICK_MOVE | EMBI_TICK_RESTYLE : EMBI_TICK_MOVE);
+            } else {
+                motion_note(an, a->target);
+                embi_style_mark_element(an->se, a->target);
+                an->marked++;
+                any = true;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < an->tick.len; i++) {
+        el_state *st = an->tick.data[i];
+        if ((st->tick_flags & EMBI_TICK_RESTYLE) != 0 || !comp_try(an, st)) {
+            motion_note(an, st->el);
+            embi_style_mark_element(an->se, st->el);
             an->marked++;
             any = true;
         }

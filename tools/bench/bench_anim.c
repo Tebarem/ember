@@ -11,6 +11,7 @@
  * --budget MS     the steady-state budget of tools/bench/bench_budget.h: after the warm-up, p95 CPU (emb_view_stats.frame_cpu_ms)
  *                 and p95 GPU (submit to fence wait, one frame in flight) at most MS, and one draw for a frame without effects;
  *                 prints BUDGET PASS or BUDGET FAIL per scenario and exits 1 when one failed
+ * --only NAME     runs one scenario (anim-60fps, anim-compose or todomvc-toggle)
  *
  * Scenarios (each a fresh runtime and view, the document's scripts run for real):
  *   anim-60fps     tests/pages/anim-60fps.html: 200 items with transform and opacity transitions that a script flips every
@@ -381,6 +382,7 @@ int main(int argc, char **argv)
     int frames = 360;
     const char *dir = "tests/pages";
     bool system_fonts = false, strict = false;
+    const char *only = nullptr;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frames = atoi(argv[++i]);
@@ -390,6 +392,8 @@ int main(int argc, char **argv)
             system_fonts = true;
         } else if (strcmp(argv[i], "--budget") == 0 && i + 1 < argc) {
             g_budget_ms = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
+            only = argv[++i];
         } else if (strcmp(argv[i], "--strict") == 0) {
             strict = true;
         } else {
@@ -422,10 +426,14 @@ int main(int argc, char **argv)
     size_t len = 0;
     char *page = load_page(dir, "anim-60fps.html", &len);
     if (page != nullptr) {
-        fails += scenario(dev, "anim-60fps", page, len, frames, system_fonts, false);
+        if (only == nullptr || strcmp(only, "anim-60fps") == 0) {
+            fails += scenario(dev, "anim-60fps", page, len, frames, system_fonts, false);
+        }
         size_t len2 = 0;
         char *compose = replace_first(page, len, "animation: grow 1.6s ease-in-out infinite alternate;", "animation: none;", &len2);
-        fails += scenario(dev, "anim-compose", compose, len2, frames, system_fonts, true);
+        if (only == nullptr || strcmp(only, "anim-compose") == 0) {
+            fails += scenario(dev, "anim-compose", compose, len2, frames, system_fonts, true);
+        }
         SDL_free(compose);
         SDL_free(page);
     } else {
@@ -436,7 +444,9 @@ int main(int argc, char **argv)
         size_t l1 = 0, l2 = 0;
         char *a = replace_first(page, len, "</head>", TODO_STYLE_TEXT "</head>", &l1);
         char *b = replace_first(a, l1, "</body>", TODO_SCRIPT_TEXT "</body>", &l2);
-        fails += scenario(dev, "todomvc-toggle", b, l2, frames, system_fonts, true);
+        if (only == nullptr || strcmp(only, "todomvc-toggle") == 0) {
+            fails += scenario(dev, "todomvc-toggle", b, l2, frames, system_fonts, true);
+        }
         SDL_free(a);
         SDL_free(b);
         SDL_free(page);
