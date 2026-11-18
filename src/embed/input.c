@@ -118,6 +118,7 @@ struct embi_input {
     float sb_grab;               /* the pointer's distance along the bar from the start of the thumb */
     uint32_t forms_gen;          /* W5e: the generation of the form state the display list was last built for */
     uint32_t caret_phase;        /* W5e: the blink phase of the caret at that time */
+    const void *tick_focus;      /* the focused node the last tick saw (a move of the focus repaints the controls) */
     emb_navigate_ex_fn nav_ex;   /* W5e: the form-aware hook */
     void *nav_ex_user;
     embi_pf_state st;
@@ -194,6 +195,7 @@ void embi_input_set_state_consumed(emb_view *v, bool used)
         embi_style_mark_dirty(embi_doc_style_engine(v->doc), embi_doc_dom(v->doc));
         embi_doc_invalidate(v->doc);
         v->paint_dirty = true;
+        v->paint_other = true;
     }
 }
 
@@ -774,28 +776,37 @@ static bool popup_press(emb_view *v, embi_bind_ctx *c, float x, float y)
 }
 
 /* Called once per frame: whether the form state or the caret blink changed since the display list was built. */
-bool embi_input_forms_tick(emb_view *v)
+int embi_input_forms_tick_ex(emb_view *v)
 {
     embi_input *in = v != nullptr ? v->input : nullptr;
     if (in == nullptr) {
-        return false;
+        return 0;
     }
-    bool dirty = false;
+    int dirty = 0;
     uint32_t g = embi_forms_generation();
     if (g != in->forms_gen) {
         in->forms_gen = g;
-        dirty = true;
+        dirty = 2; /* a control's value or state changed */
     }
     embi_bind_ctx *c = ctx_of(v);
     embi_node *f = c != nullptr ? embi_impl_input_focused(c) : nullptr;
+    if ((const void *)f != in->tick_focus) {
+        in->tick_focus = f;
+        dirty = 2;
+    }
     if (f != nullptr && (is_tag(f, EMBI_ATOM_input) || is_tag(f, EMBI_ATOM_textarea))) {
         uint32_t ph = embi_forms_caret_phase(f, SDL_GetTicks());
         if (ph != in->caret_phase) {
             in->caret_phase = ph;
-            dirty = true;
+            dirty = dirty > 1 ? dirty : 1; /* the caret blinked */
         }
     }
     return dirty;
+}
+
+bool embi_input_forms_tick(emb_view *v)
+{
+    return embi_input_forms_tick_ex(v) != 0;
 }
 
 static void capture_prune(embi_input *in)

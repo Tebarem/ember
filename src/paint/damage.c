@@ -642,3 +642,28 @@ void embi_damage_add_images(embi_damage *d, const embi_dl *cur, float scale, uin
         finish(d, (int32_t)view_w, (int32_t)view_h);
     }
 }
+
+/* Whether the rectangle [x0,x1) x [y0,y1) lies inside the union of rects[from..n): each rect that meets it is cut out and the
+ * pieces that are left must be covered by the rects after it (exact whatever the rects overlap). */
+static bool covered_from(int32_t x0, int32_t y0, int32_t x1, int32_t y1, const embi_drect *r, uint32_t from, uint32_t n)
+{
+    if (x1 <= x0 || y1 <= y0) {
+        return true;
+    }
+    for (uint32_t j = from; j < n; j++) {
+        const embi_drect *b = &r[j];
+        const int32_t ix0 = x0 > b->x0 ? x0 : b->x0, ix1 = x1 < b->x1 ? x1 : b->x1;
+        const int32_t iy0 = y0 > b->y0 ? y0 : b->y0, iy1 = y1 < b->y1 ? y1 : b->y1;
+        if (ix1 <= ix0 || iy1 <= iy0) {
+            continue;
+        }
+        return covered_from(x0, y0, x1, iy0, r, j + 1, n) && covered_from(x0, iy1, x1, y1, r, j + 1, n) &&
+               covered_from(x0, iy0, ix0, iy1, r, j + 1, n) && covered_from(ix1, iy0, x1, iy1, r, j + 1, n);
+    }
+    return false;
+}
+
+bool embi_drect_covered(const embi_drect *a, const embi_drect *rects, uint32_t n)
+{
+    return covered_from(a->x0, a->y0, a->x1, a->y1, rects, 0, n);
+}

@@ -358,10 +358,15 @@ typedef struct cl_layout {
     float lh, ca;         /* the line height and the ascent */
     embi_text *t;
     const embi_style *s;
+    bool borrowed;        /* pc and its runs belong to the control text cache (embi_ctlc): nothing to free or adopt */
 } cl_layout;
 
 static void cl_free(cl_layout *L, bool free_runs)
 {
+    if (L->borrowed) {
+        memset(L, 0, sizeof *L);
+        return;
+    }
     if (free_runs) {
         for (uint32_t i = 0; i < L->pc.len; i++) {
             cl_piece *p = &L->pc.data[i];
@@ -377,6 +382,9 @@ static void cl_free(cl_layout *L, bool free_runs)
 /* The display list takes over the shaped runs of the layout. */
 static void cl_adopt(const cl_layout *L, embi_dl *d)
 {
+    if (L->borrowed) {
+        return;
+    }
     for (uint32_t i = 0; i < L->pc.len; i++) {
         const cl_piece *p = &L->pc.data[i];
         if (p->run != nullptr && (i == 0 || L->pc.data[i - 1].run != p->run)) {
@@ -398,8 +406,171 @@ static uint32_t cp_len(uint8_t b)
     return b < 0x80 ? 1 : (b >= 0xF0 ? 4 : (b >= 0xE0 ? 3 : (b >= 0xC0 ? 2 : 1)));
 }
 
-static void line_metrics(embi_text *t, const embi_style *s, float *lh, float *ca)
+static uint64_t ts_hash(const embi_lay_tstyle *ts)
 {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    for (uint32_t i = 0; i < ts->family_count; i++) {
+        h = embi_hash_bytes(ts->families[i].ptr, ts->families[i].len, h);
+    }
+    float nums[] = {ts->size, ts->weight, ts->stretch, ts->letter_spacing, ts->word_spacing};
+    h = embi_hash_bytes(nums, sizeof nums, h);
+    uint8_t flags[] = {ts->font_style, ts->direction, ts->kerning, ts->line_break, ts->join_ctx, ts->bidi_after, ts->ligatures,
+                       ts->synth, ts->caps, ts->optical_sizing, (uint8_t)ts->nfeats, (uint8_t)ts->nvars};
+    h = embi_hash_bytes(flags, sizeof flags, h);
+    h = embi_hash_bytes(ts->lang.ptr, ts->lang.len, h);
+    h = embi_hash_bytes(ts->feats, (size_t)ts->nfeats * sizeof ts->feats[0], h);
+    h = embi_hash_bytes(ts->vars, (size_t)ts->nvars * sizeof ts->vars[0], h);
+    return h;
+}
+
+/* ------------------------------------------------------------------ the control text cache */
+
+/* The shaped lines of one text of one control (a text field's value, a select's label, a row of a list) with what they were
+ * shaped for. The entries belong to the cache, not to a display list: a list refers to the runs by pointer (its runs table) as
+ * it does to the layout's, so a list that is copied or patched never owns them. An entry lives until its element leaves the
+ * document (the first full build that does not use it), its text or font changes (it is replaced) or the layout's runs are
+ * swept (the whole cache goes). */
+typedef struct ctl_ent {
+    uint64_t key;
+    const embi_element *el;
+    uint32_t slot;
+    uint64_t gen;      /* the build that used it last */
+    char *text;
+    uint32_t tlen;
+    uint64_t tshash;
+    float width;
+    bool wrap;
+    cl_piece *pc;
+    uint32_t npc;
+    float lh, ca;
+} ctl_ent;
+
+struct embi_ctlc {
+    embi_hashmap map;       /* key -> ctl_ent * */
+    embi_hashmap mt;        /* font hash -> the two floats of line_metrics */
+    uint64_t epoch, gen;
+    EMBI_VEC(ctl_ent *) grave; /* entries retired by builds that finished: freed at the start of the next build */
+    EMBI_VEC(ctl_ent *) pend;  /* entries retired by the build in progress: the lists still name their runs, and a failed
+                                * attempt (a patch that falls back) leaves the lists as they were; embi_ctlc_commit moves them to grave */
+};
+
+static void ent_free(ctl_ent *e)
+{
+    for (uint32_t i = 0; i < e->npc; i++) {
+        bool first_of_run = e->pc[i].run != nullptr && (i == 0 || e->pc[i - 1].run != e->pc[i].run);
+        if (first_of_run) {
+            embi_tshim_free(e->pc[i].run);
+        }
+    }
+    embi_free(e->pc, (size_t)e->npc * sizeof *e->pc);
+    embi_free(e->text, e->tlen);
+    embi_free(e, sizeof *e);
+}
+
+embi_ctlc *embi_ctlc_create(void)
+{
+    return embi_calloc(1, sizeof(embi_ctlc));
+}
+
+static void ctlc_drop_all(embi_ctlc *c)
+{
+    embi_hashmap_iter it = embi_hashmap_iter_begin(&c->map);
+    uint64_t k, v;
+    while (embi_hashmap_iter_next(&it, &k, &v)) {
+        ent_free((ctl_ent *)(uintptr_t)v);
+    }
+    embi_hashmap_clear(&c->map);
+}
+
+static void ctlc_empty_grave(embi_ctlc *c)
+{
+    for (uint32_t i = 0; i < c->grave.len; i++) {
+        ent_free(c->grave.data[i]);
+    }
+    embi_vec_clear(&c->grave);
+}
+
+void embi_ctlc_free(embi_ctlc *c)
+{
+    if (c == nullptr) {
+        return;
+    }
+    ctlc_drop_all(c);
+    ctlc_empty_grave(c);
+    embi_hashmap_free(&c->map);
+    embi_hashmap_free(&c->mt);
+    embi_vec_free(&c->grave);
+    for (uint32_t i = 0; i < c->pend.len; i++) {
+        ent_free(c->pend.data[i]);
+    }
+    embi_vec_free(&c->pend);
+    embi_free(c, sizeof *c);
+}
+
+void embi_ctlc_begin(embi_ctlc *c, uint64_t epoch, bool full)
+{
+    ctlc_empty_grave(c);
+    if (c->epoch != epoch) {
+        /* the layout swept its runs (or was made again): what was shaped here may name faces that are gone */
+        ctlc_drop_all(c);
+        embi_hashmap_clear(&c->mt);
+        c->epoch = epoch;
+    }
+    if (full) {
+        c->gen++;
+    }
+}
+
+void embi_ctlc_commit(embi_ctlc *c)
+{
+    for (uint32_t i = 0; i < c->pend.len; i++) {
+        embi_vec_push(&c->grave, c->pend.data[i]);
+    }
+    embi_vec_clear(&c->pend);
+}
+
+void embi_ctlc_end(embi_ctlc *c)
+{
+    /* after a full build every entry of an element that is still painted was used: the others left the document */
+    embi_hashmap_iter it = embi_hashmap_iter_begin(&c->map);
+    uint64_t k, v;
+    EMBI_VEC(uint64_t) dead = {0};
+    while (embi_hashmap_iter_next(&it, &k, &v)) {
+        if (((ctl_ent *)(uintptr_t)v)->gen != c->gen) {
+            embi_vec_push(&dead, k);
+        }
+    }
+    for (uint32_t i = 0; i < dead.len; i++) {
+        uint64_t v2 = 0;
+        if (embi_hashmap_take(&c->map, dead.data[i], &v2)) {
+            /* the list on screen (built before this one) still borrows its runs while the two are compared */
+            embi_vec_push(&c->pend, (ctl_ent *)(uintptr_t)v2);
+        }
+    }
+    embi_vec_free(&dead);
+}
+
+uint32_t embi_ctlc_count(const embi_ctlc *c)
+{
+    return embi_hashmap_len(&c->map);
+}
+
+static void line_metrics(embi_ctlc *cc, embi_text *t, const embi_style *s, float *lh, float *ca)
+{
+    uint64_t key = 0;
+    if (cc != nullptr) {
+        embi_lay_tstyle ts;
+        embi_str fams[16];
+        embi_lay_text_style(s, &ts, fams, 16);
+        key = ts_hash(&ts);
+        uint64_t v = 0;
+        if (embi_hashmap_get(&cc->mt, key, &v)) {
+            uint32_t a32 = (uint32_t)v, d32 = (uint32_t)(v >> 32);
+            memcpy(ca, &a32, 4);
+            memcpy(lh, &d32, 4);
+            return;
+        }
+    }
     embi_lay_shaped *r = shape_str(t, s, "x", 1);
     float a = 0, d = 0;
     if (r == nullptr || !embi_tshim_content_metrics(r, &a, &d)) {
@@ -409,16 +580,24 @@ static void line_metrics(embi_text *t, const embi_style *s, float *lh, float *ca
     embi_tshim_free(r);
     *lh = a + d;
     *ca = a;
+    if (cc != nullptr) {
+        uint32_t a32, l32;
+        memcpy(&a32, ca, 4);
+        memcpy(&l32, lh, 4);
+        (void)embi_hashmap_put(&cc->mt, key, (uint64_t)a32 | ((uint64_t)l32 << 32));
+    }
 }
+
 
 /* Lays out txt (the display text) in lines: at the newlines and, when wrap is set, at break opportunities so that a line
  * fits in width. */
-static void cl_build(cl_layout *L, embi_text *t, const embi_style *s, const char *txt, uint32_t len, float width, bool wrap)
+static void cl_build(cl_layout *L, embi_ctlc *cc, embi_text *t, const embi_style *s, const char *txt, uint32_t len, float width,
+                     bool wrap)
 {
     memset(L, 0, sizeof *L);
     L->t = t;
     L->s = s;
-    line_metrics(t, s, &L->lh, &L->ca);
+    line_metrics(cc, t, s, &L->lh, &L->ca);
     uint32_t off = 0;
     float y = 0;
     for (;;) {
@@ -486,6 +665,80 @@ static void cl_build(cl_layout *L, embi_text *t, const embi_style *s, const char
         }
         off = end + 1;
     }
+}
+
+/* The layout of the text txt of slot `slot` of control el, from the control text cache when it has it for this text, font,
+ * width and wrapping, else built (and kept). L then borrows the cache's pieces: their ri are reset for this list. Without a
+ * cache (the list owns what it shapes) it is cl_build. */
+static void cl_get(embi_pst *p, const embi_element *el, uint32_t slot, const embi_style *s, const char *txt, uint32_t len,
+                   float width, bool wrap, bool single, cl_layout *L)
+{
+    embi_ctlc *cc = p->ctlc;
+    if (cc == nullptr || el == nullptr) {
+        cl_build(L, nullptr, p->text, s, txt, len, width, wrap);
+        return;
+    }
+    embi_lay_tstyle ts;
+    embi_str fams[16];
+    embi_lay_text_style(s, &ts, fams, 16);
+    uint64_t th = ts_hash(&ts);
+    uint64_t key = embi_hash64(((uint64_t)(uintptr_t)el) ^ ((uint64_t)slot << 56) ^ ((uint64_t)slot * 0x9E3779B97F4A7C15ull));
+    uint64_t v = 0;
+    ctl_ent *e = embi_hashmap_get(&cc->map, key, &v) ? (ctl_ent *)(uintptr_t)v : nullptr;
+    if (e != nullptr && !(e->el == el && e->slot == slot && e->tshash == th && e->tlen == len && e->width == width &&
+                          e->wrap == wrap && (len == 0 || memcmp(e->text, txt, len) == 0))) {
+        (void)embi_hashmap_remove(&cc->map, key);
+        embi_vec_push(&cc->pend, e); /* the lists name its runs until this build is committed; it is freed at the next build */
+        e = nullptr;
+    }
+    if (e == nullptr) {
+        cl_layout T;
+        if (single) {
+            /* one run for the whole text (a row of a list), newlines and all */
+            memset(&T, 0, sizeof T);
+            line_metrics(cc, p->text, s, &T.lh, &T.ca);
+            embi_lay_shaped *run = len > 0 ? shape_str(p->text, s, txt, len) : nullptr;
+            if (run != nullptr) {
+                cl_piece one = {run, UINT32_MAX, 0, 0, len, 0, true};
+                embi_vec_push(&T.pc, one);
+            }
+        } else {
+            cl_build(&T, cc, p->text, s, txt, len, width, wrap);
+        }
+        e = embi_calloc(1, sizeof *e);
+        e->key = key;
+        e->el = el;
+        e->slot = slot;
+        e->tshash = th;
+        e->width = width;
+        e->wrap = wrap;
+        e->tlen = len;
+        if (len > 0) {
+            e->text = embi_alloc(len);
+            memcpy(e->text, txt, len);
+        }
+        e->npc = T.pc.len;
+        if (T.pc.len > 0) {
+            e->pc = embi_alloc((size_t)T.pc.len * sizeof *e->pc);
+            memcpy(e->pc, T.pc.data, (size_t)T.pc.len * sizeof *e->pc);
+        }
+        e->lh = T.lh;
+        e->ca = T.ca;
+        embi_vec_free(&T.pc);
+        (void)embi_hashmap_put(&cc->map, key, (uint64_t)(uintptr_t)e);
+    }
+    e->gen = cc->gen;
+    for (uint32_t i = 0; i < e->npc; i++) {
+        e->pc[i].ri = UINT32_MAX;
+    }
+    memset(L, 0, sizeof *L);
+    L->pc.data = e->pc;
+    L->pc.len = e->npc;
+    L->lh = e->lh;
+    L->ca = e->ca;
+    L->t = p->text;
+    L->s = s;
+    L->borrowed = true;
 }
 
 /* The piece and x offset of the display-text byte offset `at`. */
@@ -670,7 +923,7 @@ static void paint_text(embi_pst *p, const embi_style *s, const embi_paint_ctl *c
     dtext_make(&d, c);
     bool multi = c->kind == EMBI_PCTL_TEXTAREA;
     cl_layout L;
-    cl_build(&L, p->text, s, d.sb.data != nullptr ? d.sb.data : "", d.sb.len, cb[2], multi && !c->nowrap);
+    cl_get(p, el, 0, s, d.sb.data != nullptr ? d.sb.data : "", d.sb.len, cb[2], multi && !c->nowrap, false, &L);
     uint32_t color = 0xFF000000u;
     (void)embi_pb_color(s, embi_style_value(s, EMBI_PROP_color), &color);
     if (c->disabled) {
@@ -785,15 +1038,15 @@ static void meter_colors(const embi_paint_ctl *c, uint32_t *fill)
     *fill = diff == 0 ? RGBA(16, 162, 45) : (diff == 1 ? RGBA(255, 193, 7) : RGBA(220, 53, 69));
 }
 
-static void paint_rows(embi_pst *p, const embi_style *s, const embi_paint_ctl *c, const float area[4], uint32_t xf, uint32_t clip,
-                       bool popup)
+static void paint_rows(embi_pst *p, const embi_element *el, const embi_style *s, const embi_paint_ctl *c, const float area[4],
+                       uint32_t xf, uint32_t clip, bool popup)
 {
     uint32_t color = 0xFF000000u;
     (void)embi_pb_color(s, embi_style_value(s, EMBI_PROP_color), &color);
     float zero[4] = {0, 0, 0, 0};
     uint32_t lclip = embi_pb_clip(p, area, zero, xf, clip);
     float lh = 0, ca = 0;
-    line_metrics(p->text, s, &lh, &ca);
+    line_metrics(p->ctlc, p->text, s, &lh, &ca);
     uint32_t first = popup ? 0 : c->first_row;
     for (uint32_t i = first; i < c->nopts; i++) {
         float y = area[1] + (float)(i - first) * EMBI_CTL_ROW_H;
@@ -815,7 +1068,13 @@ static void paint_rows(embi_pst *p, const embi_style *s, const embi_paint_ctl *c
         if (o->disabled) {
             tc = with_alpha(tc, 0.5f);
         }
-        if (o->label_len > 0) {
+        if (o->label_len > 0 && p->ctlc != nullptr && el != nullptr) {
+            cl_layout L;
+            cl_get(p, el, 2u + i + (popup ? 0x100000u : 0u), s, o->label, o->label_len, 0.0f, false, true, &L);
+            if (L.pc.len > 0) {
+                emit_text(p, &L.pc.data[0], area[0] + 4.0f, y, y + (EMBI_CTL_ROW_H - lh) * 0.5f + ca, lh, tc, xf, lclip);
+            }
+        } else if (o->label_len > 0) {
             embi_lay_shaped *run = shape_str(p->text, s, o->label, o->label_len);
             if (run != nullptr) {
                 cl_piece pc = {run, UINT32_MAX, 0, 0, o->label_len, 0, true};
@@ -993,6 +1252,7 @@ void embi_pb_control(embi_pst *p, const embi_frag *f, const embi_box *b, const e
     embi_paint_ctl c;
     embi_sb sb = {0};
     ctl_state(p->ctl_fn, p->ctl_user, b->el, &c, &sb);
+    p->ctl_flags |= EMBI_PRF_CTL | (c.focused ? EMBI_PRF_FOCUSED : 0u);
     bool chrome = !appearance_none(s);
     float fs = embi_pb_fontsize(s);
     float radii[4];
@@ -1080,7 +1340,7 @@ void embi_pb_control(embi_pst *p, const embi_frag *f, const embi_box *b, const e
         }
         if (c.text_len > 0) {
             cl_layout L;
-            cl_build(&L, p->text, s, c.text, c.text_len, tc[2], false);
+            cl_get(p, b->el, 1, s, c.text, c.text_len, tc[2], false, false, &L);
             float zr[4] = {0, 0, 0, 0};
             uint32_t lclip = embi_pb_clip(p, tc, zr, xf, clip);
             float top = tc[1] + (tc[3] - L.lh) * 0.5f;
@@ -1102,6 +1362,7 @@ void embi_pb_control(embi_pst *p, const embi_frag *f, const embi_box *b, const e
             p->popup_bb[1] += uy;
             embi_pb_scroll_rigid(p);
             p->popup_s = s;
+            p->popup_el = b->el;
         }
         break;
     }
@@ -1113,7 +1374,7 @@ void embi_pb_control(embi_pst *p, const embi_frag *f, const embi_box *b, const e
         }
         float area[4];
         text_content(bb, bdr, pad, chrome, area);
-        paint_rows(p, s, &c, area, xf, clip, false);
+        paint_rows(p, b->el, s, &c, area, xf, clip, false);
         break;
     }
     case EMBI_PCTL_RANGE: {
@@ -1208,7 +1469,7 @@ void embi_pb_control_popup(embi_pst *p)
     float rr[4];
     radii_all(2.0f, rr);
     (void)embi_pb_fill(p, area, rr, C_WHITE, 0, 0);
-    paint_rows(p, p->popup_s, c, area, 0, 0, true);
+    paint_rows(p, p->popup_el, p->popup_s, c, area, 0, 0, true);
     box_border(p, area, rr, 1.0f, C_BORDER, 0, 0);
 }
 
@@ -1255,7 +1516,7 @@ static bool hit_make(hitctx *h, const embi_layout_engine *e, const embi_element 
     text_content(bb, bdr, pad, !appearance_none(s), h->cb);
     dtext_make(&h->d, &h->c);
     bool multi = h->c.kind == EMBI_PCTL_TEXTAREA;
-    cl_build(&h->L, embi_layout_text(e), s, h->d.sb.data != nullptr ? h->d.sb.data : "", h->d.sb.len, h->cb[2],
+    cl_build(&h->L, nullptr, embi_layout_text(e), s, h->d.sb.data != nullptr ? h->d.sb.data : "", h->d.sb.len, h->cb[2],
              multi && !h->c.nowrap);
     h->ok = true;
     return true;

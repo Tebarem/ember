@@ -57,6 +57,11 @@ static uint32_t deco_mask(const embi_style *s)
     return mask;
 }
 
+bool embi_pb_has_deco(const embi_style *s)
+{
+    return s != nullptr && deco_mask(s) != 0;
+}
+
 static uint8_t deco_style_of(const embi_style *s)
 {
     switch (embi_pb_kw(s, EMBI_PROP_text_decoration_style)) {

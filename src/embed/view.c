@@ -23,6 +23,7 @@
 #include "loader/loader.h"
 #include "layout/text_shim.h"
 #include "paint/damage.h"
+#include "paint/paint.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -190,6 +191,7 @@ static embi_str view_resolve(void *user, embi_str raw)
 static void canvas_dirty(void *user)
 {
     emb_view *v = user;
+    v->paint_other = true; /* the canvas is not a paint property the layout tracks */
     v->paint_dirty = true;
 }
 
@@ -239,6 +241,7 @@ static void set_texture_size(emb_view *v, uint32_t dw, uint32_t dh)
         v->dev_w = dw;
         v->dev_h = dh;
         v->paint_dirty = true;
+        v->paint_other = true;
         return;
     }
     embi_gfx_texture_destroy(v->gfx, v->tex);
@@ -250,6 +253,7 @@ static void set_texture_size(emb_view *v, uint32_t dw, uint32_t dh)
     v->force_full = true;
     v->have_prev = false;
     v->paint_dirty = true;
+    v->paint_other = true;
 }
 
 static void sync_doc_viewport(emb_view *v)
@@ -415,6 +419,7 @@ emb_view *embi_view_new_child(emb_view *parent)
     v->fmt = parent->fmt;
     v->force_full = true;
     v->paint_dirty = true;
+    v->paint_other = true;
     embi_damage_init(&v->damage);
     embi_dl_init(&v->dl[0]);
     embi_dl_init(&v->dl[1]);
@@ -459,6 +464,7 @@ void embi_view_set_child_size(emb_view *v, uint32_t css_w, uint32_t css_h)
     sync_doc_viewport(v);
     set_texture_size(v, device_px(v->css_w, v->scale), device_px(v->css_h, v->scale));
     v->paint_dirty = true;
+    v->paint_other = true;
 }
 
 emb_view *emb_view_create(emb_runtime *rt, const emb_view_desc *desc)
@@ -485,6 +491,7 @@ emb_view *emb_view_create(emb_runtime *rt, const emb_view_desc *desc)
     v->fmt = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
     v->force_full = true;
     v->paint_dirty = true;
+    v->paint_other = true;
     embi_damage_init(&v->damage);
     embi_dl_init(&v->dl[0]);
     embi_dl_init(&v->dl[1]);
@@ -543,6 +550,7 @@ emb_view *emb_view_create(emb_runtime *rt, const emb_view_desc *desc)
         v->force_full = true;
         v->have_prev = false;
         v->paint_dirty = true;
+        v->paint_other = true;
     }
     set_texture_size(v, dev_w, dev_h);
     if (v->mode == EMB_VIEW_OFFSCREEN && v->tex == nullptr) {
@@ -585,6 +593,8 @@ void emb_view_destroy(emb_view *v)
         v->gfx = nullptr;
     }
     SDL_free(v->tracks);
+    SDL_free(v->sbs_buf);
+    SDL_free(v->tail_buf);
     embi_damage_free(&v->damage);
     embi_dl_free(&v->dl[0]);
     embi_dl_free(&v->dl[1]);
@@ -704,6 +714,7 @@ void embi_view_load_done(emb_view *view, const embi_doc_times *tm, bool ok)
     view->have_prev = false;
     view->force_full = true;
     view->paint_dirty = true;
+    view->paint_other = true;
     view->anim.active = false;
     view->ntracks = 0;
     if (view->mode == EMB_VIEW_WINDOWED) {
@@ -828,6 +839,7 @@ void emb_view_set_scale(emb_view *view, float scale)
     set_texture_size(view, device_px(view->css_w, view->scale), device_px(view->css_h, view->scale));
     view->force_full = true;
     view->paint_dirty = true;
+    view->paint_other = true;
 }
 
 void emb_view_set_color_scheme(emb_view *view, emb_color_scheme scheme)
@@ -839,6 +851,7 @@ void emb_view_set_color_scheme(emb_view *view, emb_color_scheme scheme)
     sync_doc_viewport(view);
     view->force_full = true;
     view->paint_dirty = true;
+    view->paint_other = true;
 }
 
 void emb_view_set_text_aa(emb_view *view, emb_text_aa mode)
@@ -849,6 +862,7 @@ void emb_view_set_text_aa(emb_view *view, emb_text_aa mode)
     view->text_aa = mode;
     view->force_full = true;
     view->paint_dirty = true;
+    view->paint_other = true;
 }
 
 /* The antialiasing a view draws with (an embi_text_aa value): AUTO is LCD RGB on a windowed view on
@@ -883,6 +897,7 @@ void embi_view_set_window_size(emb_view *v, uint32_t css_w, uint32_t css_h, uint
     sync_doc_viewport(v);
     set_texture_size(v, dev_w, dev_h);
     v->paint_dirty = true;
+    v->paint_other = true;
 }
 
 /* ------------------------------------------------------------------ scrolling */
@@ -898,6 +913,7 @@ static void prune_tracks(emb_view *v, double now)
             v->tracks[k++] = *tr;
         } else if (tr->shown) {
             v->paint_dirty = true;
+            v->paint_other = true;
         }
     }
     v->ntracks = k;
@@ -1032,6 +1048,7 @@ void embi_view_layout(emb_view *v)
         v->have_prev = false;
         v->force_full = true;
         v->paint_dirty = true;
+        v->paint_other = true;
         if (v->mode == EMB_VIEW_WINDOWED) {
             embi_view_apply_title(v);
         }
@@ -1071,6 +1088,7 @@ bool embi_view_update(emb_view *v)
     const bool child = embi_frames_parent(v) != nullptr;
     if (!child && v->gfx != nullptr && embi_gfx_anim_tick(gfx_of(v), embi_clock_ms()) > 0) {
         v->paint_dirty = true;
+        v->paint_other = true;
     }
 
     /* W6c: the rendering opportunity. The due timers, the animation timeline and events, the animation frame callbacks. */
@@ -1117,8 +1135,13 @@ bool embi_view_update(emb_view *v)
 
     /* Scrollbars: those that fade are repainted until they are gone. */
     bool fading = false, sb_dirty = false;
-    embi_doc_sb *sbs = v->ntracks > 0 ? SDL_malloc((size_t)v->ntracks * sizeof *sbs) : nullptr;
-    EMBI_ASSERT(sbs != nullptr || v->ntracks == 0);
+    if (v->ntracks > v->sbs_cap) {
+        SDL_free(v->sbs_buf);
+        v->sbs_cap = v->ntracks + 4u;
+        v->sbs_buf = SDL_malloc((size_t)v->sbs_cap * sizeof(embi_doc_sb));
+        EMBI_ASSERT(v->sbs_buf != nullptr);
+    }
+    embi_doc_sb *sbs = v->ntracks > 0 ? v->sbs_buf : nullptr; /* kept between frames: nothing is allocated per frame */
     uint32_t nsb = 0;
     for (uint32_t i = 0; i < v->ntracks; i++) {
         embi_view_track *tr = &v->tracks[i];
@@ -1141,8 +1164,11 @@ bool embi_view_update(emb_view *v)
         v->sbar_dirty = false;
     }
 
-    if (embi_input_forms_tick(v)) {
+    const int forms = embi_input_forms_tick_ex(v);
+    if (forms != 0) {
         v->paint_dirty = true; /* W5e: a form control changed or the caret blinked */
+        v->forms_touch = true; /* the paint cache repaints those controls alone */
+        embi_doc_paint_touch(v->doc, forms >= 2 ? EMBI_TOUCH_CONTROLS : EMBI_TOUCH_FOCUSED);
     }
     /* Layouts this update did not see through embi_view_layout: a script that read geometry (a task, a host message, a timer,
      * an event or an observer callback) laid the document out at once, and embi_doc_update then had nothing to do. A layout
@@ -1158,6 +1184,7 @@ bool embi_view_update(emb_view *v)
         v->have_prev = false;
         v->force_full = true;
         v->paint_dirty = true;
+        v->paint_other = true;
     }
     const bool scroll_pending = v->scroll_dirty;
     v->scroll_dirty = false;
@@ -1165,7 +1192,6 @@ bool embi_view_update(emb_view *v)
         (kids_changed || anim_kept)) {
         /* IF1: only the pictures of frames (or of animated images a frame shows) changed: the list on screen stays, and the
          * damage is the rects of the items that show them. */
-        SDL_free(sbs);
         embi_damage_set_page_rects(&v->damage, nullptr, 0, v->scale, v->dev_w, v->dev_h);
         embi_frames_add_damage(v, &v->damage, &v->dl[v->cur]);
         if (anim_kept) {
@@ -1176,7 +1202,6 @@ bool embi_view_update(emb_view *v)
     }
     if (!v->paint_dirty && !v->force_full && !v->style_paint && !scroll_pending && !sb_dirty) {
         v->st.damage_rects = 0;
-        SDL_free(sbs);
         /* CF2: a frame with nothing to paint while nothing animates is idle time: the realm does one step of the work the
          * next interaction would otherwise pay for (embi_doc_idle). */
         if (v->doc != nullptr && !embi_view_animating(v)) {
@@ -1195,41 +1220,94 @@ bool embi_view_update(emb_view *v)
     double paint_ms = 0.0;
     embi_scroll_damage sdmg;
     memset(&sdmg, 0, sizeof sdmg);
-    embi_ditem *old_tail = nullptr; /* the scrollbar items the list on screen has after its content */
+    embi_ditem *old_tail = nullptr; /* the scrollbar items the list on screen has after its content (kept scratch) */
     uint32_t old_n = 0;
     const bool in_place = (scroll_pending || sb_dirty) && !v->paint_dirty && !v->force_full && !v->style_paint && v->have_prev &&
                           v->content_len[v->cur] <= v->dl[v->cur].items.len;
-    if (in_place) {
+    /* a hover, a control's state or the caret changed single elements: the list on screen is patched in place. */
+    const bool patchable = (v->style_paint || v->forms_touch) && !v->paint_other && !v->force_full && v->have_prev &&
+                           !scroll_pending && !sb_dirty && v->content_len[v->cur] <= v->dl[v->cur].items.len;
+    const float(*prects)[4] = nullptr;
+    uint32_t nprects = 0;
+    uint32_t patched_len = v->content_len[v->cur];
+    bool patched = false;
+    if (in_place || patchable) {
         const embi_dl *cl = &v->dl[v->cur];
         old_n = cl->items.len - v->content_len[v->cur];
+        if (old_n > v->tail_cap) {
+            SDL_free(v->tail_buf);
+            v->tail_cap = old_n + 16u;
+            v->tail_buf = SDL_malloc((size_t)v->tail_cap * sizeof(embi_ditem));
+            EMBI_ASSERT(v->tail_buf != nullptr);
+        }
+        old_tail = old_n > 0 ? v->tail_buf : nullptr;
         if (old_n > 0) {
-            old_tail = SDL_malloc((size_t)old_n * sizeof *old_tail);
-            EMBI_ASSERT(old_tail != nullptr);
             memcpy(old_tail, cl->items.data + v->content_len[v->cur], (size_t)old_n * sizeof *old_tail);
         }
+    }
+    if (in_place) {
         reused = embi_doc_paint_scroll(v->doc, &v->dl[v->cur], v->content_len[v->cur], (float)v->css_w, (float)v->css_h,
                                        EMBI_VIEW_FOCUS, &sdmg, &paint_ms);
+    } else if (patchable) {
+        patched = embi_doc_paint_patch(v->doc, &v->dl[v->cur], &patched_len, (float)v->css_w, (float)v->css_h, EMBI_VIEW_FOCUS,
+                                       &prects, &nprects, &paint_ms) != 0;
     }
-    if (reused != 0) {
+    if (patched) {
+        next = v->cur;
+        out = &v->dl[next];
+        v->content_len[next] = patched_len;
+        out->items.len = patched_len; /* the page; its scrollbars follow */
+    } else if (reused != 0) {
         next = v->cur;
         out = &v->dl[next];
         out->items.len = v->content_len[next]; /* the page; its scrollbars follow */
     } else {
         /* A paint that only the update's paint-only changes asked for may rebuild just the contexts they touch. */
-        bool incr = v->style_paint && !v->paint_dirty && !v->force_full && v->have_prev && !scroll_pending && !sb_dirty;
+        bool incr = (v->style_paint || v->forms_touch) && !v->paint_other && !v->force_full && v->have_prev && !scroll_pending &&
+                    !sb_dirty;
         paint_ms = embi_doc_paint_ex(v->doc, out, (float)v->css_w, (float)v->css_h, EMBI_VIEW_FOCUS, true, incr);
         v->content_len[next] = out->items.len;
     }
     v->st.scroll_reused = reused == 2;
     embi_doc_emit_scrollbars(v->doc, out, sbs, nsb);
-    SDL_free(sbs);
     v->st.display_list_ms = paint_ms;
     v->st.items = out->items.len;
 
     /* The damage against the list on screen, which is compared only when it belongs to the same layout. */
     bool full = v->force_full || !v->have_prev;
     uint64_t td0 = SDL_GetPerformanceCounter();
-    if (reused != 0) {
+    if (patched) {
+        /* A patch: the damage is the bounds of the items it replaced and of the ones that replace them, and the scrollbar items
+         * that differ from the ones on screen. */
+        enum { PR_MAX = 64 };
+        float rr[PR_MAX][4];
+        uint32_t nr = nprects;
+        bool whole = nprects > PR_MAX / 2;
+        if (!whole && nprects > 0) {
+            memcpy(rr, prects, (size_t)nprects * sizeof rr[0]);
+        }
+        const embi_ditem *nt = out->items.data + v->content_len[next];
+        uint32_t new_n = out->items.len - v->content_len[next];
+        if (old_n != new_n || (new_n > 0 && memcmp(old_tail, nt, (size_t)new_n * sizeof *nt) != 0)) {
+            for (uint32_t i = 0; i < old_n + new_n && !whole; i++) {
+                const embi_ditem *it = i < old_n ? &old_tail[i] : &nt[i - old_n];
+                if (nr >= PR_MAX) {
+                    whole = true;
+                    break;
+                }
+                rr[nr][0] = it->rect[0];
+                rr[nr][1] = it->rect[1];
+                rr[nr][2] = it->rect[0] + it->rect[2];
+                rr[nr][3] = it->rect[1] + it->rect[3];
+                nr++;
+            }
+        }
+        if (whole) {
+            embi_damage_set_full(&v->damage, v->dev_w, v->dev_h, out->items.len);
+        } else {
+            embi_damage_set_page_rects(&v->damage, rr, nr, v->scale, v->dev_w, v->dev_h);
+        }
+    } else if (reused != 0) {
         /* The content moved or stayed: the damage is the boxes of the containers that moved, and the scrollbar items that
          * differ from the ones on screen (before and after). The transforms differ in every item of the moved content, so a
          * compare would only say so. */
@@ -1265,7 +1343,6 @@ bool embi_view_update(emb_view *v)
     } else {
         embi_damage_compute(&v->damage, v->have_prev ? &v->dl[v->cur] : nullptr, out, v->scale, v->dev_w, v->dev_h, full);
     }
-    SDL_free(old_tail);
     v->st.damage_ms = ticks_to_ms(SDL_GetPerformanceCounter() - td0);
     if (v->gfx != nullptr) {
         /* An animated image that changed frame has the same item hash: its rects are damaged by URL. A frame leaves the
@@ -1284,6 +1361,8 @@ bool embi_view_update(emb_view *v)
     v->prev_runs = run_epoch;
     v->paint_dirty = false;
     v->style_paint = false;
+    v->paint_other = false;
+    v->forms_touch = false;
     v->force_full = false;
     v->st.paint_ms = ticks_to_ms(SDL_GetPerformanceCounter() - t0);
     return v->damage.any;
@@ -1323,6 +1402,7 @@ bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed)
     if (changed && v->tex == nullptr) {
         v->force_full = true;
         v->paint_dirty = true;
+        v->paint_other = true;
     }
     if (!changed || v->tex == nullptr) {
         if (embi_frames_parent(v) == nullptr) {
@@ -1371,6 +1451,7 @@ bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed)
         v->force_full = true;
         v->have_prev = false;
         v->paint_dirty = true;
+        v->paint_other = true;
         embi_rt_log(v->rt, EMB_LOG_WARN, "a frame could not be started");
     }
     return true;

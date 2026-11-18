@@ -176,6 +176,16 @@ double embi_doc_paint(embi_doc *d, embi_dl *out, float vw, float vh, uint32_t fo
 /* The same through the document's display list cache (W6b): with incremental, and only paint properties changed since the
  * last cached paint, only the stacking contexts that hold the changed elements are built again. */
 double embi_doc_paint_ex(embi_doc *d, embi_dl *out, float vw, float vh, uint32_t focus_rgba, bool cached, bool incremental);
+/* What the caller knows changed that the layout does not say: mode is EMBI_TOUCH_FOCUSED (the caret of the focused control
+ * blinked) or EMBI_TOUCH_CONTROLS (a form control changed). The next cached paint repaints those controls. */
+void embi_doc_paint_touch(embi_doc *d, int mode);
+/* Updates the list on screen (list, its first *content_len items are the page) in place when the change since the last
+ * cached paint is a patch of single elements: 1 when it did, with the page-px rects (x0, y0, x1, y1) of what changed in
+ * *rects (valid until the next paint) and *content_len the new length of the page; 0 when it cannot (nothing changed). */
+int embi_doc_paint_patch(embi_doc *d, embi_dl *list, uint32_t *content_len, float vw, float vh, uint32_t focus_rgba,
+                         const float (**rects)[4], uint32_t *nrects, double *ms);
+/* Whether the last cached paint changed the list by patches of single elements only, and the items they replaced. */
+bool embi_doc_last_paint_patch(const embi_doc *d, uint32_t *items);
 /* scroll60: a paint after a change of scroll offsets only: the list on screen (its first content_len items are the page) is
  * moved to the new offsets in place and cut back to the page; nothing is built. Returns 0 when it cannot (paint as usual),
  * 1 when no offset changed, 2 when the list was moved. */

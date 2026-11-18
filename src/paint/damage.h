@@ -28,6 +28,8 @@
 typedef struct embi_drect {
     int32_t x0, y0, x1, y1;
 } embi_drect;
+/* Whether the rectangle a lies inside the union of the n rects (exact: the rects may overlap). */
+bool embi_drect_covered(const embi_drect *a, const embi_drect *rects, uint32_t n);
 
 typedef struct embi_damage {
     EMBI_VEC(embi_drect) rects; /* the damage, in device px, inside the view; empty for a full redraw */

@@ -203,6 +203,7 @@ static void kid_remove(emb_view *v, uint32_t i)
     embi_frames_route_forget(v, kid);
     emb_view_destroy(kid);
     v->paint_dirty = true; /* its picture leaves the parent's */
+    v->paint_other = true;
 }
 
 static void kids_clear(emb_view *v)
@@ -249,6 +250,7 @@ static void obs_inserted(void *ctx, embi_node *node)
     if (!f->rescan && has_iframe(node)) {
         f->rescan = true;
         f->view->paint_dirty = true; /* the next update makes the frame */
+        f->view->paint_other = true;
     }
 }
 
@@ -265,6 +267,7 @@ static void obs_removed(void *ctx, embi_node *node)
             if (a == node) {
                 kf->el = nullptr;
                 f->view->paint_dirty = true;
+                f->view->paint_other = true;
                 break;
             }
         }
@@ -287,6 +290,7 @@ static void obs_attr(void *ctx, embi_element *el, uint8_t ns, embi_atom ns_uri, 
         SDL_free(kf->nav_url);
         kf->nav_url = nullptr;
         f->view->paint_dirty = true;
+        f->view->paint_other = true;
     }
 }
 
@@ -406,6 +410,7 @@ bool embi_frames_navigate(emb_view *v, embi_str url)
     kf->nav_url = u;
     kf->load_pending = true;
     kf->parent->paint_dirty = true;
+    kf->parent->paint_other = true;
     return true;
 }
 
@@ -604,6 +609,7 @@ static emb_view *kid_new(emb_view *v, embi_element *el)
     kf->initial_win = true;
     f->kids[f->nkids++] = kid;
     v->paint_dirty = true; /* the next update loads it */
+    v->paint_other = true;
     return kid;
 }
 
@@ -682,6 +688,7 @@ bool embi_frames_update(emb_view *v)
             /* The picture of the last update was never drawn: its damage is gone, so the next draw is whole. */
             kid->force_full = true;
             kid->paint_dirty = true;
+            kid->paint_other = true;
         }
         embi_script *ks = kid->doc != nullptr ? embi_doc_script(kid->doc) : nullptr;
         if (ks != nullptr) {

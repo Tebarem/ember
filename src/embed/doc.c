@@ -1513,6 +1513,32 @@ double embi_doc_paint_ex(embi_doc *d, embi_dl *out, float vw, float vh, uint32_t
     return (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
 }
 
+bool embi_doc_last_paint_patch(const embi_doc *d, uint32_t *items)
+{
+    return d->pcache != nullptr && embi_paint_cache_last_patch(d->pcache, items);
+}
+
+void embi_doc_paint_touch(embi_doc *d, int mode)
+{
+    if (d->pcache != nullptr) {
+        embi_paint_cache_touch(d->pcache, mode);
+    }
+}
+
+int embi_doc_paint_patch(embi_doc *d, embi_dl *list, uint32_t *content_len, float vw, float vh, uint32_t focus_rgba,
+                         const float (**rects)[4], uint32_t *nrects, double *ms)
+{
+    uint64_t t0 = SDL_GetPerformanceCounter();
+    int r = 0;
+    if (d->dom != nullptr && d->pcache != nullptr) {
+        embi_paint_cfg cfg;
+        paint_cfg(d, &cfg, vw, vh, focus_rgba);
+        r = embi_paint_document_patch(d->pcache, list, content_len, d->eng, d->dom, &cfg, rects, nrects);
+    }
+    *ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+    return r;
+}
+
 int embi_doc_paint_scroll(embi_doc *d, embi_dl *list, uint32_t content_len, float vw, float vh, uint32_t focus_rgba, embi_scroll_damage *dmg, double *ms)
 {
     uint64_t t0 = SDL_GetPerformanceCounter();

@@ -38,6 +38,10 @@ typedef struct embi_ordk {
     uint32_t seq;
     const embi_frag *f;
 } embi_ordk;
+typedef EMBI_VEC(embi_pent) embi_pent_vec;
+typedef EMBI_VEC(embi_ordk) embi_ordk_vec;
+typedef EMBI_VEC(const struct embi_frag *) embi_fragp_vec;
+typedef EMBI_VEC(uint64_t) embi_u64_vec;
 
 /* W6b (paint/incr.c): what paint_ctx was called with for a stacking context, to build that context again on its own. The
  * records are parallel to the context table of the list; sub_end is the index after the context's last nested context. */
@@ -47,11 +51,62 @@ typedef struct embi_pctx_rec {
     uint32_t xf_parent, clip_parent, parent_ctx, sub_end;
 } embi_pctx_rec;
 typedef EMBI_VEC(embi_pctx_rec) embi_pctx_vec;
+
+/* what one element emitted as itself, to repaint it alone. A record is one call of the painter of a box (self_paint:
+ * shadows, background, border, replaced content, control, outline) or of a text fragment, with the state the call was made
+ * with, so that it can be made again into a scratch list and the items it gave replaced. The records are kept in paint
+ * order, parallel to the items they name. */
+enum { EMBI_PR_SELF = 1, EMBI_PR_TEXT = 2, EMBI_PR_CTX = 3 /* the start of a stacking context: no items of its own */ };
+enum {
+    EMBI_PRF_UNSAFE = 1u,  /* the call cannot be repeated alone: a stacking context root, a clip container, decorations, nested contexts */
+    EMBI_PRF_CTL = 2u,     /* the box is a form control */
+    EMBI_PRF_FOCUSED = 4u, /* ... and it was focused (it shows a caret or a selection) */
+};
+typedef struct embi_prec {
+    const embi_frag *f;
+    const embi_element *el;  /* the element the fragment paints for */
+    uint32_t first, count;   /* the items the call emitted */
+    uint32_t ctx;            /* the stacking context being painted */
+    uint32_t xf, clip;
+    float bb[4];             /* SELF: the border box as given to the painter (before pixel snapping) */
+    float lx, ly, baseline;  /* TEXT: the line origin and the baseline */
+    uint8_t kind;            /* EMBI_PR_* */
+    uint8_t flags;           /* EMBI_PRF_* */
+    uint32_t next;           /* the next record of the same element + 1 (the element index of the cache), 0 ends the chain */
+} embi_prec;
+typedef EMBI_VEC(embi_prec) embi_prec_vec;
+
+/* Control text kept across lists (control.c): the shaped lines of a text field, textarea or select row, by element. */
+typedef struct embi_ctlc embi_ctlc;
+embi_ctlc *embi_ctlc_create(void);
+void embi_ctlc_free(embi_ctlc *c);
+/* Starts a build: the cache is emptied when the text system's run epoch moved (what it shaped may name freed fonts). With full
+ * set, the entries the build does not use are dropped at embi_ctlc_end. */
+void embi_ctlc_begin(embi_ctlc *c, uint64_t epoch, bool full);
+void embi_ctlc_end(embi_ctlc *c);
+/* The build (or patch) in progress succeeded: the entries it retired are freed at the next build. A failed attempt does not
+ * call this, so the lists it did not replace keep the runs they name. */
+void embi_ctlc_commit(embi_ctlc *c);
+uint32_t embi_ctlc_count(const embi_ctlc *c);
+
 /* A box that has a perspective, while its content is painted: the matrix it gives its children (R3c). */
 typedef struct embi_pers {
     const embi_element *el;   /* the element of the box with the perspective */
     embi_m4 m;
 } embi_pers;
+
+/* The scratch the walk keeps across builds (the vectors and maps embi_paint_end used to free). */
+typedef EMBI_VEC(embi_pers) embi_pers_vec;
+typedef struct embi_pscratch {
+    embi_pent_vec pend;
+    embi_pers_vec pers;
+    embi_fragp_vec ord;
+    embi_ordk_vec oks;
+    embi_pent_vec units;
+    embi_u64_vec keys;
+    embi_hashmap sibs, sibs_done, scr;
+} embi_pscratch;
+void embi_pscratch_free(embi_pscratch *s);
 
 struct embi_p3ctx;
 
@@ -69,12 +124,12 @@ typedef struct embi_pst {
     const float *bg_raw;          /* the border box of bg_f before pixel snapping (self_paint), or nullptr: background
                                    * positions are computed from it and then snapped, as Blink does */
     uint32_t cur_ctx;             /* the stacking context being painted (its index in the context table) */
-    EMBI_VEC(embi_pent) pend;     /* pending stacking children; each context owns a segment */
+    embi_pent_vec pend;           /* pending stacking children; each context owns a segment */
     uint32_t clamp_clip;          /* the clip of the floats of the line-clamp container being walked (paint.c), 0 when none */
-    EMBI_VEC(const embi_frag *) ord; /* scratch: the children of flex and grid containers in paint order (a stack) */
-    EMBI_VEC(embi_ordk) oks;      /* scratch: their order keys while they are sorted (a stack) */
-    EMBI_VEC(embi_pent) units;    /* scratch: the step 6 units of the open scopes (a stack) */
-    EMBI_VEC(uint64_t) keys;      /* scratch: the document-order keys of the entries being sorted (a stack) */
+    embi_fragp_vec ord;            /* scratch: the children of flex and grid containers in paint order (a stack) */
+    embi_ordk_vec oks;            /* scratch: their order keys while they are sorted (a stack) */
+    embi_pent_vec units;          /* scratch: the step 6 units of the open scopes (a stack) */
+    embi_u64_vec keys;            /* scratch: the document-order keys of the entries being sorted (a stack) */
     embi_hashmap sibs;            /* sibling indices of nodes in wide parents (node -> index) */
     embi_hashmap sibs_done;       /* the wide parents whose children are all in sibs */
     embi_hashmap scr;             /* scroll60: scroll container fragment -> (outer transform << 32 | content transform) made for it */
@@ -87,6 +142,7 @@ typedef struct embi_pst {
     embi_paint_ctl popup_ctl;
     float popup_bb[4];
     const embi_style *popup_s;
+    const embi_element *popup_el;
     const embi_frag *html;        /* the document element's fragment when it is a child of root, else nullptr: root and
                                    * html form one stacking context (CSS 2.1 9.9.1: the root element's context) */
     embi_pctx_vec *rec;           /* W6b: records the stacking contexts (nullptr: not recorded) */
@@ -95,7 +151,7 @@ typedef struct embi_pst {
      * the viewport is placed with them, so the viewport's scroll does not move it (embi_lay_frag_vp_fixed). */
     float vp_x, vp_y;
     uint32_t vp_xf;
-    EMBI_VEC(embi_pers) pers;     /* the boxes with a perspective whose content is being painted (a stack) */
+    embi_pers_vec pers;           /* the boxes with a perspective whose content is being painted (a stack) */
     struct embi_p3ctx *c3;        /* the 3D rendering context being painted (plane3d.c), or nullptr */
     const embi_frag *bg_src;      /* R3b: the canvas background (root or body) is painted inside the root context's group when it has one */
     const embi_style *bg_style;
@@ -106,6 +162,17 @@ typedef struct embi_pst {
     uint32_t nblend;              /* R3b: the blend groups finished so far that no isolated group has absorbed yet */
     uint32_t nbackdrop;           /* R3b: the backdrop-filter items emitted so far that no backdrop root has absorbed yet */
     bool mask_svg;                /* R4e: the mask layer just painted is an SVG mask (url(#id)): its items hold the mask value as alpha */
+    /* the records of the painter calls */
+    embi_prec_vec *prec;          /* records the painter calls of the elements (nullptr: not recorded) */
+    uint32_t no_rec;              /* inside an opacity or effect group: its items move when the group closes, so nothing is recorded */
+    bool in_rec;                  /* inside a recorded call (what it paints nested is part of it) */
+    bool rec_unsafe;              /* the recorded call painted something that cannot be repeated alone (a nested context) */
+    bool rec_ctxroot;             /* the call being made is the one of a stacking context's own box */
+    uint8_t ctl_flags;            /* EMBI_PRF_* the form control painter saw in the call being recorded */
+    embi_hashmap *unrec;          /* elements with a part that is not recorded (a group, a table part, hidden): they are repainted by context */
+    embi_ctlc *ctlc;              /* shaped control text kept across lists, or nullptr (the list then owns the runs) */
+    uint64_t run_epoch;           /* the layout's run epoch the build is for */
+    embi_pscratch *sc;            /* the scratch of the walk kept by the caller across builds, or nullptr */
 } embi_pst;
 
 /* W6b: the setup of embi_paint_document, split so that paint/incr.c can build one stacking context again. begin fills p
@@ -117,6 +184,17 @@ bool embi_paint_begin(embi_pst *p, embi_dl *d, const embi_layout_engine *e, cons
 void embi_paint_end(embi_pst *p);
 void embi_paint_reenter(embi_pst *p, const embi_frag *f, float kx, float ky, uint32_t xf_parent, uint32_t clip_parent,
                         uint32_t parent_ctx);
+/* makes the call of record r again (into p's list, which must share the tables of the list r was made in). */
+void embi_paint_replay(embi_pst *p, const embi_prec *r);
+/* The element a fragment paints for: the nearest element of its box and the boxes above it (nullptr for none). */
+const embi_element *embi_pb_frag_element(const embi_frag *f);
+/* Whether the style sets text decorations (text-decoration-line other than none): its descendants' text draws them too. */
+bool embi_pb_has_deco(const embi_style *s);
+/* Whether the replay of a record of fragment f may be wrong because of what f's style gives other boxes: it sets text
+ * decorations (which its descendants' text draws), it makes a stacking context or sets contain: paint, it has a transform or is
+ * hidden, or it is a positioned box with a clip or the block of a ::first-line. The record of a call is marked with it when the
+ * call is made (EMBI_PRF_UNSAFE), so that a call that was risky stays so for the repaint after the style stopped saying it. */
+bool embi_paint_frag_risky(const embi_pst *p, const embi_frag *f);
 
 /* The painting of a stacking context f (its border box at kx, ky) from its own items down, under the transform xf and the
  * clip clip_parent. alpha below 1 puts it in an opacity layer. paint_ctx and plane3d.c share it. */
