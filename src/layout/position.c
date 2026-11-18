@@ -255,7 +255,7 @@ static bool backface_hidden(const embi_style *s) {
  * transform, perspective, filter, backdrop-filter, contain: layout|paint, or will-change naming one
  * of them. Boxes that are not transformable (inline) never do. */
 static bool cb_all_style(const embi_style *s) {
-    if (!is_none(embi_style_value(s, EMBI_PROP_transform)) ||
+    if (!is_none(embi_style_value(s, EMBI_PROP_transform)) || embi_style_transform_anim(s) ||
         !is_none(embi_style_value(s, EMBI_PROP_perspective)) || preserves_3d(s) ||
         !is_none(embi_style_value(s, EMBI_PROP_filter)) ||
         !is_none(embi_style_value(s, EMBI_PROP_backdrop_filter)) || contain_creates(s)) {
@@ -329,7 +329,7 @@ static void ssum_compute(embi_lay_ssum *o, const embi_style *s) {
          wc_has(wc, "mix-blend-mode") || wc_has(wc, "clip-path") || wc_has(wc, "mask") || wc_has(wc, "backdrop-filter") ||
          wc_has(wc, "mask-image");
     o->st_common = st;
-    o->st_block = !is_none(embi_style_value(s, EMBI_PROP_transform)) ||
+    o->st_block = !is_none(embi_style_value(s, EMBI_PROP_transform)) || embi_style_transform_anim(s) ||
                   !is_none(embi_style_value(s, EMBI_PROP_perspective)) ||
                   !is_none(embi_style_value(s, EMBI_PROP_translate)) ||
                   !is_none(embi_style_value(s, EMBI_PROP_rotate)) ||

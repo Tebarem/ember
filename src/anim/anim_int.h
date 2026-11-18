@@ -89,16 +89,17 @@ struct el_state {
      * the effects that restyle sampled (ceffs); anything that changes them (ver, base_gen) or ends a phase restyles. */
     bool comp_ok;
     uint8_t comp_mask;          /* EMBI_COMP_XF, EMBI_COMP_OP, EMBI_COMP_PAINT: what the effects and transitions animate */
-    /* EMBI_COMP_PAINT: the effects and transitions animate colors (and maybe transform and opacity, which then go this way
-     * too). Each frame the element's slot gets the sampled values from an overlay of the slot, installed without a cascade
-     * and without live values: the layout sees a style change that only paints and the painter repaints the element's records
-     * (or its context). pn <= EMBI_COMP_PAINT_MAX. */
+    /* EMBI_COMP_PAINT: the effects and transitions animate colors. Each frame the element's slot gets the sampled colors from an
+     * overlay of the slot, installed without a cascade: the layout sees a style change that only paints and the painter
+     * repaints the element's records. A transform and an opacity that animate with them stay live values (EMBI_COMP_XF,
+     * EMBI_COMP_OP), moved in place in the list. pn <= EMBI_COMP_PAINT_MAX. */
     uint8_t pn;
     embi_prop_id pp[12];
     const embi_node *kid_first, *kid_last; /* the children the paint set was checked against (a change restyles) */
     bool comp_xf_on;            /* the slot's style has a transform, translate, rotate or scale (not none) */
     bool comp_op_tr;            /* the slot's opacity is below 1 */
     bool comp_op_grp;           /* the slot's style has the opacity-animation group (EMBI_OVERLAY_OPACITY_ANIM) */
+    bool comp_xf_grp;           /* the slot's style has the transform of a running transform animation (EMBI_OVERLAY_TRANSFORM_ANIM) */
     uint32_t comp_ver;          /* ver and base_gen when comp_ok was set */
     uint64_t comp_gen;
     EMBI_VEC(embi_anim_effect) ceffs;

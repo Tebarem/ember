@@ -45,7 +45,7 @@ EMB_TEST(caret_blink_is_a_patch_with_a_small_damage)
 EMB_TEST(a_caret_blink_in_a_field_inside_an_opacity_group_still_changes_the_picture)
 {
     embi_incr_set_verify(1); /* every update is compared with a full build by the engine itself */
-    /* the field's items are not recorded (they sit in a group): the blink is built by context, never lost */
+    /* the field's items sit in a group: the blink patches the caret's item in place, never lost */
     emb_runtime *rt = emb_runtime_create(nullptr);
     EMB_REQUIRE(rt != nullptr);
     embi_gpu *g = nullptr;
@@ -65,7 +65,9 @@ EMB_TEST(a_caret_blink_in_a_field_inside_an_opacity_group_still_changes_the_pict
         uint32_t items = 0;
         if (embi_view_update(v)) {
             changed_n++;
-            EMB_CHECK(!embi_doc_last_paint_patch(v->doc, &items)); /* a patch with no edit would leave the caret as it was */
+            /* the caret's own item is the one edit: a patch with none would leave the caret as it was */
+            EMB_CHECK(embi_doc_last_paint_patch(v->doc, &items));
+            EMB_CHECK(items == 1);
             EMB_CHECK(v->damage.area > 0);
         }
     }

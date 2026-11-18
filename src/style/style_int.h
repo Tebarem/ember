@@ -166,6 +166,7 @@ enum {
     /* a property that does not inherit takes its value from the parent through `inherit` (or `all: inherit`): the parent's value
      * of it is read by this style, so a change of it must restyle this element */
     EMBI_STYLEF_INHERIT_RESET = 4u,
+    EMBI_STYLEF_TRANSFORM_ANIM = 8u, /* EMBI_OVERLAY_TRANSFORM_ANIM */
 };
 static inline uint64_t embi_style_vbit(embi_atom name)
 {

@@ -155,6 +155,11 @@ bool embi_style_opacity_anim(const embi_style *s)
     return s != nullptr && (s->flags & EMBI_STYLEF_OPACITY_ANIM) != 0;
 }
 
+bool embi_style_transform_anim(const embi_style *s)
+{
+    return s != nullptr && (s->flags & EMBI_STYLEF_TRANSFORM_ANIM) != 0;
+}
+
 bool embi_style_inherits_reset(const embi_style *s)
 {
     return s != nullptr && (s->flags & EMBI_STYLEF_INHERIT_RESET) != 0;
@@ -224,6 +229,7 @@ embi_style *embi_style_overlay_flags(embi_style_engine *e, const embi_style *bas
     }
     return embi_style_intern_flags(e, groups, base->custom,
                                    ((flags & EMBI_OVERLAY_OPACITY_ANIM) != 0 ? EMBI_STYLEF_OPACITY_ANIM : 0u) |
+                                       ((flags & EMBI_OVERLAY_TRANSFORM_ANIM) != 0 ? EMBI_STYLEF_TRANSFORM_ANIM : 0u) |
                                        (base->flags & EMBI_STYLEF_INHERIT_RESET),
                                    0);
 }

@@ -61,6 +61,9 @@ enum {
     EMBI_PCF_PLAIN = 1u, /* painted by paint_ctx as a plain 2D context (no 3D plane, no foreignObject, not the root's) */
     EMBI_PCF_LAYER = 2u, /* the context's first item is its own LAYER_BEGIN (an opacity below 1 that was not folded) */
     EMBI_PCF_GRPIN = 4u, /* painted inside a plain opacity group of an enclosing context: its records are EMBI_PRF_GROUPED */
+    EMBI_PCF_UNSNAPIN = 8u,  /* painted inside a context whose transform is animating (embi_pst.unsnap) */
+    EMBI_PCF_UNSNAPPED = 16u, /* what the context paints snaps to the grid of its own space, not to the device grid: it or a
+                               * context around it animates its transform */
 };
 typedef EMBI_VEC(embi_pctx_rec) embi_pctx_vec;
 
@@ -76,6 +79,7 @@ enum {
     EMBI_PRF_GROUPED = 8u, /* the call is inside an opacity group: it may change its items, not their number or kinds */
     EMBI_PRF_OWN = 16u,    /* a stacking context root, a transform or a clip container: repeated alone only for a change of what it
                             * paints itself (a color, a matrix that moved), never for a change of its style in general */
+    EMBI_PRF_UNSNAPPED = 32u, /* made inside a context whose transform is animating: its rects snap in their own space (embi_pst.unsnap) */
 };
 typedef struct embi_prec {
     const embi_frag *f;
@@ -182,6 +186,10 @@ typedef struct embi_pst {
     /* the records of the painter calls */
     embi_prec_vec *prec;          /* records the painter calls of the elements (nullptr: not recorded) */
     uint32_t grp;                 /* inside a plain opacity group whose items are recorded (EMBI_PRF_GROUPED) */
+    /* inside a context whose transform is animating: rects snap to the grid of their own space, not to the device grid
+     * (snap_rect), so that what the context paints does not change while its matrix moves and the compositor path can move it
+     * without painting it again */
+    uint32_t unsnap;
     uint32_t no_rec;              /* inside an opacity or effect group: its items move when the group closes, so nothing is recorded */
     bool in_rec;                  /* inside a recorded call (what it paints nested is part of it) */
     bool rec_unsafe;              /* the recorded call painted something that cannot be repeated alone (a nested context) */

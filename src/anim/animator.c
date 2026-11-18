@@ -1792,13 +1792,6 @@ static void comp_note(embi_animator *an, el_state *st, const embi_style *result)
             ok = false;
         }
     }
-    if (ok && (mask & EMBI_COMP_PAINT) != 0) {
-        /* an element that animates colors takes all of its animated values through its slot (below): its transform and
-         * opacity are not live values, the paint of the element is made again from the style */
-        ok = ((mask & EMBI_COMP_XF) == 0 || pset_push(st, EMBI_PROP_transform)) &&
-             ((mask & EMBI_COMP_OP) == 0 || pset_push(st, EMBI_PROP_opacity));
-        mask = EMBI_COMP_PAINT;
-    }
     if (!ok || mask == 0 || ((mask & EMBI_COMP_PAINT) != 0 && !paint_set_ok(an, st))) {
         return;
     }
@@ -1811,6 +1804,7 @@ static void comp_note(embi_animator *an, el_state *st, const embi_style *result)
     st->comp_xf_on = xf_active(embi_style_value(result, EMBI_PROP_transform)) || xf_other(result);
     st->comp_op_tr = ov != nullptr && ov->kind == EMBI_V_NUMBER && ov->num < 1.0;
     st->comp_op_grp = embi_style_opacity_anim(result);
+    st->comp_xf_grp = embi_style_transform_anim(result);
     st->comp_ver = st->ver;
     st->comp_gen = st->base_gen;
     st->comp_ok = true;
@@ -1828,6 +1822,18 @@ static void stale_remove(embi_animator *an, el_state *st)
             break;
         }
     }
+}
+
+/* The style flags of an overlay of the sampled values ov: a running animation of opacity or transform keeps the element's
+ * stacking context, group and transform whatever the value. */
+static uint32_t overlay_flags(const embi_overlay_entry *ov, uint32_t n)
+{
+    uint32_t f = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        f |= ov[i].prop == EMBI_PROP_opacity ? EMBI_OVERLAY_OPACITY_ANIM : 0u;
+        f |= ov[i].prop == EMBI_PROP_transform ? EMBI_OVERLAY_TRANSFORM_ANIM : 0u;
+    }
+    return f;
 }
 
 /* Gives the element's slot the paint-only values of the sample in an->ov: an overlay of the slot (the values the properties of
@@ -1883,12 +1889,9 @@ static bool paint_install(embi_animator *an, el_state *st)
         }
         embi_style_vblock_seal(an->se, vb);
     }
-    /* an animation of opacity keeps its stacking context and group whatever the value (EMBI_OVERLAY_OPACITY_ANIM) */
-    bool op_anim = false;
-    for (uint32_t i = 0; i < an->ov.n; i++) {
-        op_anim = op_anim || an->ov.e[i].prop == EMBI_PROP_opacity;
-    }
-    embi_style *ns_style = embi_style_overlay_flags(an->se, slot, props, vals, n, op_anim ? EMBI_OVERLAY_OPACITY_ANIM : 0u);
+    /* an animation of opacity or transform keeps its stacking context, group and transform whatever the value
+     * (EMBI_OVERLAY_OPACITY_ANIM, EMBI_OVERLAY_TRANSFORM_ANIM) */
+    embi_style *ns_style = embi_style_overlay_flags(an->se, slot, props, vals, n, overlay_flags(an->ov.e, an->ov.n));
     if (vb != nullptr) {
         embi_style_vblock_drop(an->se, vb);
     }
@@ -1943,7 +1946,8 @@ static bool comp_try(embi_animator *an, el_state *st)
         if (xf == nullptr) {
             xf = embi_style_value(st->base, EMBI_PROP_transform);
         }
-        ok = xf != nullptr && (xf_active(xf) || xf_other(st->base)) == st->comp_xf_on;
+        /* the transform the slot's style has for the running animation stays whatever the value (none included) */
+        ok = xf != nullptr && (st->comp_xf_grp || (xf_active(xf) || xf_other(st->base)) == st->comp_xf_on);
     }
     if (ok && (mask & EMBI_COMP_OP) != 0) {
         if (op == nullptr) {
@@ -1966,6 +1970,8 @@ static bool comp_try(embi_animator *an, el_state *st)
             const embi_value *bo = embi_style_value(st->base, EMBI_PROP_opacity);
             st->comp_op_grp = false;
             st->comp_op_tr = bo != nullptr && bo->kind == EMBI_V_NUMBER && bo->num < 1.0;
+            st->comp_xf_grp = false;
+            st->comp_xf_on = xf_active(embi_style_value(st->base, EMBI_PROP_transform)) || xf_other(st->base);
             stale_remove(an, st);
             an->ov.n = 0;
             embi_arena_reset(ar);
@@ -2256,11 +2262,7 @@ static const embi_style *hook_apply(void *user, embi_style_engine *e, embi_eleme
                 n++;
             }
             embi_style_vblock_seal(e, vb);
-            bool op_anim = false;
-            for (uint32_t i = 0; i < n; i++) {
-                op_anim = op_anim || oprops[i] == EMBI_PROP_opacity;
-            }
-            result = embi_style_overlay_flags(e, base, oprops, ovals, n, op_anim ? EMBI_OVERLAY_OPACITY_ANIM : 0u);
+            result = embi_style_overlay_flags(e, base, oprops, ovals, n, overlay_flags(an->ov.e, an->ov.n));
             embi_style_vblock_drop(e, vb);
         }
         an->ov.n = 0; /* its entries point into the scratch */
@@ -2531,7 +2533,8 @@ void embi_animator_frame(embi_animator *an, double now_ms)
             queue_trans_events(an, st->el, &tev);
             embi_trans_events_free(&tev);
             tick_note(an, st,
-                      ended && (st->comp_op_grp || (st->comp_mask & EMBI_COMP_PAINT) != 0) ? EMBI_TICK_MOVE | EMBI_TICK_END
+                      ended && (st->comp_op_grp || st->comp_xf_grp || (st->comp_mask & EMBI_COMP_PAINT) != 0)
+                          ? EMBI_TICK_MOVE | EMBI_TICK_END
                                                                                               : EMBI_TICK_MOVE);
         }
     }

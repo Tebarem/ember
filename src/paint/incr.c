@@ -125,6 +125,11 @@ struct embi_paint_cache {
     EMBI_VEC(embi_element *) a_els; /* the targets of an animation update: the dirty elements and the boxes a moved matrix re-snaps */
     EMBI_VEC(uint8_t) a_lite;       /* parallel to a_els: the colors-only value of embi_layout_paint_dirty_colors */
     EMBI_VEC(rect4) a_pre;          /* what the moved contexts covered before the update */
+    u32_vec grp_delta;              /* plan_record: pairs (context, items added) of the opacity groups the planned edits resize */
+    u32_vec grp_save;               /* plan_element: grp_delta before the element's records, put back when one cannot be planned */
+    uint32_t splices;               /* rebuild_ctx: the contexts that came out another size and were spliced in */
+    bool whole;                     /* rebuild_dirty built the whole list (its damage is still the dirty contexts') */
+    EMBI_VEC(const embi_frag *) todo_f; /* rebuild_dirty: the fragments of the contexts of todo, taken before any is rebuilt */
 };
 
 embi_paint_cache *embi_paint_cache_create(void)
@@ -154,6 +159,9 @@ void embi_paint_cache_free(embi_paint_cache *c)
     embi_vec_free(&c->a_els);
     embi_vec_free(&c->a_lite);
     embi_vec_free(&c->a_pre);
+    embi_vec_free(&c->grp_delta);
+    embi_vec_free(&c->grp_save);
+    embi_vec_free(&c->todo_f);
     embi_vec_free(&c->targets);
     embi_pscratch_free(&c->sc);
     embi_ctlc_free(c->ctlc);
@@ -662,13 +670,14 @@ static bool in_place_ok(const embi_dl *s, const tlens *sv, const embi_pctx_rec *
 }
 
 /* The context's new items, contexts and records over the old ones, the new table entries over the old entries, and the indices
- * they hold moved to where the entries are. The tables are cut back to what they were before the build. */
-static void replace_in_place(embi_paint_cache *c, embi_dl *s, const tlens *sv, const tshift sh[T_COUNT], uint32_t ci, uint32_t r0,
+ * they hold moved to where the entries are. The tables are cut back to what they were before the build. True when the items,
+ * the contexts and the entries came out as they were (byte for byte): the picture did not change. */
+static bool replace_in_place(embi_paint_cache *c, embi_dl *s, const tlens *sv, const tshift sh[T_COUNT], uint32_t ci, uint32_t r0,
                              uint32_t i0, const embi_pctx_rec *old, const embi_pctx_vec *srec, const embi_prec_vec *sprec)
 {
     embi_dl *m = &c->master;
     const uint32_t new_n = s->items.len, ncx = s->ctxs.len, nr = sprec->len;
-    bool layers_same = true, idx_same = true;
+    bool layers_same = true, idx_same = true, same = true;
     for (uint32_t k = 0; k < new_n; k++) {
         embi_ditem *it = &s->items.data[k];
         it->xform = sh_idx(&sh[T_XF], it->xform);
@@ -693,6 +702,7 @@ static void replace_in_place(embi_paint_cache *c, embi_dl *s, const tlens *sv, c
         const embi_ditem *od = &m->items.data[i0 + k];
         layers_same = layers_same && (it->kind == EMBI_DI_LAYER_BEGIN || it->kind == EMBI_DI_LAYER_END) ==
                                          (od->kind == EMBI_DI_LAYER_BEGIN || od->kind == EMBI_DI_LAYER_END);
+        same = same && memcmp(it, od, sizeof *it) == 0;
     }
     /* the entries: the new ones over the old ones, the indices they hold moved with them */
     for (uint32_t j = 0; j < sh[T_XF].nhi - sh[T_XF].nlo; j++) {
@@ -700,21 +710,26 @@ static void replace_in_place(embi_paint_cache *c, embi_dl *s, const tlens *sv, c
         if (x.scroll != 0) {
             x.scroll = sh_idx(&sh[T_SCROLL], x.scroll - 1u) + 1u; /* 1 + the index of the scroll container */
         }
+        same = same && memcmp(&m->xforms.data[sh[T_XF].olo + j], &x, sizeof x) == 0;
         m->xforms.data[sh[T_XF].olo + j] = x;
     }
     for (uint32_t j = 0; j < sh[T_CLIP].nhi - sh[T_CLIP].nlo; j++) {
         embi_dclip e = m->clips.data[sh[T_CLIP].nlo + j];
         e.xform = sh_idx(&sh[T_XF], e.xform);
         e.parent = sh_idx(&sh[T_CLIP], e.parent);
+        same = same && memcmp(&m->clips.data[sh[T_CLIP].olo + j], &e, sizeof e) == 0;
         m->clips.data[sh[T_CLIP].olo + j] = e;
     }
     for (uint32_t j = 0; j < sh[T_STOP].nhi - sh[T_STOP].nlo; j++) {
+        same = same && memcmp(&m->stops.data[sh[T_STOP].olo + j], &m->stops.data[sh[T_STOP].nlo + j], sizeof m->stops.data[0]) == 0;
         m->stops.data[sh[T_STOP].olo + j] = m->stops.data[sh[T_STOP].nlo + j];
     }
     for (uint32_t j = 0; j < sh[T_RUN].nhi - sh[T_RUN].nlo; j++) {
+        same = same && memcmp(&m->runs.data[sh[T_RUN].olo + j], &m->runs.data[sh[T_RUN].nlo + j], sizeof m->runs.data[0]) == 0;
         m->runs.data[sh[T_RUN].olo + j] = m->runs.data[sh[T_RUN].nlo + j];
     }
     for (uint32_t j = 0; j < sh[T_SHADOW].nhi - sh[T_SHADOW].nlo; j++) {
+        same = same && memcmp(&m->shadows.data[sh[T_SHADOW].olo + j], &m->shadows.data[sh[T_SHADOW].nlo + j], sizeof m->shadows.data[0]) == 0;
         m->shadows.data[sh[T_SHADOW].olo + j] = m->shadows.data[sh[T_SHADOW].nlo + j];
     }
     for (uint32_t j = 0; j < sh[T_SCROLL].nhi - sh[T_SCROLL].nlo; j++) {
@@ -724,6 +739,7 @@ static void replace_in_place(embi_paint_cache *c, embi_dl *s, const tlens *sv, c
         if (e.parent != 0) {
             e.parent = sh_idx(&sh[T_SCROLL], e.parent - 1u) + 1u;
         }
+        same = same && memcmp(&m->scrolls.data[sh[T_SCROLL].olo + j], &e, sizeof e) == 0;
         m->scrolls.data[sh[T_SCROLL].olo + j] = e;
     }
     m->scrolls.len = sv->scrolls;
@@ -740,6 +756,7 @@ static void replace_in_place(embi_paint_cache *c, embi_dl *s, const tlens *sv, c
         x.first += i0;
         x.end += i0;
         x.parent = k == 0 ? old->parent_ctx : x.parent + ci;
+        same = same && memcmp(&m->ctxs.data[ci + k], &x, sizeof x) == 0;
         m->ctxs.data[ci + k] = x;
         embi_pctx_rec q = srec->data[k];
         q.parent_ctx = k == 0 ? old->parent_ctx : q.parent_ctx + ci;
@@ -775,13 +792,15 @@ static void replace_in_place(embi_paint_cache *c, embi_dl *s, const tlens *sv, c
     }
     c->idx_valid = c->idx_valid && idx_same;
     c->layers_valid = c->layers_valid && layers_same;
+    return same;
 }
 
 /* Builds context ci again and replaces its range. False (the master is then useless: the caller builds it again) when
- * the context cannot be replaced in place. */
+ * the context cannot be replaced in place. *changed is false when the context came out as it was. */
 static bool rebuild_ctx(embi_paint_cache *c, const embi_layout_engine *e, const embi_document *doc, const embi_paint_cfg *cfg,
-                        uint32_t ci)
+                        uint32_t ci, bool *changed)
 {
+    *changed = true;
     embi_dl *m = &c->master;
     embi_pctx_rec r = c->rec.data[ci];
     uint32_t sub_end = r.sub_end;
@@ -830,6 +849,7 @@ static bool rebuild_ctx(embi_paint_cache *c, const embi_layout_engine *e, const 
     if (ok) {
         /* the group the context sits in is not repainted: its records are still flagged as those of a group */
         p.grp = (r.flags & EMBI_PCF_GRPIN) != 0 ? 1u : 0u;
+        p.unsnap = (r.flags & EMBI_PCF_UNSNAPIN) != 0 ? 1u : 0u; /* nor is the animating transform around it */
         embi_paint_reenter(&p, r.f, r.kx, r.ky, r.xf_parent, r.clip_parent, 0);
         embi_paint_end(&p);
     }
@@ -850,11 +870,12 @@ static bool rebuild_ctx(embi_paint_cache *c, const embi_layout_engine *e, const 
          * contexts and records are written over the old ones. */
         tshift sh[T_COUNT];
         if (in_place_ok(&s, &sv0, &r, &srec.data[0], sh)) {
-            replace_in_place(c, &s, &sv0, sh, ci, r0, i0, &r, &srec, &sprec);
+            *changed = !replace_in_place(c, &s, &sv0, sh, ci, r0, i0, &r, &srec, &sprec);
             c->gen++;
             return true;
         }
     }
+    c->splices++;
     /* the layer links of the items outside the range that point past it */
     for (uint32_t k = 0; k < m->items.len; k++) {
         if (k >= i0 && k < i1) {
@@ -1095,6 +1116,71 @@ static bool shadow_same(const embi_dl *d, uint32_t a, uint32_t b)
            same_f(s->clip_radii, t->clip_radii, 4) && same_f(&s->sigma, &t->sigma, 1);
 }
 
+/* Damages the items of the outermost opacity group around context k: a group whose number of items changes has markers that
+ * pair otherwise, and a full diff damages it whole. */
+static void group_damage(embi_paint_cache *c, const plan *pl, uint32_t k)
+{
+    const embi_dl *m = &c->master;
+    uint32_t g = UINT32_MAX;
+    for (uint32_t x = k; x < c->rec.len; x = m->ctxs.data[x].parent) {
+        if ((c->rec.data[x].flags & EMBI_PCF_LAYER) != 0) {
+            g = x;
+        }
+        if (x == 0) {
+            break;
+        }
+    }
+    if (g == UINT32_MAX) {
+        return;
+    }
+    for (uint32_t i = m->ctxs.data[g].first; i < m->ctxs.data[g].end && i < m->items.len; i++) {
+        if (m->items.data[i].kind != EMBI_DI_LAYER_BEGIN && m->items.data[i].kind != EMBI_DI_LAYER_END) {
+            dmg_add(c, pl, &m->items.data[i]);
+        }
+    }
+}
+
+/* Whether the innermost opacity group around context k (the group of k or of the nearest context above it that has one) keeps
+ * two items or more when the edits planned so far and one that adds delta items are made: it then closes as it did. Notes the
+ * delta when it does, and damages the groups around when their number of items changes. */
+static bool group_keeps(embi_paint_cache *c, const plan *pl, uint32_t k, int64_t delta)
+{
+    const embi_dl *m = &c->master;
+    if (delta != 0) {
+        group_damage(c, pl, k);
+    }
+    for (uint32_t x = k; x < c->rec.len; x = m->ctxs.data[x].parent) {
+        if ((c->rec.data[x].flags & EMBI_PCF_LAYER) != 0) {
+            const embi_dctx *g = &m->ctxs.data[x];
+            if (g->end < g->first + 2u || m->items.data[g->first].kind != EMBI_DI_LAYER_BEGIN) {
+                return false;
+            }
+            int64_t n = (int64_t)g->end - (int64_t)g->first - 2 + delta;
+            uint32_t at = UINT32_MAX;
+            for (uint32_t i = 0; i < c->grp_delta.len; i += 2) {
+                if (c->grp_delta.data[i] == x) {
+                    at = i;
+                    n += (int32_t)c->grp_delta.data[i + 1];
+                }
+            }
+            if (n < 2) {
+                return false;
+            }
+            if (at == UINT32_MAX) {
+                embi_vec_push(&c->grp_delta, x);
+                embi_vec_push(&c->grp_delta, (uint32_t)(int32_t)delta);
+            } else {
+                c->grp_delta.data[at + 1] = (uint32_t)((int32_t)c->grp_delta.data[at + 1] + (int32_t)delta);
+            }
+            return true;
+        }
+        if (x == 0) {
+            break;
+        }
+    }
+    return false;
+}
+
 /* Repeats the call of record ri into the scratch list and plans the edit of the master: false when it cannot be made alone. */
 static bool plan_record(embi_paint_cache *c, plan *pl, uint32_t ri)
 {
@@ -1128,13 +1214,14 @@ static bool plan_record(embi_paint_cache *c, plan *pl, uint32_t ri)
         return false;
     }
     if ((r->flags & EMBI_PRF_GROUPED) != 0) {
-        /* inside an opacity group the items may change but not their number or kinds: the group closes as it did (a group left
-         * with one item folds its opacity into it, with none it goes), so the markers and the contexts around stay valid */
+        /* inside an opacity group the items may change but not their number or kinds while the group may close otherwise (a
+         * group left with one item folds its opacity into it, with none it goes): the markers and the contexts around stay
+         * valid. A group that keeps two items or more closes as it did whatever they are. */
         bool same = nn == on;
         for (uint32_t q = 0; same && q < nn; q++) {
             same = nw[q].kind == od[q].kind && nw[q].flags == od[q].flags && nw[q].sub == od[q].sub;
         }
-        if (!same) {
+        if (!same && !group_keeps(c, pl, r->ctx, (int64_t)nn - (int64_t)on)) {
             tlens_restore(s, &sv);
             return false;
         }
@@ -1309,9 +1396,20 @@ static bool plan_element(embi_paint_cache *c, plan *pl, const embi_element *el)
             return false;
         }
     }
+    /* the group sizes the element's records note go with them when one of the records cannot be planned (the element is then
+     * built by context, and a later record must not count its edits) */
+    embi_vec_reserve(&c->grp_save, c->grp_delta.len);
+    if (c->grp_delta.len > 0) {
+        memcpy(c->grp_save.data, c->grp_delta.data, (size_t)c->grp_delta.len * sizeof(uint32_t));
+    }
+    c->grp_save.len = c->grp_delta.len;
     for (uint32_t i = (uint32_t)head; i != 0; i = c->prec.data[i - 1].next) {
         if (!plan_record(c, pl, i - 1)) {
             WHY(c, EMBI_PW_EDIT);
+            if (c->grp_save.len > 0) {
+                memcpy(c->grp_delta.data, c->grp_save.data, (size_t)c->grp_save.len * sizeof(uint32_t));
+            }
+            c->grp_delta.len = c->grp_save.len;
             return false;
         }
     }
@@ -1342,6 +1440,7 @@ static bool plan_targets(embi_paint_cache *c, const embi_layout_engine *e, const
 {
     *opened = false;
     embi_vec_clear(&c->ops);
+    embi_vec_clear(&c->grp_delta);
     embi_vec_clear(&c->pitems);
     embi_vec_clear(&c->pdmg);
     embi_vec_clear(&c->targets);
@@ -1564,6 +1663,44 @@ static bool cfg_same(const embi_paint_cache *c, const embi_paint_cfg *cfg)
            cfg->focus_rgba == c->cfg_focus;
 }
 
+/* The most contexts of a frame rebuilt one by one when one of them has to be spliced in (it came out another size). */
+enum { SPLICE_MAX = 8 };
+
+static bool full_build(embi_paint_cache *c, const embi_layout_engine *e, const embi_document *doc, const embi_paint_cfg *cfg,
+                       uint64_t serial);
+
+/* The dirty contexts todo[0, left) not built yet, and those built before, are built with the whole list. The damage stays theirs:
+ * what they covered before (pushed for those built, here for the others) and what the contexts of the same fragments (todo_f,
+ * taken before the first rebuild: a splice moves the indices of the contexts after it) cover in the new list. The layout said the
+ * contexts are the ones the list had (no stacking flag changed), so nothing else moves. */
+static bool rebuild_whole(embi_paint_cache *c, const embi_layout_engine *e, const embi_document *doc, const embi_paint_cfg *cfg,
+                          float scale, uint32_t left)
+{
+    embi_hashmap_clear(&c->ctxmap);
+    for (uint32_t j = 0; j < c->todo_f.len; j++) {
+        (void)embi_hashmap_put(&c->ctxmap, (uint64_t)(uintptr_t)c->todo_f.data[j], 1);
+    }
+    for (uint32_t j = 0; j < left; j++) {
+        /* below the context that was spliced in: their indices did not move */
+        rect4 b;
+        if (ctx_bounds(c, scale, c->todo.data[j], b.r)) {
+            embi_vec_push(&c->pdmg, b);
+        }
+    }
+    if (!full_build(c, e, doc, cfg, c->serial)) {
+        return false;
+    }
+    for (uint32_t k = 0; k < c->rec.len; k++) {
+        uint64_t v = 0;
+        rect4 b;
+        if (embi_hashmap_get(&c->ctxmap, (uint64_t)(uintptr_t)c->rec.data[k].f, &v) && ctx_bounds(c, scale, k, b.r)) {
+            embi_vec_push(&c->pdmg, b);
+        }
+    }
+    c->whole = true;
+    return true;
+}
+
 /* The dirty elements that planning left (c->dirty): their contexts are built again, the outermost of them only. */
 static bool rebuild_dirty(embi_paint_cache *c, const embi_layout_engine *e, const embi_document *doc, const embi_paint_cfg *cfg)
 {
@@ -1596,16 +1733,36 @@ static bool rebuild_dirty(embi_paint_cache *c, const embi_layout_engine *e, cons
         /* from the last to the first, so that a rebuilt context does not move the indices still to do. The damage is what the
          * context covered before and what it covers after: the rest of the list is as it was. */
         const float scale = cfg != nullptr && cfg->scale > 0.0f ? cfg->scale : 1.0f;
+        c->splices = 0;
+        embi_vec_clear(&c->todo_f);
+        for (uint32_t j = 0; j < c->todo.len; j++) {
+            embi_vec_push(&c->todo_f, c->rec.data[c->todo.data[j]].f);
+        }
         for (uint32_t i = c->todo.len; i > 0 && ok; i--) {
             const uint32_t ci = c->todo.data[i - 1];
-            rect4 b;
-            if (ctx_bounds(c, scale, ci, b.r)) {
-                embi_vec_push(&c->pdmg, b);
-            }
-            ok = rebuild_ctx(c, e, doc, cfg, ci);
+            rect4 b0, b;
+            const bool had = ctx_bounds(c, scale, ci, b0.r);
+            bool changed = true;
+            ok = rebuild_ctx(c, e, doc, cfg, ci, &changed);
             c->rebuilt++;
-            if (ok && ctx_bounds(c, scale, ci, b.r)) {
-                embi_vec_push(&c->pdmg, b);
+            if (ok && c->splices > 0 && c->todo.len > SPLICE_MAX) {
+                /* A context came out another size (an opacity group that folds or comes back): each splice moves the rest of
+                 * the list and grows the tables, so many contexts like it (the rows of a list that change together) are built
+                 * with the whole list instead. */
+                WHY(c, EMBI_PW_REBUILD);
+                if (had) {
+                    embi_vec_push(&c->pdmg, b0);
+                }
+                return rebuild_whole(c, e, doc, cfg, scale, i - 1);
+            }
+            if (ok && changed) {
+                /* a context that came out as it was (a transition that starts at the value the element had) damages nothing */
+                if (had) {
+                    embi_vec_push(&c->pdmg, b0);
+                }
+                if (ctx_bounds(c, scale, ci, b.r)) {
+                    embi_vec_push(&c->pdmg, b);
+                }
             }
         }
     }
@@ -2059,8 +2216,29 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
         if (c->a_undo.len == undo0) {
             continue; /* no transform of the subtree moved (an opacity only) */
         }
-        /* every entry the context made is the own entry of a context of its subtree, and what it paints is all in records */
-        if (nown != tr->xf_hi - tr->xf_lo || tr->clip_hi != tr->clip_lo) {
+        /* every transform entry the context made is the own entry of a context of its subtree */
+        if (nown != tr->xf_hi - tr->xf_lo) {
+            WHY(c, EMBI_PW_ANIM_ITEMS);
+            ok = false;
+            break;
+        }
+        if ((tr->flags & EMBI_PCF_UNSNAPPED) != 0) {
+            /* snapped in its own space (its transform animates): what it paints is the same under any matrix that is a
+             * translation when the old one was, and under any other when the old one was not */
+            bool kept = true;
+            for (uint32_t u = undo0; u < c->a_undo.len && kept; u++) {
+                const uint32_t x = c->a_undo.data[u].xf;
+                kept = xf_translation(c->a_undo.data[u].m) == xf_translation(m->xforms.data[x].m);
+            }
+            if (!kept) {
+                WHY(c, EMBI_PW_ANIM_MATRIX);
+                ok = false;
+                break;
+            }
+            continue;
+        }
+        /* what it paints is all in records */
+        if (tr->clip_hi != tr->clip_lo) {
             WHY(c, EMBI_PW_ANIM_ITEMS);
             ok = false;
             break;
@@ -2238,6 +2416,7 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
     c->rebuilt = 0;
     c->last_patch = false;
     c->last_patch_items = 0;
+    c->whole = false;
     if (allow && lay_ok && c->valid && c->doc == doc && c->serial == serial && cfg_same(c, cfg) &&
         c->run_epoch == embi_layout_run_epoch((embi_layout_engine *)(uintptr_t)e, doc)) {
         used = incremental(c, e, doc, cfg, els, nels);
@@ -2263,7 +2442,7 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
         if (c->last_patch) {
             c->n_patch++;
         }
-        c->info_mode = c->last_patch ? EMBI_PM_PATCH : EMBI_PM_REBUILD;
+        c->info_mode = c->whole ? EMBI_PM_FULL : c->last_patch ? EMBI_PM_PATCH : EMBI_PM_REBUILD;
         c->info_rebuilt = c->rebuilt;
         c->info_items = c->last_patch_items;
     }

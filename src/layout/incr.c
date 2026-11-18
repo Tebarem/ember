@@ -35,6 +35,7 @@
 #include "layout_int.h"
 
 #include "css/props.h"
+#include "layout/xform.h"
 
 #include <SDL3/SDL_stdinc.h>
 #include <string.h>
@@ -514,6 +515,18 @@ static embi_lctx *inplace_ctx(inplace *ip)
  * kept and the stacking and containing-block flags of its fragment are recomputed in place. The common case is a fade or a
  * slide of a list of items; rebuilding the boxes of an item is not possible when it takes part in the counters (every list
  * item does). */
+/* Whether style s makes 3D planes of what the element nests (preserve-3d, perspective): opacity crossing 1 changes the planes
+ * then (a group flattens them), which the paint cache only follows with a full build. */
+static bool makes_planes(const embi_style *s)
+{
+    if (s == nullptr) {
+        return false;
+    }
+    const embi_value *v = embi_style_value(s, EMBI_PROP_perspective);
+    const bool persp = v != nullptr && v->kind != EMBI_V_NONE && !(v->kind == EMBI_V_KEYWORD && v->kw == EMBI_KW_none);
+    return persp || embi_lay_preserve3d_style(s);
+}
+
 static bool in_place_change(inplace *ip, const embi_style_change *ch)
 {
     const embi_element *E = ch->el;
@@ -652,10 +665,14 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
             embi_lay_lc_dirty(ld, (embi_box *)ch->el->box);
             resized = true;
         } else if (stack) {
-            /* W6e: the element crossed opacity 1, which flips the stacking-context flag of its fragment. The box is kept
-             * (its style pointer is refreshed above) and the flag is recomputed in place; the picture needs a full repaint
-             * (the paint cache holds the old context tree). When the fragment cannot be patched, the kept tree is laid out
-             * again below. */
+            /* W6e: the element crossed opacity 1, which may flip the stacking-context flag of its fragment. The box is kept
+             * (its style pointer is refreshed above) and the flag is recomputed in place; when the flags of the fragment
+             * changed the picture needs a full repaint (the paint cache holds the old context tree), else the element is
+             * painted again like any other paint change (it was a context and still is one, with the same z-index), unless it
+             * makes 3D planes (makes_planes). When the fragment cannot be patched, the kept tree is laid out again below. */
+            const embi_frag *sf = ((const embi_box *)(uintptr_t)ch->el->box)->frag;
+            const uint8_t sflags = sf != nullptr ? sf->flags : 0;
+            const int32_t sz = sf != nullptr ? embi_frag_z_index(sf) : 0;
             ((embi_box *)(uintptr_t)ch->el->box)->flags2 &= (uint16_t)~EMBI_BF2_PPFLAGS0;
             embi_lay_lc_dirty(ld, (embi_box *)(uintptr_t)ch->el->box);
             if (embi_lay_ssum_of(inplace_ctx(ip), (const embi_style *)ch->el->style)->xf) {
@@ -663,8 +680,13 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
             }
             if (!embi_lay_restack(inplace_ctx(ip), (embi_box *)(uintptr_t)ch->el->box)) {
                 restack = true;
+                restacked = true;
+            } else if (sf->flags != sflags || embi_frag_z_index(sf) != sz || makes_planes(ch->old_style) ||
+                       makes_planes((const embi_style *)ch->el->style)) {
+                restacked = true;
+            } else if (!ld->pover) {
+                pdirty_push(ld, ch->el, false, false);
             }
-            restacked = true;
         } else if (ch->cls == EMBI_SCH_PAINT && !ld->pover) {
             pdirty_push(ld, ch->el, ch->colors, ch->color_only);
         }

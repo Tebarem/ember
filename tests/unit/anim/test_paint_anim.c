@@ -144,6 +144,13 @@ static bool rgb_of(sim *s, const char *id, const char *prop, double c[3])
     return true;
 }
 
+/* The number a script expression gives. */
+static double num_of(sim *s, const char *js)
+{
+    (void)rig_js(&s->r, js);
+    return SDL_strtod(s->r.res, nullptr);
+}
+
 static const char *k_bg =
     "<style>body{margin:0} .b{position:absolute;left:10px;width:60px;height:30px;background:rgb(0,0,0);"
     "transition:background-color 1s linear} #a{top:10px} #b{top:60px;background:rgb(0,0,200)}"
@@ -627,6 +634,381 @@ EMB_TEST(a_color_animation_on_a_transformed_stacking_context_root_is_exact)
         EMB_CHECK(equals_full_build(&s));
     }
     sim_close(&s);
+}
+
+/* The rows of a to-do list: each fades, slides and changes its background in one transition, and holds a round check box that
+ * gets a gradient (a rounded background makes clip entries of its own) and a translucent glyph (a group of one item that
+ * folds into it). */
+static const char *k_rows =
+    "<style>body{margin:0;font:14px sans-serif} ul{margin:0;padding:0;list-style:none}"
+    "li{position:relative;height:30px;transition:opacity 300ms linear,transform 300ms ease-out,background-color 300ms linear}"
+    ".go li{opacity:.5;transform:translateX(12.3px);background-color:rgb(230,230,250)}"
+    ".c{position:absolute;left:4.5px;top:5.25px;width:20px;height:20px;border-radius:50%;border:1px solid #888}"
+    ".go .c{background:radial-gradient(circle,#5c5 40%,transparent 41%)}"
+    ".x{position:absolute;right:4px;top:5px;opacity:.5} label{margin-left:30px}</style>"
+    "<ul><li id=a><span class=c></span><label>one</label><span class=x>x</span></li>"
+    "<li id=b><span class=c></span><label>two</label><span class=x>x</span></li>"
+    "<li id=c><span class=c></span><label>three</label><span class=x>x</span></li></ul>";
+
+/* Runs frames of ms each, every one compared with a full build: the frames the compositor update took, and the most items it
+ * painted again in one. */
+static void comp_run(sim *s, int frames, uint64_t ms, uint32_t *comp, uint32_t *items_max)
+{
+    *comp = 0;
+    *items_max = 0;
+    for (int i = 0; i < frames; i++) {
+        const uint32_t a0 = s->anim_patches;
+        sim_frame(s, ms);
+        uint32_t mode = 0, why = 0, rebuilt = 0, items = 0;
+        embi_doc_paint_info_take(s->r.d, &mode, &why, &rebuilt, &items);
+        if (s->anim_patches != a0) {
+            (*comp)++;
+            *items_max = items > *items_max ? items : *items_max;
+        }
+        EMB_CHECK(equals_full_build(s));
+    }
+}
+
+EMB_TEST(rows_that_fade_slide_and_change_color_go_through_the_compositor_together)
+{
+    sim s;
+    sim_open(&s, k_rows);
+    flip(&s, "go");
+    sim_frame(&s, 16); /* the restyle that starts the transitions */
+    EMB_CHECK(equals_full_build(&s));
+    const uint64_t r0 = restyled(&s);
+    uint32_t comp = 0, items_max = 0;
+    comp_run(&s, 10, 20, &comp, &items_max);
+    /* every frame moves the matrices and the opacities in place and repaints the rows' backgrounds alone */
+    EMB_CHECK_EQ_INT((int)comp, 10);
+    EMB_CHECK(items_max > 0 && items_max <= 6);
+    EMB_CHECK_EQ_INT((int)(restyled(&s) - r0), 0);
+    /* the computed style mid-animation is the animated one */
+    const double bg_a = num_of(&s, "parseFloat(getComputedStyle(document.getElementById('b')).backgroundColor.split(',')[3])");
+    EMB_CHECK(bg_a > 0.0 && bg_a < 1.0);
+    const double op = num_of(&s, "parseFloat(getComputedStyle(document.getElementById('b')).opacity)");
+    EMB_CHECK(op > 0.5 && op < 1.0);
+    const double tx = num_of(&s, "parseFloat(getComputedStyle(document.getElementById('b')).transform.replace(/^[^0-9.-]+/, ''))");
+    EMB_CHECK(tx > 0.0 && tx < 12.3);
+    /* the run ends, and the rows come back: every frame stays exact */
+    comp_run(&s, 12, 20, &comp, &items_max);
+    flip(&s, "");
+    sim_frame(&s, 16);
+    EMB_CHECK(equals_full_build(&s));
+    comp_run(&s, 18, 20, &comp, &items_max);
+    EMB_CHECK(comp >= 8);
+    sim_close(&s);
+}
+
+/* A box that slides by fractions of a pixel: what its context paints snaps to the grid of its own space while its transform
+ * animates, not to the device grid, so the compositor moves it with no repaint at all; after the end it snaps to the device
+ * grid again. */
+EMB_TEST(a_box_under_an_animating_translation_is_moved_without_a_repaint)
+{
+    sim s;
+    sim_open(&s, "<style>body{margin:0} #a{position:absolute;left:10.4px;top:10.3px;width:60.2px;height:30px;background:#36c;"
+                 "transition:transform 1s linear} #k{margin:3.3px;height:10px;background:#c63} .go #a{transform:translateX(10.3px)}"
+                 "</style><div id=a><div id=k></div></div>");
+    flip(&s, "go");
+    sim_frame(&s, 16);
+    sim_frame(&s, 16);
+    const uint64_t r0 = restyled(&s);
+    uint32_t comp = 0, items_max = 0;
+    comp_run(&s, 12, 50, &comp, &items_max);
+    EMB_CHECK_EQ_INT((int)comp, 12);
+    EMB_CHECK_EQ_INT((int)items_max, 0);
+    EMB_CHECK_EQ_INT((int)(restyled(&s) - r0), 0);
+    /* mid-animation the child's background starts on the grid of the context's own space */
+    bool own = false;
+    for (uint32_t i = 0; i < s.len; i++) {
+        const embi_ditem *it = &s.dl.items.data[i];
+        if (it->kind == EMBI_DI_FILL && it->colors[0] == 0xFFCC6633u) {
+            EMB_CHECK(fabsf(it->rect[0] - roundf(it->rect[0])) < 1e-3f);
+            EMB_CHECK(fabsf(it->rect[1] - roundf(it->rect[1])) < 1e-3f);
+            own = true;
+        }
+    }
+    EMB_CHECK(own);
+    for (int i = 0; i < 60 && embi_animator_wants_frame(anim_of(&s)); i++) {
+        sim_frame(&s, 50);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    sim_frame(&s, 16);
+    EMB_CHECK(equals_full_build(&s));
+    /* snapped again: the child's background starts on the device grid */
+    bool found = false;
+    for (uint32_t i = 0; i < s.len; i++) {
+        const embi_ditem *it = &s.dl.items.data[i];
+        if (it->kind == EMBI_DI_FILL && it->colors[0] == 0xFFCC6633u) {
+            const float x = it->rect[0] + (it->xform != 0 ? s.dl.xforms.data[it->xform].m[4] : 0.0f);
+            EMB_CHECK(fabsf(x - roundf(x)) < 1e-3f);
+            found = true;
+        }
+    }
+    EMB_CHECK(found);
+    sim_close(&s);
+}
+
+/* A rotation that starts at 0deg is a translation on its first frame and not on the next: what the context paints snaps on
+ * the first and not on the next, so that frame is not left to the compositor, and every frame is the list a full build gives. */
+EMB_TEST(a_rotation_from_zero_is_painted_again_when_its_matrix_stops_being_a_translation)
+{
+    sim s;
+    sim_open(&s, "<style>body{margin:0} #a{position:absolute;left:10.4px;top:10.3px;width:60.2px;height:30.6px;background:#36c;"
+                 "transform:rotate(0deg);transition:transform 1s linear} #k{margin:3.3px;height:10.4px;background:#c63}"
+                 ".go #a{transform:rotate(20deg)}</style><div id=a><div id=k></div></div>");
+    flip(&s, "go");
+    sim_frame(&s, 16);
+    EMB_CHECK(equals_full_build(&s));
+    for (int i = 0; i < 8; i++) {
+        sim_frame(&s, 30);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    sim_close(&s);
+}
+
+/* A transform that starts from none: the element is a stacking context with a matrix for the whole transition (the style's
+ * flag), so the frames after the start are not restyled when the value is checked against the context the list has. */
+EMB_TEST(a_transform_from_none_is_not_restyled_after_its_start)
+{
+    sim s;
+    sim_open(&s, "<style>body{margin:0} li{height:20px;transition:transform 300ms ease-out} .go li{transform:translateX(12px)}"
+                 "</style><ul><li>a</li><li>b</li><li>c</li></ul>");
+    flip(&s, "go");
+    sim_frame(&s, 16);
+    const uint64_t r0 = restyled(&s);
+    uint32_t comp = 0, items_max = 0;
+    comp_run(&s, 10, 20, &comp, &items_max);
+    EMB_CHECK_EQ_INT((int)comp, 10);
+    EMB_CHECK_EQ_INT((int)(restyled(&s) - r0), 0);
+    sim_close(&s);
+}
+
+/* A background that comes from transparent inside an opacity group adds an item to the group: the group keeps two items or more
+ * and closes as it did, so the element is repainted in place in every frame, the first one included. */
+EMB_TEST(a_background_that_appears_in_a_kept_group_is_repainted_in_place)
+{
+    sim s;
+    sim_open(&s, "<style>body{margin:0;font:14px sans-serif} #g{opacity:.6} .b{height:20px;transition:background-color 1s linear}"
+                 ".go #a{background-color:rgb(200,100,0)}</style><div id=g><div class=b id=a>a</div><div class=b>b</div></div>");
+    const uint32_t n0 = s.dl.items.len;
+    flip(&s, "go");
+    sim_frame(&s, 16); /* the restyle that starts the transition: the background is still transparent */
+    EMB_CHECK_EQ_INT((int)s.len, (int)n0);
+    uint32_t patched = 0;
+    for (int i = 0; i < 8; i++) {
+        sim_frame(&s, 50);
+        EMB_CHECK(equals_full_build(&s));
+        uint32_t items = 0;
+        patched += embi_doc_last_paint_patch(s.r.d, &items) ? 1u : 0u;
+    }
+    EMB_CHECK_EQ_INT((int)s.len, (int)n0 + 1); /* the background came */
+    EMB_CHECK_EQ_INT((int)patched, 8);
+    sim_close(&s);
+}
+
+/* The paint of a frame: its mode (EMBI_PM_*) and the contexts it built again. */
+static uint32_t frame_mode(sim *s, uint32_t *rebuilt)
+{
+    uint32_t mode = 0, why = 0, items = 0;
+    embi_doc_paint_info_take(s->r.d, &mode, &why, rebuilt, &items);
+    return mode;
+}
+
+/* A stacking context inside one whose transform animates (a transition in its delay: the element is a context with a matrix,
+ * and nothing moves it yet) is built again alone (its opacity changes): it snaps in the space of the animated context like the
+ * rest of what that one paints, not to the device grid under the fractional translation. */
+EMB_TEST(a_context_rebuilt_inside_an_animated_one_snaps_in_its_space)
+{
+    sim s;
+    sim_open(&s, "<style>body{margin:0} #a{position:absolute;left:10.4px;top:10.3px;width:80px;height:40px;background:#36c;"
+                 "transform:translateX(2.3px);transition:transform 1s linear 5s} .go #a{transform:translateX(10.3px)}"
+                 "#n{position:relative;z-index:1;left:.3px;top:.4px;width:20.5px;height:10.5px;background:#c63}"
+                 "#n.sh{opacity:.5}</style><div id=a><div id=n></div></div>");
+    flip(&s, "go");
+    sim_frame(&s, 16);
+    sim_frame(&s, 16);
+    for (int i = 0; i < 3; i++) {
+        sim_frame(&s, 50);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    (void)rig_js(&s.r, "document.getElementById('n').className = 'sh'; true");
+    sim_frame(&s, 50);
+    uint32_t rebuilt = 0;
+    const uint32_t mode = frame_mode(&s, &rebuilt);
+    EMB_CHECK_EQ_INT((int)mode, EMBI_PM_REBUILD);
+    EMB_CHECK_EQ_INT((int)rebuilt, 1); /* #n's context alone */
+    EMB_CHECK(equals_full_build(&s));
+    bool own = false;
+    for (uint32_t i = 0; i < s.len; i++) {
+        const embi_ditem *it = &s.dl.items.data[i];
+        if (it->kind == EMBI_DI_FILL && (it->colors[0] & 0x00FFFFFFu) == 0x00CC6633u) {
+            EMB_CHECK(fabsf(it->rect[0] - roundf(it->rect[0])) < 1e-3f); /* on the grid of #a's own space */
+            own = true;
+        }
+    }
+    EMB_CHECK(own);
+    sim_close(&s);
+}
+
+/* The left edge of element id's border box in the viewport. */
+static double left_of(sim *s, const char *id)
+{
+    char js[160];
+    SDL_snprintf(js, sizeof js, "document.getElementById('%s').getBoundingClientRect().left", id);
+    return num_of(s, js);
+}
+
+/* A box translated by the translate property is transformed but does not contain fixed descendants; a transform that comes
+ * makes it their containing block: the fixed child moves to it, as a full layout places it. */
+EMB_TEST(a_transform_on_a_translated_box_contains_its_fixed_child)
+{
+    sim s;
+    sim_open(&s, "<style>body{margin:0} #a{position:absolute;left:40px;top:30px;width:100px;height:60px;background:#36c;"
+                 "translate:10px} .go #a{transform:scale(1.1)}"
+                 "#f{position:fixed;left:5px;top:5px;width:10px;height:10px;background:#c63}</style><div id=a><div id=f></div></div>");
+    EMB_CHECK(left_of(&s, "f") < 10.0);
+    flip(&s, "go");
+    sim_frame(&s, 16);
+    EMB_CHECK(equals_full_build(&s));
+    EMB_CHECK(left_of(&s, "f") > 40.0);
+    flip(&s, "");
+    sim_frame(&s, 16);
+    EMB_CHECK(equals_full_build(&s));
+    EMB_CHECK(left_of(&s, "f") < 10.0);
+    sim_close(&s);
+}
+
+/* A rotated box whose transform transitions from none: the transition's flag makes it the containing block of its fixed child
+ * from the first frame, and every frame is the list a full build gives. */
+EMB_TEST(a_transform_transition_from_none_on_a_rotated_box_contains_its_fixed_child)
+{
+    sim s;
+    sim_open(&s, "<style>body{margin:0} #a{position:absolute;left:40px;top:30px;width:100px;height:60px;background:#36c;"
+                 "rotate:4deg;transition:transform 200ms linear} .go #a{transform:translateX(30px)}"
+                 "#f{position:fixed;left:5px;top:5px;width:10px;height:10px;background:#c63}</style><div id=a><div id=f></div></div>");
+    EMB_CHECK(left_of(&s, "f") < 10.0);
+    flip(&s, "go");
+    for (int i = 0; i < 16; i++) {
+        sim_frame(&s, 20);
+        EMB_CHECK(equals_full_build(&s));
+        EMB_CHECK(left_of(&s, "f") > 30.0);
+    }
+    sim_close(&s);
+}
+
+/* A box with no transform that starts a transform animation contains its fixed descendant while the animation runs, and stops
+ * containing it when the animation ends. */
+EMB_TEST(a_transform_animation_from_none_contains_a_fixed_descendant_while_it_runs)
+{
+    sim s;
+    sim_open(&s, "<style>body{margin:0} @keyframes mv{from{transform:translateX(0)}to{transform:translateX(20px)}}"
+                 "#a{position:absolute;left:40px;top:30px;width:100px;height:60px;background:#36c} .go #a{animation:mv 200ms linear}"
+                 "#f{position:fixed;left:5px;top:5px;width:10px;height:10px;background:#c63}</style>"
+                 "<div id=a><div><div id=f></div></div></div>");
+    EMB_CHECK(left_of(&s, "f") < 10.0);
+    flip(&s, "go");
+    for (int i = 0; i < 8; i++) {
+        sim_frame(&s, 20);
+        EMB_CHECK(equals_full_build(&s));
+        EMB_CHECK(left_of(&s, "f") > 40.0);
+    }
+    for (int i = 0; i < 10; i++) {
+        sim_frame(&s, 20);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    EMB_CHECK(left_of(&s, "f") < 10.0);
+    sim_close(&s);
+}
+
+/* A preserve-3d or perspective context whose opacity crosses 1 stays a context with the same z-index, but its nested contexts
+ * stop or start being 3D planes (a group flattens them): the layout reports a full repaint (no dirty list), and the list is the
+ * one a full build gives, set and transitioned alike. */
+static void planes_run(const char *a_style, bool set)
+{
+    char html[640];
+    SDL_snprintf(html, sizeof html,
+                 "<style>body{margin:0} #a{position:absolute;left:40px;top:30px;width:100px;height:60px;background:#36c;%s}"
+                 ".go #a{opacity:.5} #k{width:40px;height:30px;background:#c63;transform:translateZ(20px) rotateX(20deg)}"
+                 "</style><div id=a><div id=k></div></div>",
+                 a_style);
+    sim s;
+    sim_open(&s, html);
+    sim_frame(&s, 16);
+    EMB_CHECK(equals_full_build(&s));
+    const char *steps[] = {"go", "", "go", ""};
+    for (int k = 0; k < 4; k++) {
+        flip(&s, steps[k]);
+        for (int i = 0; i < 8; i++) {
+            sim_frame(&s, 20);
+            uint32_t mode = 0, why = 0, rebuilt = 0, items = 0;
+            embi_doc_paint_info_take(s.r.d, &mode, &why, &rebuilt, &items);
+            if (set && i == 0) {
+                EMB_CHECK_EQ_INT((int)mode, EMBI_PM_FULL);
+                EMB_CHECK((why & (1u << EMBI_PW_NO_DIRTY_LIST)) != 0);
+            }
+            EMB_CHECK(equals_full_build(&s));
+        }
+    }
+    sim_close(&s);
+}
+
+EMB_TEST(opacity_crossing_one_on_a_preserve_3d_context_rebuilds_its_planes)
+{
+    planes_run("transform:rotateY(10deg);transform-style:preserve-3d;transition:opacity 100ms linear", false);
+    planes_run("transform:rotateY(10deg);transform-style:preserve-3d", true);
+    planes_run("perspective:200px;transition:opacity 100ms linear", false);
+    planes_run("perspective:200px", true);
+    planes_run("perspective:200px;position:relative;z-index:1", true);
+}
+
+/* A clip inside a context whose transform animates (overflow:clip, rounded) is in the space of that context, so the compositor
+ * moves it with the matrix; a scroll container inside (overflow:hidden or auto) makes a content transform of its own, so its
+ * frames are painted again. Every frame is the list a full build gives. */
+static const char *k_clip =
+    "<style>body{margin:0} #a{position:absolute;left:10.4px;top:10.3px;width:80px;height:60px;background:#36c;"
+    "transition:transform 1s linear} .go #a{transform:translateX(10.3px)}"
+    "#k{margin:3.3px;width:40.5px;height:20.5px;border-radius:4px;overflow:%s} #i{width:90px;height:50px;background:#c63}</style>"
+    "<div id=a><div id=k><div id=i></div></div></div>";
+
+/* The frames of the run the compositor took, the refusals of the run, and whether the list clips. */
+static uint32_t clip_run(const char *overflow, uint32_t *why_all, bool *clips)
+{
+    char html[640];
+    SDL_snprintf(html, sizeof html, k_clip, overflow);
+    sim s;
+    sim_open(&s, html);
+    flip(&s, "go");
+    sim_frame(&s, 16);
+    sim_frame(&s, 16);
+    EMB_CHECK(equals_full_build(&s));
+    *why_all = 0;
+    const uint32_t a0 = s.anim_patches;
+    for (int i = 0; i < 10; i++) {
+        sim_frame(&s, 50);
+        uint32_t mode = 0, why = 0, rebuilt = 0, items = 0;
+        embi_doc_paint_info_take(s.r.d, &mode, &why, &rebuilt, &items);
+        *why_all |= why;
+        EMB_CHECK(equals_full_build(&s));
+    }
+    *clips = s.dl.clips.len > 1;
+    const uint32_t comp = s.anim_patches - a0;
+    sim_close(&s);
+    return comp;
+}
+
+EMB_TEST(a_clip_inside_an_animated_context_moves_with_it_and_a_scroll_container_is_painted_again)
+{
+    uint32_t why = 0;
+    bool clips = false;
+    EMB_CHECK_EQ_INT((int)clip_run("clip", &why, &clips), 10);
+    EMB_CHECK(clips);
+    const char *scrollers[] = {"hidden", "auto"};
+    for (int k = 0; k < 2; k++) {
+        EMB_CHECK_EQ_INT((int)clip_run(scrollers[k], &why, &clips), 0);
+        EMB_CHECK((why & (1u << EMBI_PW_ANIM_ITEMS)) != 0);
+        EMB_CHECK(clips);
+    }
 }
 
 EMB_TEST_MAIN()

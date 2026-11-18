@@ -48,6 +48,13 @@ static bool translucent(const embi_value *v)
     return v->num < 1.0;
 }
 
+/* Whether the style has a transform, translate, rotate or scale other than none. */
+static bool transformed(const embi_style *s)
+{
+    return !is_none_v(embi_style_value(s, EMBI_PROP_transform)) || !is_none_v(embi_style_value(s, EMBI_PROP_translate)) ||
+           !is_none_v(embi_style_value(s, EMBI_PROP_rotate)) || !is_none_v(embi_style_value(s, EMBI_PROP_scale));
+}
+
 static bool vis_ok(const embi_value *v)
 {
     return v != nullptr && v->kind == EMBI_V_KEYWORD && (v->kw == EMBI_KW_visible || v->kw == EMBI_KW_hidden);
@@ -182,13 +189,44 @@ static uint8_t style_diff(const embi_style *a, const embi_style *b, uint32_t in_
     }
     const embi_layout *L = embi_layout_get();
     uint8_t cls = custom_same(a, b) ? 0 : EMBI_SCH_REFRESH;
-    if (((a->flags ^ b->flags) & EMBI_STYLEF_OPACITY_ANIM) != 0) {
-        /* an opacity animation starts or ends: the element becomes a stacking context or stops being one, like opacity
-         * crossing 1 */
-        cls = (in_place & EMBI_INPLACE_OPACITY) != 0 ? (uint8_t)EMBI_SCH_PAINT : (uint8_t)EMBI_SCH_LAYOUT;
-        if (cls == EMBI_SCH_LAYOUT) {
-            return cls;
+    /* What layout and paint read of opacity and of the transform properties is whether the element is translucent (a group, a
+     * stacking context) and whether it is transformed. A running animation keeps either state whatever the value (the flags):
+     * a value that crosses 1 or none, or a flag that comes or goes, changes nothing while the state stays. */
+    const bool op_a = (a->flags & EMBI_STYLEF_OPACITY_ANIM) != 0 || translucent(embi_style_value(a, EMBI_PROP_opacity));
+    const bool op_b = (b->flags & EMBI_STYLEF_OPACITY_ANIM) != 0 || translucent(embi_style_value(b, EMBI_PROP_opacity));
+    const bool xf_a = (a->flags & EMBI_STYLEF_TRANSFORM_ANIM) != 0 || transformed(a);
+    const bool xf_b = (b->flags & EMBI_STYLEF_TRANSFORM_ANIM) != 0 || transformed(b);
+    /* The containing block of the fixed and absolute descendants comes from the transform property (and its animation) alone,
+     * not from translate, rotate or scale: a change of that state is a layout change even when the element stays transformed. */
+    const bool cb_a = (a->flags & EMBI_STYLEF_TRANSFORM_ANIM) != 0 || !is_none_v(embi_style_value(a, EMBI_PROP_transform));
+    const bool cb_b = (b->flags & EMBI_STYLEF_TRANSFORM_ANIM) != 0 || !is_none_v(embi_style_value(b, EMBI_PROP_transform));
+    if (cb_a != cb_b && (in_place & EMBI_INPLACE_TRANSFORM) == 0) {
+        return EMBI_SCH_LAYOUT;
+    }
+    if (op_a == op_b) {
+        in_place |= EMBI_INPLACE_OPACITY;
+    }
+    if (xf_a == xf_b && cb_a == cb_b) {
+        in_place |= EMBI_INPLACE_TRANSFORM;
+    }
+    /* an animation starts or ends and the element becomes a stacking context or stops being one, like opacity crossing 1 or a
+     * transform crossing none (the crossings of the values are the properties' classes, below) */
+    if (op_a != op_b && ((a->flags ^ b->flags) & EMBI_STYLEF_OPACITY_ANIM) != 0) {
+        if ((in_place & EMBI_INPLACE_OPACITY) == 0) {
+            return EMBI_SCH_LAYOUT;
         }
+        cls = EMBI_SCH_PAINT;
+    }
+    if (xf_a != xf_b && ((a->flags ^ b->flags) & EMBI_STYLEF_TRANSFORM_ANIM) != 0) {
+        if ((in_place & EMBI_INPLACE_TRANSFORM) == 0) {
+            return EMBI_SCH_LAYOUT;
+        }
+        cls = EMBI_SCH_PAINT;
+    }
+    if (((a->flags ^ b->flags) & EMBI_STYLEF_TRANSFORM_ANIM) != 0) {
+        cls = EMBI_SCH_PAINT; /* what a context with an animating transform paints is not snapped to the device grid */
+    } else if (cls == 0 && ((a->flags ^ b->flags) & EMBI_STYLEF_OPACITY_ANIM) != 0) {
+        cls = EMBI_SCH_REFRESH; /* not the same style: the boxes take the new one */
     }
     for (uint32_t g = 0; g < L->ngroups; g++) {
         const embi_style_group *ga = a->groups[g], *gb = b->groups[g];
@@ -222,7 +260,8 @@ uint8_t embi_style_diff(const embi_style *a, const embi_style *b)
 static bool colors_only(const embi_style *a, const embi_style *b, bool *only_color)
 {
     *only_color = false;
-    if (a == nullptr || b == nullptr || ((a->flags ^ b->flags) & EMBI_STYLEF_OPACITY_ANIM) != 0 || !custom_same(a, b)) {
+    if (a == nullptr || b == nullptr || ((a->flags ^ b->flags) & (EMBI_STYLEF_OPACITY_ANIM | EMBI_STYLEF_TRANSFORM_ANIM)) != 0 ||
+        !custom_same(a, b)) {
         return false;
     }
     bool other = false, color = false;
