@@ -227,13 +227,14 @@ static void add_entry(embi_flat *f, const embi_sel_complex *sel, const embi_pdec
     en->layer = layer;
     en->origin = f->origin;
     en->unsafe = embi_style_sel_unsafe(sel);
+    en->state = embi_style_sel_anc_state(sel);
     if (f->origin != EMBI_ORIGIN_UA && embi_style_sel_state(sel)) {
         f->eng->uses_state = true;
     }
     if (sel->pseudo != EMBI_PE_NONE) {
         set->pe_mask |= 1u << sel->pseudo;
     }
-    embi_sel_index_add(&set->index, sel, set->n);
+    embi_sel_index_add(sel->pseudo != EMBI_PE_NONE ? &set->pindex : &set->index, sel, set->n);
     set->n++;
 }
 
@@ -497,6 +498,7 @@ static void flatten_sheet(embi_flat *f, const embi_css_sheet *sheet, uint32_t pa
 void embi_style_sset_free(embi_sset *set)
 {
     embi_sel_index_free(&set->index);
+    embi_sel_index_free(&set->pindex);
     embi_free(set->e, sizeof(embi_sentry) * set->cap);
     embi_free(set->regs, sizeof(embi_sreg) * set->capregs);
     embi_free(set->cstyles, sizeof(*set->cstyles) * set->capcstyles);
@@ -625,6 +627,20 @@ bool embi_style_sel_state(const embi_sel_complex *c)
     for (uint32_t i = 0; i < c->nc; i++) {
         for (uint32_t j = 0; j < c->comp[i].n; j++) {
             if (simple_state(&c->comp[i].ss[j])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool embi_style_sel_anc_state(const embi_sel_complex *c)
+{
+    for (uint32_t i = 0; i < c->nc; i++) {
+        for (uint32_t j = 0; j < c->comp[i].n; j++) {
+            const embi_sel_simple *ss = &c->comp[i].ss[j];
+            /* a state of the subject itself is the element's (resolve.c state_relevant); a list may select other elements */
+            if ((i + 1 < c->nc || ss->kind != EMBI_SS_PC) && simple_state(ss)) {
                 return true;
             }
         }

@@ -1189,6 +1189,22 @@ bool embi_value_identical(const embi_value *x, const embi_value *y)
     }
     case EMBI_V_CALC:
         return x->calc == y->calc;
+    case EMBI_V_TRANSFORM:
+        if (x->xf.n != y->xf.n) {
+            return false;
+        }
+        for (uint32_t i = 0; i < x->xf.n; i++) {
+            const embi_xform *a = &x->xf.p[i], *b = &y->xf.p[i];
+            if (a->fn != b->fn || a->n != b->n) {
+                return false;
+            }
+            for (uint32_t k = 0; k < a->n; k++) {
+                if (!embi_value_identical(&a->args[k], &b->args[k])) {
+                    return false;
+                }
+            }
+        }
+        return true;
     default:
         return false; /* the other compound values: their serializations tell */
     }

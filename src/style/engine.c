@@ -395,14 +395,7 @@ void embi_style_forget_document(embi_style_engine *e, embi_document *doc)
  * whenever an input outside the key changes (sheets, environment, a document's styles). */
 void embi_style_cache_clear(embi_style_engine *e)
 {
-    for (uint32_t i = 0; i < EMBI_STYLE_CACHE_SLOTS; i++) {
-        if (e->cache[i].s != nullptr) {
-            const embi_style *s = e->cache[i].s;
-            e->cache[i].s = nullptr;
-            e->cache[i].key = 0;
-            embi_style_unref(e, s);
-        }
-    }
+    embi_style_share_clear(e);
     for (uint32_t i = 0; i < EMBI_MCACHE_SLOTS; i++) {
         if (e->mcache[i].s != nullptr) {
             const embi_style *s = e->mcache[i].s, *par = e->mcache[i].parent;
@@ -428,6 +421,7 @@ void embi_style_engine_stats(const embi_style_engine *e, embi_style_stats *out)
     out->share_hits = e->cache_hits;
     out->match_hits = e->mcache_hits;
     out->share_misses = e->cache_misses;
+    out->pseudo_shared = e->pseudo_shared;
     out->arena_bytes = 0;
     for (const embi_arena_block *b = e->arena.first; b != nullptr; b = b->next) {
         out->arena_bytes += b->cap + sizeof *b;

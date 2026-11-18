@@ -66,10 +66,23 @@ static void gather_visit(void *user, uint64_t payload)
     if (en->sel->pseudo != g->pe) {
         return;
     }
-    if (en->unsafe) {
-        g->sc->unsafe = true;
+    if (en->state) {
+        g->sc->stateful = true;
     }
-    if (!embi_sel_match(en->sel, g->el, g->pe, g->selctx, g->anc)) {
+    bool m = embi_sel_match(en->sel, g->el, g->pe, g->selctx, g->anc);
+    if (en->unsafe) {
+        embi_sctx *sc = g->sc;
+        sc->unsafe = true;
+        /* the outcomes of the element's own position-dependent entries, which the sharing cache checks again (resolve.c) */
+        if (g->pe == EMBI_PE_NONE && sc->nuent < EMBI_SHARE_UENTS) {
+            sc->uent[sc->nuent] = en;
+            sc->umatch[sc->nuent] = m;
+            sc->nuent++;
+        } else {
+            sc->uover = true;
+        }
+    }
+    if (!m) {
         return;
     }
     embi_style_push_decls(g->sc, en->decls, en->ndecls, en->origin, en->layer, en->sel->spec,
@@ -80,7 +93,7 @@ void embi_style_gather(embi_sctx *sc, const embi_sset *set, embi_element *el, em
                        const embi_bloom *anc, embi_sel_ctx *selctx)
 {
     gather_ctx g = {.sc = sc, .set = set, .el = el, .pe = pe, .anc = anc, .selctx = selctx};
-    embi_sel_index_candidates(&set->index, el, gather_visit, &g);
+    embi_sel_index_candidates(pe != EMBI_PE_NONE ? &set->pindex : &set->index, el, gather_visit, &g);
 }
 
 /* Sorts by the cascade order (ascending: the last candidate of a property wins). Insertion sort:
@@ -514,6 +527,7 @@ embi_style *embi_style_finish_groups(embi_style_engine *e, embi_sctx *sc)
 embi_style *embi_style_cascade_finish(embi_style_engine *e, embi_sctx *sc)
 {
     sc->gen++;
+    sc->pread = 0;
     sc->dirty = 0;
     sc->ntargets = 0;
     sc->inh_reset = false;

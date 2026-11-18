@@ -129,6 +129,8 @@ typedef struct an_event {
     embi_atom name_atom;
 } an_event;
 
+#define EMBI_OMEMO_MAX 16u
+
 struct embi_animator {
     embi_style_engine *se;
     embi_animator_host host;
@@ -137,6 +139,19 @@ struct embi_animator {
     EMBI_VEC(an_event) events;
     EMBI_VEC(embi_anim_effect) effs;   /* scratch of the style hook */
     EMBI_VEC(embi_trans_spec) tspec;
+    /* the values tspec was built from (transition-*, writing-mode, direction): values that are never animated live as long as
+     * the style engine, so the same pointers are the same values; tspec_n of them are set */
+    const void *tspec_key[7];
+    uint32_t tspec_n;
+    /* The overlay the style hook made last (a reference on it and on its base), in the restyle pass omemo_pass: an element of the
+     * same pass whose base and sampled values are the same gets the same style (the rows of a list that start the same
+     * transitions), without a value block and an intern of its own. */
+    const embi_style *omemo_res, *omemo_base;
+    uint64_t omemo_pass;
+    uint32_t omemo_flags, omemo_n;
+    uint64_t omemo_hits;
+    uint64_t tspec_reused, plain_restyles; /* (embi_animator_counts) */
+    embi_prop_id omemo_props[EMBI_OMEMO_MAX];
     embi_overlay ov;
     uint32_t capsheets;
     bool in_apply;              /* the style hook is running: changes do not mark the element */

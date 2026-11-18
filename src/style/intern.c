@@ -59,6 +59,7 @@ void embi_style_engine_init_layout(void)
     embi_g_layout.ngroups = count;
     for (uint32_t g = 0; g < count; g++) {
         embi_g_layout.inherited[g] = inh[g];
+        embi_g_layout.inherited_mask |= inh[g] ? 1ull << g : 0;
         embi_g_layout.n[g] = counts[g];
         embi_g_layout.props[g] = embi_calloc(counts[g], sizeof(uint16_t));
     }
@@ -387,6 +388,17 @@ static uint64_t style_hash(const embi_style_group *const *groups, uint32_t ng,
     return h;
 }
 
+/* embi_style.ihash */
+static uint64_t inherited_hash(const embi_style_group *const *groups, const embi_custom_map *custom)
+{
+    const embi_layout *L = embi_layout_get();
+    uint64_t h = embi_hash64(0x696eu ^ (uint64_t)(uintptr_t)custom);
+    for (uint64_t m = L->inherited_mask; m != 0; m &= m - 1) {
+        h = embi_hash64(h ^ (uint64_t)(uintptr_t)groups[__builtin_ctzll(m)]);
+    }
+    return h;
+}
+
 embi_style *embi_style_intern(embi_style_engine *e, const embi_style_group *const *groups,
                               const embi_custom_map *custom)
 {
@@ -429,6 +441,7 @@ embi_style *embi_style_intern_flags(embi_style_engine *e, const embi_style_group
     for (uint32_t i = 0; i < ng; i++) {
         s->groups[i] = groups[i];
     }
+    s->ihash = inherited_hash(groups, custom);
     if (!taken) {
         embi_hashmap_insert_new(&e->stab, h, (uint64_t)(uintptr_t)s);
     }

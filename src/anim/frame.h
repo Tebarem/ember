@@ -109,6 +109,13 @@ bool embi_animator_stale(const embi_animator *an);
 void embi_animator_flush(embi_animator *an);
 /* The number of elements sampled without a restyle since the animator was made (tests, stats). */
 uint64_t embi_animator_comp_samples(const embi_animator *an);
+/* What the style hook did since the animator was made (tests, stats): restyles of elements with no animation state and no
+ * transition to start, which kept the base style as it is; restyles whose transition specs were the ones built for the
+ * element before; overlays that were the one made for the element before (the same base and the same sampled values). */
+typedef struct embi_animator_counts {
+    uint64_t plain, specs_reused, overlay_reused;
+} embi_animator_counts;
+void embi_animator_get_counts(const embi_animator *an, embi_animator_counts *out);
 /* The time of the last frame, ms. */
 double embi_animator_time(const embi_animator *an);
 /* True while something needs another frame: a running animation or transition that can still change a value, a pending
