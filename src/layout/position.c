@@ -315,7 +315,7 @@ static void ssum_compute(embi_lay_ssum *o, const embi_style *s) {
     }
     bool st = false;
     const embi_value *op = embi_style_value(s, EMBI_PROP_opacity);
-    st = st || (op != nullptr && op->kind == EMBI_V_NUMBER && op->num < 1.0);
+    st = st || (op != nullptr && op->kind == EMBI_V_NUMBER && op->num < 1.0) || embi_style_opacity_anim(s);
     st = st || !is_none(embi_style_value(s, EMBI_PROP_filter)) ||
          !is_none(embi_style_value(s, EMBI_PROP_backdrop_filter));
     const embi_value *iso = embi_style_value(s, EMBI_PROP_isolation);

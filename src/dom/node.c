@@ -129,6 +129,7 @@ static void copy_attrs(embi_element *dst, const embi_attrs *src)
     for (uint32_t i = 0; i < src->len; i++) {
         embi_attr at = src->entries[i];
         at.value = embi_dstr_copy(dst->base.doc->slab, at.value);
+        embi_dom_note_attr_name(at.name);
         da->entries[da->len++] = at;
     }
     embi_el_recompute_id(dst);

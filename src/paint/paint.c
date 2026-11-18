@@ -929,6 +929,8 @@ static void rec_push(embi_pst *p, const embi_frag *k, uint8_t kind, uint32_t fir
     embi_vec_push(p->prec, r);
 }
 
+static bool deco_spreads(const embi_pst *p, const embi_frag *k);
+
 static void self_paint(embi_pst *p, const embi_frag *k, const float bb[4], uint32_t xf, uint32_t clip)
 {
     if (p->prec == nullptr || p->no_rec != 0 || p->in_rec || k->kind != EMBI_FK_BOX || k->box == nullptr ||
@@ -969,10 +971,37 @@ static void self_paint(embi_pst *p, const embi_frag *k, const float bb[4], uint3
     uint8_t flags = p->ctl_flags;
     /* what makes a repeat of the call wrong is decided now as well as when the element is repainted: a record that was risky
      * (an abspos clip, a ::first-line) is rebuilt by context even when the style no longer says so */
-    if (ctxroot || p->rec_unsafe || embi_pb_has_deco(k->box->style) || embi_paint_frag_risky(p, k)) {
+    if (ctxroot || p->rec_unsafe || deco_spreads(p, k) || embi_paint_frag_risky(p, k)) {
         flags |= EMBI_PRF_UNSAFE;
     }
     rec_push(p, k, EMBI_PR_SELF, first, xf, clip, raw, 0.0f, 0.0f, 0.0f, flags);
+}
+
+/* Whether the text decoration of the box of k reaches anything but the text of the element itself: it propagates to the text of
+ * the descendant elements (and of its generated content), which a repaint of the element alone does not repeat. An element
+ * whose only content is its own text is repainted alone. */
+static bool deco_spreads(const embi_pst *p, const embi_frag *k)
+{
+    if (!embi_pb_has_deco(k->box->style)) {
+        return false;
+    }
+    const embi_element *el = k->box->el;
+    if (el == nullptr || k->box->pe != 0 || (k->box->flags & EMBI_BF_ANON) != 0) {
+        return true;
+    }
+    for (const embi_node *c = el->base.first_child; c != nullptr; c = c->next) {
+        if (c->type == EMBI_NODE_ELEMENT) {
+            return true;
+        }
+    }
+    if (p->se != nullptr) {
+        embi_element *m = (embi_element *)(uintptr_t)el;
+        if (embi_style_generated(p->se, m, EMBI_PE_BEFORE) != nullptr || embi_style_generated(p->se, m, EMBI_PE_AFTER) != nullptr ||
+            embi_style_generated(p->se, m, EMBI_PE_MARKER) != nullptr) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool embi_paint_frag_risky(const embi_pst *p, const embi_frag *f)
@@ -981,7 +1010,7 @@ bool embi_paint_frag_risky(const embi_pst *p, const embi_frag *f)
         return false;
     }
     const embi_style *s = f->box->style;
-    if ((f->flags & (EMBI_FF_STACKING)) != 0 || embi_pb_hidden(s) || contains_paint(s) || embi_pb_has_deco(s) ||
+    if ((f->flags & (EMBI_FF_STACKING)) != 0 || embi_pb_hidden(s) || contains_paint(s) || deco_spreads(p, f) ||
         embi_lay_has_transform(s)) {
         return true;
     }
@@ -1738,7 +1767,7 @@ static const embi_frag *paint_inline_group(embi_pst *p, const embi_frag *g, floa
     embi_dl *d = p->d;
     float alpha = frag_alpha(p, g, fstyle(g));
     uint32_t begin = d->items.len;
-    bool layer = alpha < 1.0f;
+    bool layer = alpha < 1.0f || embi_style_opacity_anim(fstyle(g));
     if (layer) {
         embi_ditem open;
         memset(&open, 0, sizeof open);
@@ -2012,7 +2041,7 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
     embi_pcomp cc;
     embi_pb_comp_scan(es, &cc);
     bool comp = embi_pb_comp_group(&cc);
-    bool layer = alpha < 1.0f || fx_n > 0 || comp;
+    bool layer = alpha < 1.0f || fx_n > 0 || comp || embi_style_opacity_anim(es);
     /* The content of a plain opacity group is recorded like any other: its items keep their places unless the group closes
      * as one item or none (below). A filter or a composite group moves what is inside. */
     const bool hold = layer && (fx_n > 0 || comp);
@@ -2423,7 +2452,7 @@ bool embi_paint_begin(embi_pst *pp, embi_dl *d, const embi_layout_engine *e, con
             embi_pcomp rc;
             embi_pb_comp_scan(ss, &rc);
             float ralpha = embi_pb_opacity(ss) * (src != root ? embi_pb_opacity(fstyle(root)) : 1.0f);
-            bool group = ralpha < 1.0f || embi_pb_comp_group(&rc) ||
+            bool group = ralpha < 1.0f || embi_style_opacity_anim(ss) || embi_pb_comp_group(&rc) ||
                          (ss != nullptr && embi_style_value(ss, EMBI_PROP_filter) != nullptr &&
                           embi_style_value(ss, EMBI_PROP_filter)->kind == EMBI_V_FILTERS &&
                           embi_style_value(ss, EMBI_PROP_filter)->filters.n > 0);

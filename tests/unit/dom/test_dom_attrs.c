@@ -497,4 +497,20 @@ EMB_TEST(adopt_element_with_inline_values)
     embi_document_free(b);
 }
 
+/* The attributes that are content handlers of the CSS animation and transition events are noted: the page's events are sent
+ * only when a listener or one of these exists. Nothing else sets the flag. */
+EMB_TEST(a_content_handler_attribute_of_a_css_event_is_noted)
+{
+    embi_document *d = embi_document_new(true);
+    embi_element *el = make(d, S("div"));
+    EMB_CHECK(embi_el_set_attribute(el, S("onclick"), v8(d, "1")) == EMBI_DOM_OK);
+    EMB_CHECK(embi_el_set_attribute(el, S("on"), v8(d, "1")) == EMBI_DOM_OK);
+    EMB_CHECK(embi_el_set_attribute(el, S("ontransition"), v8(d, "1")) == EMBI_DOM_OK);
+    EMB_CHECK(!embi_dom_css_event_attr_seen());
+    embi_element *e2 = make(d, S("span"));
+    EMB_CHECK(embi_el_set_attribute(e2, S("ontransitionend"), v8(d, "f()")) == EMBI_DOM_OK);
+    EMB_CHECK(embi_dom_css_event_attr_seen());
+    embi_document_free(d);
+}
+
 EMB_TEST_MAIN()

@@ -1379,11 +1379,15 @@ bool embi_doc_update(embi_doc *d, embi_doc_times *t)
     /* Layouts after the load (script-built DOM, timers, fetches, resizes) count too: the flag stays set until the next
      * index change restyles, because an incremental layout keeps fragments that used a fallback earlier. */
     uint64_t fb0 = embi_fonts_fallback_uses(d->fonts);
+    /* The elements the animator sampled without a restyle stay as they are: the painter and the layout read their live values,
+     * so a restyle of something else does not make the frame restyle them all. */
+    embi_style_set_keep_live(d->style, true);
     embi_style_resolve_document(d->style, d->dom);
     tm.style_ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
     t0 = SDL_GetPerformanceCounter();
     embi_layout_set_viewport(d->eng, d->vw, d->vh);
     bool laid = embi_layout_document(d->eng, d->dom);
+    embi_style_set_keep_live(d->style, false);
     tm.layout_ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
     d->layout_dirty = false;
     d->font_fallback = d->font_fallback || embi_fonts_fallback_uses(d->fonts) != fb0;

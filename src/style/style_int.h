@@ -158,7 +158,7 @@ struct embi_style {
  * is its parent's as it is), nothing but var() reads the map (no attr(), which makes a style unsafe), and vrefs holds the
  * names its var()s looked up. A restyle that changes only custom properties of the parent that none of them reads keeps
  * the element's values (embi_style_enter_custom_only). */
-enum { EMBI_STYLEF_CUSTOM_PASS = 1u };
+enum { EMBI_STYLEF_CUSTOM_PASS = 1u, EMBI_STYLEF_OPACITY_ANIM = 2u /* EMBI_OVERLAY_OPACITY_ANIM */ };
 static inline uint64_t embi_style_vbit(embi_atom name)
 {
     return 1ull << (((uint64_t)name * 0x9E3779B97F4A7C15ull) >> 58);
@@ -374,6 +374,7 @@ struct embi_style_engine {
     embi_ivset iv;                /* W6b: invalidation info of the UA and user sheets */
     bool attrfn_inline;           /* W6b: a style attribute or hint declaration used attr() (sticky) */
     embi_style_anim_hooks anim;   /* W6c: the animation layer (anim_hook.c) */
+    bool keep_live;               /* a resolve leaves the elements sampled without a restyle as they are (embi_style_set_keep_live) */
     /* The values of declarations with var() (compute.c compute_var), keyed by the declaration, the longhand and the text after
      * substitution: a restyle that substitutes the same text (every frame of an animation) parses nothing into the engine
      * arena. The substitution itself goes to vscratch, which is rewound after each use. */

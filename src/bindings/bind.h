@@ -291,6 +291,7 @@ struct embi_bind_ctx {
     uint32_t css_sheet_fn;   /* W6e: persistent handle plus one of the function behind HTMLStyleElement.sheet (impl_css_ns.c) */
     uint32_t anim_exports;   /* W6c: persistent handle plus one of the animation prelude's exports (impl_anim.c), 0 before first use */
     uint32_t raf_count;      /* W6c: requestAnimationFrame callbacks waiting */
+    bool css_ev_listened;    /* a listener for a transition* or animation* event type was added (the CSS events are dispatched only then) */
     bool anim_idle_tried;    /* CF2: embi_bind_idle has evaluated (or tried) the animation prelude */
     const embi_bind_member *site; /* the generated member being called (names it in error messages, see EMBI_CTX_ARG) */
     char ctx_buf[192];       /* the text embi_bind_ctx_text formats */

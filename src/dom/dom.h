@@ -418,6 +418,9 @@ embi_element *embi_new_element_attrs(embi_document *doc, uint8_t ns, embi_atom l
 /* Parser fast path: makes room for need attributes in one block of exactly that size, so that
  * adding them does not regrow it. Entries move when the block grows. */
 embi_attrs *embi_el_attrs_reserve(embi_element *el, uint32_t need);
+/* Whether an attribute named ontransition* or onanimation* (a content handler of a CSS animation or transition event) was
+ * ever added to an element of any document. Once true it stays true. */
+bool embi_dom_css_event_attr_seen(void);
 /* Fast path for the parser: null namespace, no prefix, no validation. */
 void embi_el_set_attr_atom(embi_element *el, embi_atom local, embi_dstr value);
 /* Parser fast path for foreign attribute adjustment: the namespace, prefix and local name are

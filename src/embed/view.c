@@ -1220,6 +1220,12 @@ bool embi_view_update(emb_view *v)
      * changed the picture, their stacking contexts are updated in the list on screen below; otherwise they are restyled now
      * (the style engine marks them) and the frame paints as usual. */
     bool comp_ok = embi_doc_comp_pending(v->doc);
+    if (comp_ok && (v->force_full || !v->have_prev) && !v->forms_touch && !scroll_pending && !sb_dirty && !kids_changed && !anim_kept) {
+        /* The whole list is built again (a layout rebuilt the fragments): the build reads the live values of the sampled
+         * elements, so they need no restyle and the in-place update is not needed. */
+        embi_doc_updates_done(v->doc);
+        comp_ok = false;
+    }
     if (comp_ok && (v->paint_dirty || v->paint_other || v->force_full || v->style_paint || v->forms_touch || !v->have_prev ||
                     scroll_pending || sb_dirty || kids_changed || anim_kept ||
                     v->content_len[v->cur] > v->dl[v->cur].items.len)) {

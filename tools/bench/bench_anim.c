@@ -171,6 +171,7 @@ static double eval_num(emb_view *v, const char *expr)
 
 static double g_budget_ms;    /* --budget: 0 is off */
 static bool g_budget_failed;
+static bool g_trace; /* --trace: one line per frame that took over 1 ms */
 
 /* One frame: the clock moves a frame, the view renders and the command buffer is submitted. Returns the host time in ms.
  * *gpu_ms gets the time from the submit to the fence wait returning (-1 when none); *changed the answer of the render. */
@@ -283,6 +284,11 @@ static int scenario(SDL_GPUDevice *dev, const char *name, const char *html, size
         prev_surgery = li.n_surgery;
         prev_full = li.n_full;
         prev_paint = li.n_paint;
+        if (g_trace && (ms > 1.0 || restyled > 0 || surgery)) {
+            printf("  frame %3d: %.2f ms, restyled %u, %s%s, style %.2f layout %.2f dl %.2f damage %.2f record %.2f\n", i, ms,
+                   restyled, surgery ? "surgery" : "no-surgery", paint_only ? "+paint-only" : "", st.style_ms, st.layout_ms,
+                   st.display_list_ms, st.damage_ms, st.gpu_ms);
+        }
         t.restyled_sum += restyled;
         if (restyled > t.restyled_max) {
             t.restyled_max = restyled;
@@ -394,6 +400,9 @@ int main(int argc, char **argv)
             g_budget_ms = atof(argv[++i]);
         } else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
             only = argv[++i];
+        } else if (strcmp(argv[i], "--trace") == 0) {
+            g_trace = true;
+            setvbuf(stdout, nullptr, _IONBF, 0);
         } else if (strcmp(argv[i], "--strict") == 0) {
             strict = true;
         } else {

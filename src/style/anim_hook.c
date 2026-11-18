@@ -136,6 +136,28 @@ static inline embi_prop_id overlay_phys(embi_prop_id p, uint16_t wm, uint16_t di
 embi_style *embi_style_overlay(embi_style_engine *e, const embi_style *base, const embi_prop_id *props,
                                const embi_value *const *vals, uint32_t n)
 {
+    return embi_style_overlay_flags(e, base, props, vals, n, 0);
+}
+
+void embi_style_set_keep_live(embi_style_engine *e, bool on)
+{
+    e->keep_live = on;
+}
+
+bool embi_style_anim_verifying(embi_style_engine *e, const embi_element *el)
+{
+    const embi_docstate *ds = embi_style_ds_find(e, el->base.doc);
+    return ds != nullptr && ds->verifying;
+}
+
+bool embi_style_opacity_anim(const embi_style *s)
+{
+    return s != nullptr && (s->flags & EMBI_STYLEF_OPACITY_ANIM) != 0;
+}
+
+embi_style *embi_style_overlay_flags(embi_style_engine *e, const embi_style *base, const embi_prop_id *props,
+                                     const embi_value *const *vals, uint32_t n, uint32_t flags)
+{
     const embi_layout *L = embi_layout_get();
     uint16_t wm = EMBI_KW_horizontal_tb, dir = EMBI_KW_ltr;
     const embi_value *wv = embi_style_value(base, EMBI_PROP_writing_mode);
@@ -195,7 +217,7 @@ embi_style *embi_style_overlay(embi_style_engine *e, const embi_style *base, con
             groups[g] = ng;
         }
     }
-    return embi_style_intern(e, groups, base->custom);
+    return embi_style_intern_flags(e, groups, base->custom, (flags & EMBI_OVERLAY_OPACITY_ANIM) != 0 ? EMBI_STYLEF_OPACITY_ANIM : 0u, 0);
 }
 
 /* ------------------------------------------------------------------ comparing and holding styles */

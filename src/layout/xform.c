@@ -504,7 +504,7 @@ bool embi_lay_preserve3d_used(const embi_style *s)
         return false;
     }
     const embi_value *op = embi_style_value(s, EMBI_PROP_opacity);
-    if (op != nullptr && op->kind == EMBI_V_NUMBER && op->num < 1.0) {
+    if ((op != nullptr && op->kind == EMBI_V_NUMBER && op->num < 1.0) || embi_style_opacity_anim(s)) {
         return false;
     }
     if (not_none(s, EMBI_PROP_filter) || not_none(s, EMBI_PROP_clip_path) || not_none(s, EMBI_PROP_mask_image)) {

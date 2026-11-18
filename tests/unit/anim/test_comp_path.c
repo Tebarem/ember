@@ -148,7 +148,7 @@ EMB_TEST(transitions_update_the_list_without_a_restyle_a_layout_or_a_build)
     sim_open(&s, k_page);
     flip(&s, "go");
     (void)sim_frame(&s, 16); /* the restyle that starts the transitions */
-    (void)sim_frame(&s, 16); /* the opacity leaves 1: a restyle */
+    (void)sim_frame(&s, 16); /* the events of the start: nothing is restyled or laid out */
     const uint64_t r0 = restyled(&s), l0 = layouts(&s);
     const uint64_t samples0 = embi_animator_comp_samples(anim_of(&s));
     for (int i = 0; i < 10; i++) {
@@ -194,24 +194,33 @@ EMB_TEST(an_opacity_that_crosses_one_is_restyled_by_the_animator_and_the_list_fo
     EMB_CHECK(!has_layer(&s));
     flip(&s, "go");
     (void)sim_frame(&s, 16);
-    (void)sim_frame(&s, 100); /* the sample is below 1: the element had no group, so it is restyled */
+    /* the restyle that starts the transition gives the element its group (the opacity is still 1 there): the sample below 1
+     * that follows moves in place */
+    EMB_CHECK(has_layer(&s));
+    const uint64_t r0 = restyled(&s);
+    EMB_CHECK(sim_frame(&s, 100));
     EMB_CHECK(equals_full_build(&s));
     EMB_CHECK(has_layer(&s));
-    EMB_CHECK(sim_frame(&s, 100)); /* now it is a group, and the opacity moves in place */
+    EMB_CHECK(sim_frame(&s, 100));
     EMB_CHECK(equals_full_build(&s));
-    /* and back: the opacity reaches 1 and the group goes */
+    EMB_CHECK_EQ_INT((int)(restyled(&s) - r0), 0);
+    /* and back: the opacity reaches 1 in place, the group stays while the transition runs and is gone after the restyle that
+     * follows its end */
     flip(&s, "");
     for (int i = 0; i < 25; i++) {
         (void)sim_frame(&s, 50);
         EMB_CHECK(equals_full_build(&s));
     }
+    EMB_CHECK_EQ_STR((rig_js(&s.r, "getComputedStyle(document.getElementById('a')).opacity"), s.r.res), "1");
+    (void)sim_frame(&s, 16);
+    EMB_CHECK(equals_full_build(&s));
     EMB_CHECK(!has_layer(&s));
     sim_close(&s);
 }
 
-/* An opacity that reaches exactly 1 and leaves it again changes the group and the stacking context of the element: the
- * animator restyles it in those frames, it does not sample it. */
-EMB_TEST(an_animation_that_touches_opacity_one_is_restyled_at_the_crossing)
+/* An opacity that reaches exactly 1 and leaves it again keeps the group and the stacking context the running animation gave
+ * the element: no frame around the crossing is restyled. */
+EMB_TEST(an_animation_that_touches_opacity_one_keeps_its_group_and_is_not_restyled)
 {
     sim s;
     sim_open(&s, "<style>body{margin:0} #a{position:absolute;left:10px;top:10px;width:60px;height:30px;background:#36c;"
@@ -228,8 +237,8 @@ EMB_TEST(an_animation_that_touches_opacity_one_is_restyled_at_the_crossing)
         marked_frames += embi_animator_marked(anim_of(&s)) > 0 ? 1u : 0u;
         EMB_CHECK(equals_full_build(&s));
     }
-    EMB_CHECK(in_place >= 15);
-    EMB_CHECK(marked_frames >= 2 && marked_frames <= 8); /* the frames around 1 s and 3 s (the group leaves and comes back) */
+    EMB_CHECK(in_place >= 23);
+    EMB_CHECK_EQ_INT((int)marked_frames, 0); /* the frames around 1 s and 3 s (the opacity is above 1 there) too */
     sim_close(&s);
 }
 
@@ -396,6 +405,155 @@ EMB_TEST(a_nested_animated_element_under_an_animated_parent_stays_right)
         }
     }
     EMB_CHECK(found);
+    sim_close(&s);
+}
+
+/* The run, start and end events of the transitions change nothing the style shows: no frame from the one after the start to
+ * the end restyles, the events come in order with their elapsed times, and the list is the full build's at each step. */
+EMB_TEST(transition_events_fire_in_order_and_only_the_end_of_a_grouped_element_restyles)
+{
+    sim s;
+    sim_open(&s, k_page);
+    (void)rig_js(&s.r, "window.ev = []; ['transitionrun','transitionstart','transitionend'].forEach(function (t) {"
+                       "document.addEventListener(t, function (e) { if (e.target.id === 'a') ev.push(t.slice(10) + ':' + "
+                       "e.propertyName + ':' + e.elapsedTime); }); }); true");
+    flip(&s, "go");
+    (void)sim_frame(&s, 16); /* the restyle that starts the transitions */
+    const uint64_t r0 = restyled(&s), l0 = layouts(&s);
+    for (int i = 0; i < 26; i++) {
+        (void)sim_frame(&s, 50);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    EMB_CHECK(s.patched >= 19);
+    EMB_CHECK_EQ_INT((int)(restyled(&s) - r0), 0); /* neither an event nor the end of a grouped element restyles */
+    EMB_CHECK(layouts(&s) - l0 <= 1);
+    (void)rig_js(&s.r, "ev.filter(function (e) { return e.indexOf(':opacity:') > 0; }).join(' ')");
+    EMB_CHECK_EQ_STR(s.r.res, "run:opacity:0 start:opacity:0 end:opacity:1");
+    (void)rig_js(&s.r, "ev.filter(function (e) { return e.indexOf(':transform:') > 0; }).join(' ')");
+    EMB_CHECK_EQ_STR(s.r.res, "run:transform:0 start:transform:0 end:transform:1");
+    sim_close(&s);
+}
+
+/* The end of a transition: the elements that ended an opacity transition take their base style at the end (their group goes
+ * with the running transition) without a restyle, and no computed-style read is needed for the list to be the full build's. */
+EMB_TEST(the_end_of_a_transition_is_committed_at_its_frame)
+{
+    sim s;
+    sim_open(&s, k_page);
+    flip(&s, "go");
+    (void)sim_frame(&s, 16);
+    (void)sim_frame(&s, 16);
+    const uint64_t r0 = restyled(&s);
+    uint32_t frames = 0;
+    while (embi_animator_wants_frame(anim_of(&s)) && frames < 40) {
+        (void)sim_frame(&s, 50);
+        EMB_CHECK(equals_full_build(&s));
+        frames++;
+    }
+    EMB_CHECK(frames >= 15 && frames < 40);
+    EMB_CHECK_EQ_INT((int)(restyled(&s) - r0), 0);
+    EMB_CHECK(!embi_animator_stale(anim_of(&s)));
+    EMB_CHECK_EQ_STR((rig_js(&s.r, "var cs = getComputedStyle(document.getElementById('b')); cs.opacity + ' ' + cs.transform"), s.r.res),
+                     "0.5 translateX(100px)");
+    sim_close(&s);
+}
+
+/* A fade-in that ends at 1 leaves no group and no stacking context behind, with no read of the style: a positioned child
+ * with a negative z-index paints behind the element's siblings again. */
+EMB_TEST(a_fade_in_leaves_neither_a_group_nor_a_stacking_context_after_its_end)
+{
+    sim s;
+    sim_open(&s, "<style>body{margin:0} #a{position:absolute;left:10px;top:10px;width:60px;height:30px;background:#36c;"
+                 "opacity:0;transition:opacity 1s linear} .go #a{opacity:1}"
+                 "#k{position:absolute;left:0;top:0;width:40px;height:40px;z-index:-1;background:#c33}"
+                 "#s{position:absolute;left:20px;top:20px;width:60px;height:30px;background:#3c3}</style>"
+                 "<div id=a>a<div id=k></div></div><div id=s></div>");
+    flip(&s, "go");
+    (void)sim_frame(&s, 16);
+    EMB_CHECK(has_layer(&s));
+    uint32_t frames = 0;
+    while (embi_animator_wants_frame(anim_of(&s)) && frames < 40) {
+        (void)sim_frame(&s, 50);
+        EMB_CHECK(equals_full_build(&s));
+        frames++;
+    }
+    EMB_CHECK(frames >= 15 && frames < 40);
+    (void)sim_frame(&s, 16);
+    EMB_CHECK(!has_layer(&s));
+    EMB_CHECK(equals_full_build(&s));
+    sim_close(&s);
+}
+
+/* Nothing is dispatched to the page for a CSS event nobody listens to: the event is not built nor sent. */
+EMB_TEST(a_css_event_is_dispatched_only_when_a_listener_for_one_exists)
+{
+    sim s;
+    sim_open(&s, k_page);
+    (void)rig_js(&s.r, "window.n = 0; var od = EventTarget.prototype.dispatchEvent; EventTarget.prototype.dispatchEvent = "
+                       "function (e) { n++; return od.call(this, e); }; document.addEventListener('click', function () {}); true");
+    flip(&s, "go");
+    for (int i = 0; i < 30; i++) {
+        (void)sim_frame(&s, 50);
+    }
+    EMB_CHECK_EQ_STR((rig_js(&s.r, "n"), s.r.res), "0");
+    flip(&s, "");
+    (void)rig_js(&s.r, "document.addEventListener('transitionend', function () {}); true");
+    for (int i = 0; i < 30; i++) {
+        (void)sim_frame(&s, 50);
+    }
+    (void)rig_js(&s.r, "n");
+    EMB_CHECK(SDL_atoi(s.r.res) >= 6); /* three elements, two properties */
+    sim_close(&s);
+}
+
+/* Whatever the listener's place or kind, a CSS event reaches it: a capturing one on the window, one on an ancestor, one added
+ * while the transition runs, and a transitioncancel. */
+EMB_TEST(listeners_of_any_place_and_kind_hear_their_css_events)
+{
+    sim s;
+    sim_open(&s, k_page);
+    (void)rig_js(&s.r, "window.log = []; window.addEventListener('transitionrun', function (e) { if (e.target.id === 'a') "
+                       "log.push('cap-run'); }, true); document.body.addEventListener('transitionend', function (e) { "
+                       "if (e.target.id === 'a') log.push('body-end'); }); true");
+    flip(&s, "go");
+    for (int i = 0; i < 5; i++) {
+        (void)sim_frame(&s, 50);
+    }
+    /* added while the transition runs */
+    (void)rig_js(&s.r, "document.getElementById('a').addEventListener('transitioncancel', function (e) { log.push('cancel:' + "
+                       "e.propertyName); }); true");
+    flip(&s, ""); /* reverses the transitions: the running ones are cancelled */
+    for (int i = 0; i < 40; i++) {
+        (void)sim_frame(&s, 50);
+    }
+    (void)rig_js(&s.r, "log.join(' ')");
+    EMB_CHECK(SDL_strstr(s.r.res, "cap-run") != nullptr);
+    EMB_CHECK(SDL_strstr(s.r.res, "body-end") != nullptr);
+    EMB_CHECK(SDL_strstr(s.r.res, "cancel:") != nullptr);
+    EMB_CHECK(equals_full_build(&s));
+    sim_close(&s);
+}
+
+/* The verifying pass still checks the cascade of an element the animator samples without a restyle: a sibling's class that
+ * changes its color is seen by the partial restyle and the full one alike (the engine fails the test run otherwise). */
+EMB_TEST(the_cascade_of_a_sampled_element_is_still_verified)
+{
+    sim s;
+    sim_open(&s, "<style>body{margin:0} .k{position:absolute;left:10px;top:40px;width:60px;height:30px;background:#36c;color:#000;"
+                 "opacity:1;transition:opacity 1s linear} .go .k{opacity:.5} .x + .k{color:#f00} #p{width:5px;height:5px}</style>"
+                 "<div id=p></div><div class=k id=a>a</div>");
+    const uint32_t base_fail = embi_incr_verify_failures();
+    flip(&s, "go");
+    (void)sim_frame(&s, 16);
+    (void)sim_frame(&s, 100);
+    (void)sim_frame(&s, 100);
+    (void)rig_js(&s.r, "document.getElementById('p').className = 'x'; true");
+    (void)sim_frame(&s, 100);
+    (void)sim_frame(&s, 100);
+    EMB_CHECK_EQ_STR((rig_js(&s.r, "getComputedStyle(document.getElementById('a')).color"), s.r.res), "rgb(255, 0, 0)");
+    (void)sim_frame(&s, 100);
+    EMB_CHECK(equals_full_build(&s));
+    EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - base_fail), 0);
     sim_close(&s);
 }
 
