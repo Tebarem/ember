@@ -242,8 +242,30 @@ bool embi_pb_color_full(const embi_style *s, const embi_value *v, embi_color *ou
     return true;
 }
 
+/* A component in 0..1 as 8 bits, as embi_color_to_srgb8 rounds it. */
+static uint32_t unit_u8(double v)
+{
+    v = !(v > 0) ? 0 : (v > 1 ? 1 : v);
+    return (uint32_t)(uint8_t)(v * 255.0 + 0.5);
+}
+
 bool embi_pb_color(const embi_style *s, const embi_value *v, uint32_t *rgba)
 {
+    /* An sRGB color whose components are in range is its own sRGB value (embi_color_to_srgb): it is rounded here, without
+     * the copies and the conversion. Most colors of a page are such. */
+    if (v != nullptr && v->kind == EMBI_V_COLOR && v->color.space == EMBI_CS_CURRENT) {
+        const embi_value *cv = embi_style_value(s, EMBI_PROP_color);
+        if (cv != nullptr && cv->kind == EMBI_V_COLOR && cv->color.space == EMBI_CS_SRGB) {
+            v = cv; /* currentcolor: the color property's value, as embi_pb_color_full takes it */
+        }
+    }
+    if (v != nullptr && v->kind == EMBI_V_COLOR && v->color.space == EMBI_CS_SRGB) {
+        const embi_color *k = &v->color;
+        if (k->c[0] >= 0 && k->c[0] <= 1 && k->c[1] >= 0 && k->c[1] <= 1 && k->c[2] >= 0 && k->c[2] <= 1) {
+            *rgba = unit_u8(k->c[0]) | (unit_u8(k->c[1]) << 8) | (unit_u8(k->c[2]) << 16) | (unit_u8(k->alpha) << 24);
+            return true;
+        }
+    }
     embi_color c;
     if (!embi_pb_color_full(s, v, &c)) {
         return false;
@@ -935,6 +957,8 @@ static void rec_push(embi_pst *p, const embi_frag *k, uint8_t kind, uint32_t fir
 }
 
 static bool deco_spreads(const embi_pst *p, const embi_frag *k);
+static bool risky_own(const embi_pst *p, const embi_frag *f);
+static bool risky_more(const embi_frag *f);
 
 static void self_paint(embi_pst *p, const embi_frag *k, const float bb[4], uint32_t xf, uint32_t clip)
 {
@@ -976,9 +1000,9 @@ static void self_paint(embi_pst *p, const embi_frag *k, const float bb[4], uint3
     uint8_t flags = p->ctl_flags;
     /* what makes a repeat of the call wrong is decided now as well as when the element is repainted: a record that was risky
      * (an abspos clip, a ::first-line) is rebuilt by context even when the style no longer says so */
-    if (p->rec_unsafe || deco_spreads(p, k) || embi_paint_frag_risky(p, k, true)) {
+    if (p->rec_unsafe || risky_own(p, k)) {
         flags |= EMBI_PRF_UNSAFE;
-    } else if (ctxroot || embi_paint_frag_risky(p, k, false)) {
+    } else if (ctxroot || risky_more(k)) {
         flags |= EMBI_PRF_OWN; /* a stacking context root, a transform, a clip: repeated for a change of its own paint only */
     }
     rec_push(p, k, EMBI_PR_SELF, first, xf, clip, raw, 0.0f, 0.0f, 0.0f, flags);
@@ -1077,31 +1101,45 @@ bool embi_pb_self_color_free(const embi_frag *f)
     return true;
 }
 
-bool embi_paint_frag_risky(const embi_pst *p, const embi_frag *f, bool own_only)
+/* The part of embi_paint_frag_risky that holds for any repaint (f is a box with a style): hidden, spreading decorations, a
+ * ::first-line. */
+static bool risky_own(const embi_pst *p, const embi_frag *f)
 {
-    if (f->kind != EMBI_FK_BOX || f->box == nullptr || f->box->style == nullptr) {
-        return false;
-    }
     const embi_style *s = f->box->style;
     if (embi_pb_hidden(s) || deco_spreads(p, f)) {
         return true;
-    }
-    /* A change that only touches what the box paints itself (a color, a matrix that moved) leaves what the box gives other
-     * boxes as it was: its stacking context, containment, transform and clip are the ones its record was made under. */
-    if (!own_only && ((f->flags & (EMBI_FF_STACKING)) != 0 || contains_paint(s) || embi_lay_has_transform(s))) {
-        return true;
-    }
-    if (!own_only && (f->box->flags & EMBI_BF_ABSPOS) != 0) {
-        const embi_value *v = embi_style_value(s, EMBI_PROP_clip);
-        if (v != nullptr && v->kind == EMBI_V_LIST) {
-            return true;
-        }
     }
     if (p->se != nullptr && f->box->kind == EMBI_BK_BLOCK && f->box->el != nullptr &&
         embi_style_generated(p->se, (embi_element *)(uintptr_t)f->box->el, EMBI_PE_FIRST_LINE) != nullptr) {
         return true; /* the text of its lines takes the color of its ::first-line */
     }
     return false;
+}
+
+/* ... and the part that holds unless the repaint is for a change of what the box paints itself: a change that only touches
+ * that (a color, a matrix that moved) leaves what the box gives other boxes as it was: its stacking context, containment,
+ * transform and clip are the ones its record was made under. */
+static bool risky_more(const embi_frag *f)
+{
+    const embi_style *s = f->box->style;
+    if ((f->flags & (EMBI_FF_STACKING)) != 0 || contains_paint(s) || embi_lay_has_transform(s)) {
+        return true;
+    }
+    if ((f->box->flags & EMBI_BF_ABSPOS) != 0) {
+        const embi_value *v = embi_style_value(s, EMBI_PROP_clip);
+        if (v != nullptr && v->kind == EMBI_V_LIST) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool embi_paint_frag_risky(const embi_pst *p, const embi_frag *f, bool own_only)
+{
+    if (f->kind != EMBI_FK_BOX || f->box == nullptr || f->box->style == nullptr) {
+        return false;
+    }
+    return risky_own(p, f) || (!own_only && risky_more(f));
 }
 
 static void walk(embi_pst *p, const embi_frag *f, float ox, float oy, uint32_t xf, uint32_t clip, int ph);
@@ -2113,7 +2151,8 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
         embi_pctx_rec r = {f, kx, ky, p->rec_xf_parent, p->rec_clip_parent, parent_ctx, 0, xf_lo, 0, clip_lo, 0, xf_own,
                            st_lo, 0, rn_lo, 0, sh_lo, 0, sc_lo, 0,
                            (uint8_t)((plain ? EMBI_PCF_PLAIN : 0u) | (p->grp != 0 ? EMBI_PCF_GRPIN : 0u) |
-                                     (unsnap0 != 0 ? EMBI_PCF_UNSNAPIN : 0u) | (p->unsnap != 0 ? EMBI_PCF_UNSNAPPED : 0u))};
+                                     (unsnap0 != 0 ? EMBI_PCF_UNSNAPIN : 0u) | (p->unsnap != 0 ? EMBI_PCF_UNSNAPPED : 0u)),
+                           0, {0.0f, 0.0f, 0.0f, 0.0f}};
         embi_vec_push(p->rec, r);
     }
     uint32_t begin = d->items.len;
@@ -2469,6 +2508,7 @@ bool embi_paint_begin(embi_pst *pp, embi_dl *d, const embi_layout_engine *e, con
     p.unrec = pp->unrec;
     p.ctlc = pp->ctlc;
     p.sc = pp->sc;
+    p.thash = pp->thash;
     if (p.sc != nullptr) {
         /* the vectors and maps of the walk are the caller's, kept from build to build (embi_paint_end gives them back) */
         p.pend = p.sc->pend;
@@ -2484,6 +2524,8 @@ bool embi_paint_begin(embi_pst *pp, embi_dl *d, const embi_layout_engine *e, con
         embi_hashmap_clear(&p.sibs);
         embi_hashmap_clear(&p.sibs_done);
         embi_hashmap_clear(&p.scr);
+        embi_vec_clear(&p.sc->grads);
+        embi_vec_clear(&p.sc->gstops);
     }
     p.run_epoch = embi_layout_run_epoch((embi_layout_engine *)(uintptr_t)e, doc);
     p.d = d;
@@ -2612,6 +2654,8 @@ void embi_pscratch_free(embi_pscratch *s)
     embi_hashmap_free(&s->sibs);
     embi_hashmap_free(&s->sibs_done);
     embi_hashmap_free(&s->scr);
+    embi_vec_free(&s->grads);
+    embi_vec_free(&s->gstops);
 }
 
 void embi_paint_end(embi_pst *pp)

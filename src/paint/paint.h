@@ -140,6 +140,15 @@ uint32_t embi_paint_cache_rebuilt(const embi_paint_cache *c);
 bool embi_paint_cache_last_incremental(const embi_paint_cache *c);
 /* The number of incremental and of full builds so far. */
 uint64_t embi_paint_cache_count(const embi_paint_cache *c, bool incremental);
+/* What the last embi_paint_document_incr call did to make the list, and the builds so far. */
+typedef struct embi_paint_work {
+    uint32_t painted; /* items the last call painted */
+    uint32_t copied;  /* items of the list before that it copied or moved into the list after */
+    uint32_t rebuilt; /* stacking contexts it built again */
+    uint64_t full;    /* whole lists built so far (also those an incremental call made: a restack, many changed contexts) */
+    uint64_t batches; /* calls so far that built many contexts again in one pass and copied the rest of the list */
+} embi_paint_work;
+void embi_paint_cache_work(const embi_paint_cache *c, embi_paint_work *out);
 /* Whether two lists draw the same: the items, the contexts and the clips and transforms they name, compared by content. */
 bool embi_dl_equal(const embi_dl *a, const embi_dl *b);
 

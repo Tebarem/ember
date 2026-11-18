@@ -167,4 +167,123 @@ EMB_TEST(conic_hint_expands_too)
     ph_free(&h);
 }
 
+/* Whether the n-th gradient item of a has the stops of the first gradient item of b. */
+static bool same_stops(const ph *a, int n, const ph *b)
+{
+    int i = -1;
+    for (int k = 0; k <= n; k++) {
+        i = ph_find(&a->dl, (uint32_t)(i + 1), EMBI_DI_GRADIENT);
+        if (i < 0) {
+            return false;
+        }
+    }
+    const embi_ditem *x = &a->dl.items.data[i], *y = first_gradient(b);
+    if (y == nullptr || x->aux2 != y->aux2) {
+        return false;
+    }
+    for (uint32_t k = 0; k < x->aux2; k++) {
+        const embi_dstop *p = &a->dl.stops.data[x->aux + k], *q = &b->dl.stops.data[y->aux + k];
+        if (p->offset != q->offset || p->color != q->color) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Boxes that paint one gradient rule share its stops within a build only when they would expand to the same: each box here
+ * gets the stops it gets when it is painted alone, whatever its size (px positions on a longer line, a repeating gradient
+ * that shows more periods), the opacity folded into its colors, its color (currentColor) and its font (em positions). The
+ * boxes are stacking contexts, so that they paint in the order of the page; they are painted by the paint cache, whose builds
+ * keep the stops (a list built alone does not). */
+EMB_TEST(boxes_that_share_a_gradient_get_the_stops_of_their_own_box)
+{
+    static const char *const css =
+        " body{margin:0} div,p{width:100px;margin:0;position:relative;z-index:1} div{height:50px}"
+        " .g{background-image:linear-gradient(#f00 0px,currentColor 40px,#00f 60%)}"
+        " .r{background-image:repeating-linear-gradient(#f00 0px,#0f0 20px)}"
+        " .e{background-image:linear-gradient(#f00 1em,#00f 2em)}"
+        " .tall{height:300px} .half{opacity:.5} .blue{color:#00f} .big{font-size:30px}";
+    /* the p boxes share their style, and differ in their height (the lines they hold) or in the opacity around them */
+    static const char *const boxes[] = {
+        "<div class=g></div>",
+        "<div class=\"g tall\"></div>",
+        "<div class=\"g half\"></div>",
+        "<div class=\"g blue\"></div>",
+        "<div class=r></div>",
+        "<div class=\"r tall\"></div>",
+        "<div class=e></div>",
+        "<div class=\"e big\"></div>",
+        "<p class=g>a</p>",
+        "<p class=g>a<br>b<br>c<br>d<br>e<br>f</p>",
+        "<div class=half><p class=g>a<br>b</p></div>",
+        "<p class=r>a</p>",
+        "<p class=r>a<br>b<br>c<br>d<br>e<br>f<br>g</p>",
+        "<p class=e>a</p>",
+        "<p class=e>a<br>b<br>c<br>d</p>",
+    };
+    enum { NB = sizeof boxes / sizeof boxes[0] };
+    char all[2048] = "";
+    for (int i = 0; i < NB; i++) {
+        (void)strcat(all, boxes[i]);
+    }
+    ph h = ph_make(all, css);
+    /* the list of the paint cache, whose builds keep the stops they expanded */
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cfg cfg = {nullptr, nullptr, 0xFF1A73E8u, 800.0f, 600.0f, 1.0f};
+    embi_dl_free(&h.dl);
+    embi_dl_init(&h.dl);
+    embi_paint_document_incr(c, &h.dl, h.eng, h.doc, &cfg, false);
+    for (int i = 0; i < NB; i++) {
+        ph one = ph_make(boxes[i], css);
+        if (!same_stops(&h, i, &one)) {
+            SDL_Log("  box %d: %s", i, boxes[i]);
+            EMB_CHECK(false);
+        }
+        ph_free(&one);
+    }
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* The list a build of the paint cache makes of html (its builds keep the stops they expanded) equals the one a list built alone
+ * makes (which keeps none), and it has n gradient items of n different colors (one per color input of the cross-fades). */
+static void cached_equals_alone(const char *html, const char *css, uint32_t n)
+{
+    ph h = ph_make(html, css);
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cfg cfg = {nullptr, nullptr, 0xFF1A73E8u, 800.0f, 600.0f, 1.0f};
+    embi_dl got;
+    embi_dl_init(&got);
+    embi_paint_document_incr(c, &got, h.eng, h.doc, &cfg, false);
+    EMB_CHECK(embi_dl_equal(&got, &h.dl));
+    uint32_t seen[8], ns = 0;
+    for (int at = ph_find(&got, 0, EMBI_DI_GRADIENT); at >= 0; at = ph_find(&got, (uint32_t)at + 1u, EMBI_DI_GRADIENT)) {
+        const embi_ditem *it = &got.items.data[at];
+        EMB_REQUIRE(it->aux2 >= 1 && ns < 8);
+        const uint32_t rgb = got.stops.data[it->aux].color & 0x00FFFFFFu;
+        for (uint32_t k = 0; k < ns; k++) {
+            EMB_CHECK(seen[k] != rgb);
+        }
+        seen[ns++] = rgb;
+    }
+    EMB_CHECK_EQ_INT((int)ns, (int)n);
+    embi_dl_free(&got);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* The colors of a cross-fade() are one-stop gradients made for the call: they are not kept by the build, so that the colors of
+ * one layer do not stand for those of the next one (a background of two cross-fades, a background and a mask). */
+EMB_TEST(the_colors_of_cross_fades_are_not_taken_for_one_another)
+{
+    cached_equals_alone("<div id=a></div>",
+                        " div{width:60px;height:40px}"
+                        " #a{background-image:cross-fade(#00f 50%,#f00 50%),cross-fade(#ff0 50%,#0f0 50%)}",
+                        4);
+    cached_equals_alone("<div id=a></div>",
+                        " div{width:60px;height:40px}"
+                        " #a{background-image:cross-fade(#00f 50%,#f00 50%);mask-image:cross-fade(#f0f 50%,#0f0 50%)}",
+                        4);
+}
+
 EMB_TEST_MAIN()

@@ -604,4 +604,49 @@ EMB_TEST(a_same_size_rebuild_of_a_transformed_context_keeps_the_compositor_matri
     sim_close(&s);
 }
 
+/* Rows built again together in one pass (a batch keeps the bounds of what each paints), then moved by their transitions on the
+ * compositor path: the bounds the batch kept are taken again when the rows move, so the damage of each update in place is
+ * where the rows were and are (the engine checks it against the diff of the lists, and the bounds it keeps against the
+ * items). */
+EMB_TEST(rows_built_in_one_pass_then_moved_by_the_compositor_damage_where_they_are)
+{
+    char page[4096];
+    int len = SDL_snprintf(page, sizeof page, "%s",
+                           "<style>body{margin:0} .r{position:relative;width:60px;height:12px;background:#36c;"
+                           "transform:translateX(0);transition:transform 1s linear}"
+                           " .go .r{transform:translateX(100px)} .r.g{background-image:linear-gradient(#fff,#36c)}</style>");
+    for (int i = 0; i < 12; i++) {
+        len += SDL_snprintf(page + len, sizeof page - (size_t)len, "<div class=r id=r%d>%d</div>", i, i);
+    }
+    sim s;
+    sim_open(&s, page);
+    embi_incr_set_verify(2); /* the damage and the kept bounds too */
+    const uint32_t base_fail = embi_incr_verify_failures();
+    for (int round = 0; round < 2; round++) {
+        (void)rig_js(&s.r, round == 0 ? "for (const e of document.querySelectorAll('.r')) e.classList.add('g'); true"
+                                      : "for (const e of document.querySelectorAll('.r')) e.classList.remove('g'); true");
+        uint32_t mode = 0, why = 0, rb = 0, items = 0;
+        embi_doc_paint_info_take(s.r.d, &mode, &why, &rb, &items);
+        (void)sim_frame(&s, 16);
+        embi_doc_paint_info_take(s.r.d, &mode, &why, &rb, &items);
+        EMB_CHECK_EQ_INT((int)mode, EMBI_PM_REBUILD);
+        EMB_CHECK_EQ_INT((int)rb, 12);
+        EMB_CHECK(equals_full_build(&s));
+        flip(&s, round == 0 ? "go" : "");
+        (void)sim_frame(&s, 16);
+        (void)sim_frame(&s, 16);
+        uint32_t moved = 0;
+        for (int i = 0; i < 6; i++) {
+            moved += sim_frame(&s, 50) ? 1u : 0u;
+            EMB_CHECK(equals_full_build(&s));
+        }
+        EMB_CHECK(moved >= 4u);
+        for (int i = 0; i < 24; i++) {
+            (void)sim_frame(&s, 50); /* to the end of the transitions */
+        }
+    }
+    EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - base_fail), 0);
+    sim_close(&s);
+}
+
 EMB_TEST_MAIN()
