@@ -1694,9 +1694,24 @@ static void comp_note(embi_animator *an, el_state *st, const embi_style *result)
     st->comp_mask = mask;
     st->comp_xf_on = xf_active(embi_style_value(result, EMBI_PROP_transform)) || xf_other(result);
     st->comp_op_tr = ov != nullptr && ov->kind == EMBI_V_NUMBER && ov->num < 1.0;
+    st->comp_op_grp = embi_style_opacity_anim(result);
     st->comp_ver = st->ver;
     st->comp_gen = st->base_gen;
     st->comp_ok = true;
+}
+
+static void stale_remove(embi_animator *an, el_state *st)
+{
+    if (!st->stale) {
+        return;
+    }
+    st->stale = false;
+    for (uint32_t i = an->stale.len; i > 0; i--) {
+        if (an->stale.data[i - 1] == st) {
+            an->stale.data[i - 1] = an->stale.data[--an->stale.len];
+            break;
+        }
+    }
 }
 
 /* Samples the element's effects and transitions at the frame's time without a restyle and keeps the transform and opacity
@@ -1720,12 +1735,14 @@ static bool comp_try(embi_animator *an, el_state *st)
     an->ov.n = 0;
     embi_anim_sample_effects(ar, &env, st->ceffs.data, st->ceffs.len, &st->trans, an->time, &an->ov);
     const embi_value *xf = nullptr, *op = nullptr;
-    bool ok = true;
+    bool ok = true, op_sampled = false, xf_sampled = false;
     for (uint32_t i = 0; i < an->ov.n; i++) {
         if (an->ov.e[i].prop == EMBI_PROP_transform) {
             xf = &an->ov.e[i].value;
+            xf_sampled = true;
         } else if (an->ov.e[i].prop == EMBI_PROP_opacity) {
             op = &an->ov.e[i].value;
+            op_sampled = true;
         } else {
             ok = false;
         }
@@ -1744,7 +1761,30 @@ static bool comp_try(embi_animator *an, el_state *st)
         if (op == nullptr) {
             op = embi_style_value(st->base, EMBI_PROP_opacity);
         }
-        ok = op != nullptr && op->kind == EMBI_V_NUMBER && (op->num < 1.0) == st->comp_op_tr;
+        /* A sampled opacity needs the group the slot's style has for the running animation (it stays whatever the value, 1
+         * included), and one that is not sampled any more (the transition ended: its value is the style's) keeps it. Without
+         * the group the value must not cross 1. */
+        ok = op != nullptr && op->kind == EMBI_V_NUMBER &&
+             (op_sampled ? st->comp_op_grp : st->comp_op_grp || (op->num < 1.0) == st->comp_op_tr);
+    }
+    if (ok && (st->tick_flags & EMBI_TICK_END) != 0 && st->trans.n == 0) {
+        if (xf_sampled || op_sampled) {
+            ok = false; /* another animation still runs on the element: the restyle gives its group and values */
+        } else {
+            /* Nothing overlays the element any more: its style is its base. It takes it without a cascade (the group of the
+             * running transition goes), and the frame's list follows the style change. */
+            embi_style_retain(st->base);
+            embi_style_install(an->se, st->el, st->base);
+            const embi_value *bo = embi_style_value(st->base, EMBI_PROP_opacity);
+            st->comp_op_grp = false;
+            st->comp_op_tr = bo != nullptr && bo->kind == EMBI_V_NUMBER && bo->num < 1.0;
+            stale_remove(an, st);
+            an->ov.n = 0;
+            embi_arena_reset(ar);
+            an->comp_samples++;
+            an->installed = true;
+            return true;
+        }
     }
     if (ok) {
         embi_arena_reset(&st->cvar);
@@ -1847,6 +1887,18 @@ static const embi_style *hook_apply(void *user, embi_style_engine *e, embi_eleme
 {
     embi_animator *an = user;
     el_state *st = st_find(an, el);
+    if (st != nullptr && (st->stale || st->comp_ok) && old_slot != nullptr && embi_style_anim_verifying(e, el)) {
+        /* The verifying full pass: an element sampled without a restyle is ahead of its slot in what the animations overlay
+         * (transform and opacity, and the group), and the pass would write those into the slot. The cascade is still checked:
+         * the base style the full pass computes is the one the animator holds from the element's last restyle. The slot and
+         * what the animator knows of the element stay. */
+        if (st->base != nullptr && !same_content(st->base, base)) {
+            embi_incr_verify_fail("an animated element's base style differs between the partial and the full restyle");
+        }
+        embi_style_retain(old_slot);
+        embi_style_release(e, base);
+        return old_slot;
+    }
     if (embi_arena_debug_poison_on()) {
         debug_poison_check(an, st, el, base);
     }
@@ -2010,7 +2062,11 @@ static const embi_style *hook_apply(void *user, embi_style_engine *e, embi_eleme
                 n++;
             }
             embi_style_vblock_seal(e, vb);
-            result = embi_style_overlay(e, base, oprops, ovals, n);
+            bool op_anim = false;
+            for (uint32_t i = 0; i < n; i++) {
+                op_anim = op_anim || oprops[i] == EMBI_PROP_opacity;
+            }
+            result = embi_style_overlay_flags(e, base, oprops, ovals, n, op_anim ? EMBI_OVERLAY_OPACITY_ANIM : 0u);
             embi_style_vblock_drop(e, vb);
         }
         an->ov.n = 0; /* its entries point into the scratch */
@@ -2272,10 +2328,15 @@ void embi_animator_frame(embi_animator *an, double now_ms)
             const uint32_t before = st->trans.n;
             embi_trans_events tev = {0};
             embi_trans_advance(&st->trans, an->time, &tev);
-            const bool quiet = tev.n == 0 && st->trans.n == before;
+            /* The events change nothing the element's style shows, and the end of a transition leaves the element at the value
+             * it was sampled towards: the compositor path takes that value as the last sample (comp_try, no transition left).
+             * The group a running opacity transition gave the element (stacking context, paint order) is not the style of the
+             * end state: the end installs the base style (comp_try) or restyles the element; a transform that stays what the
+             * slot has can wait. */
+            const bool ended = st->trans.n < before;
             queue_trans_events(an, st->el, &tev);
             embi_trans_events_free(&tev);
-            tick_note(an, st, quiet ? EMBI_TICK_MOVE : EMBI_TICK_MOVE | EMBI_TICK_RESTYLE);
+            tick_note(an, st, ended && st->comp_op_grp ? EMBI_TICK_MOVE | EMBI_TICK_END : EMBI_TICK_MOVE);
         }
     }
     /* the elements whose animated values move or change phase */
@@ -2315,6 +2376,8 @@ void embi_animator_frame(embi_animator *an, double now_ms)
     }
     an->quiet = false;
     an->in_frame = false;
+    any = any || an->installed;
+    an->installed = false;
     if (any && an->host.invalidate != nullptr) {
         an->host.invalidate(an->host.user);
     }

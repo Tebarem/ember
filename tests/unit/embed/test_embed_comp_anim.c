@@ -267,6 +267,10 @@ EMB_TEST(an_opacity_that_leaves_one_makes_its_group_and_the_list_stays_right)
         frame_after(v, 20);
         EMB_CHECK(list_is_full_build(v));
     }
+    /* the end of the transition leaves the group in place (the value is live); the style catches up at the next read */
+    EMB_CHECK_EQ_STR(run(v, "getComputedStyle(document.getElementById('a')).opacity"), "1");
+    frame_after(v, 5);
+    EMB_CHECK(list_is_full_build(v));
     EMB_CHECK(!has_layer(v));
     rig_close(v, g, rt);
 }
@@ -293,6 +297,7 @@ EMB_TEST(transitionend_still_fires_after_frames_without_a_restyle)
     EMB_CHECK_EQ_STR(ev, "transitionend:opacity transitionend:transform");
     EMB_CHECK_EQ_STR(run(v, "var cs = getComputedStyle(document.getElementById('a')); cs.opacity + ' ' + cs.transform"),
                      "0.5 translateX(100px)");
+    frame_after(v, 5); /* the read restyled the element: the frame paints what it gave */
     EMB_CHECK(list_is_full_build(v));
     rig_close(v, g, rt);
 }
@@ -414,6 +419,60 @@ EMB_TEST(an_animated_iframe_falls_back_to_a_restyle_and_its_content_box_follows_
     float hx = 0, hy = 0;
     EMB_CHECK(embi_frames_at(v, 10.0f + (float)tx + 50.0f, 40.0f, &hx, &hy) == kid);
     EMB_CHECK(embi_frames_at(v, 15.0f, 40.0f, &hx, &hy) == nullptr);
+    rig_close(v, g, rt);
+}
+
+EMB_TEST(a_content_attribute_handler_still_hears_a_transitionend)
+{
+    emb_runtime *rt = emb_runtime_create(nullptr);
+    EMB_REQUIRE(rt != nullptr);
+    embi_gpu *g = nullptr;
+    emb_view *v = nullptr;
+    OPEN_OR_SKIP(v, rt, g,
+                 "<style>body{margin:0} #a{position:absolute;left:10px;top:10px;width:60px;height:30px;background:#36c;"
+                 "opacity:1;transition:opacity 200ms linear} .go #a{opacity:.5}</style>"
+                 "<div id=a ontransitionend=\"window.ended = (window.ended || 0) + 1\">a</div>");
+    EMB_CHECK(strcmp(run(v, "document.body.className = 'go'; true"), "true") == 0);
+    for (int i = 0; i < 25; i++) {
+        frame_after(v, 20);
+    }
+    EMB_CHECK_EQ_STR(run(v, "String(window.ended)"), "1");
+    rig_close(v, g, rt);
+}
+
+EMB_TEST(a_restyle_of_another_element_does_not_restyle_the_sampled_ones)
+{
+    emb_runtime *rt = emb_runtime_create(nullptr);
+    EMB_REQUIRE(rt != nullptr);
+    embi_gpu *g = nullptr;
+    emb_view *v = nullptr;
+    OPEN_OR_SKIP(v, rt, g,
+                 "<style>body{margin:0} .b{position:absolute;left:10px;width:60px;height:30px;background:#36c;"
+                 "transform:translateX(0);opacity:1;transition:transform 4s linear,opacity 4s linear}"
+                 "#a{top:50px} #b{top:90px} #c{top:130px} .go .b{transform:translateX(150px);opacity:.5}"
+                 "#bar{position:absolute;left:10px;top:10px;height:12px;width:100px;background:#c33;"
+                 "animation:grow 2s linear infinite alternate} @keyframes grow{from{width:100px}to{width:280px}}</style>"
+                 "<div id=bar></div><div class=b id=a>a</div><div class=b id=b>b</div><div class=b id=c>c</div>");
+    start_transitions(v);
+    counters c0, c1;
+    counters_get(v, &c0);
+    const uint64_t samples0 = embi_animator_comp_samples(embi_doc_animator(v->doc));
+    for (int i = 0; i < 10; i++) {
+        frame_after(v, 20 + (uint32_t)i * 3u);
+        EMB_CHECK(list_is_full_build(v));
+    }
+    counters_get(v, &c1);
+    /* the bar is restyled and laid out in each frame; the three boxes move on without a restyle (they would add 30) */
+    EMB_CHECK(c1.surgery - c0.surgery >= 8);
+    EMB_CHECK(c1.restyled - c0.restyled <= 12u);
+    EMB_CHECK(embi_animator_comp_samples(embi_doc_animator(v->doc)) - samples0 >= 3u * 8u);
+    EMB_CHECK(embi_animator_stale(embi_doc_animator(v->doc)));
+    /* a read of their style brings them up to date */
+    const double tx = SDL_atof(run(v, "parseFloat(getComputedStyle(document.getElementById('b')).transform.replace('translateX(', ''))"));
+    EMB_CHECK(tx > 0.0 && tx < 150.0);
+    EMB_CHECK(!embi_animator_stale(embi_doc_animator(v->doc)));
+    frame_after(v, 5);
+    EMB_CHECK(list_is_full_build(v));
     rig_close(v, g, rt);
 }
 

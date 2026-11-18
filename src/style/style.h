@@ -316,6 +316,14 @@ typedef struct embi_style_anim_hooks {
 } embi_style_anim_hooks;
 /* Installs (or, with nullptr, removes) the hooks of the engine. The engine restyles everything on the next resolve. */
 void embi_style_set_anim_hooks(embi_style_engine *e, const embi_style_anim_hooks *h);
+/* While on, a resolve does not flush the elements the animation layer sampled without a restyle (they are restyled only when
+ * something else marks them, or at the next resolve with it off): the frame update turns it on, because what it paints and
+ * lays out reads their live values; a reader of computed styles resolves with it off. */
+void embi_style_set_keep_live(embi_style_engine *e, bool on);
+/* Inside apply: whether the restyle is the full pass of the verification (EMBER_VERIFY_INCREMENTAL), which compares every
+ * slot with the partial restyle's. An element that is ahead of its slot (sampled without a restyle) differs by design: apply
+ * leaves it alone then. */
+bool embi_style_anim_verifying(embi_style_engine *e, const embi_element *el);
 /* The animated value of prop (transform or opacity) of el when it is newer than the element's style slot, else nullptr (read
  * the style). Cheap when nothing lags. */
 const embi_value *embi_style_live_value(const embi_style_engine *e, const embi_element *el, embi_prop_id prop);
@@ -364,6 +372,16 @@ uint64_t embi_style_anim_pass(const embi_style_engine *e);
  * (below). Owned by the caller. */
 embi_style *embi_style_overlay(embi_style_engine *e, const embi_style *base, const embi_prop_id *props,
                                const embi_value *const *vals, uint32_t n);
+/* Style flags an overlay can carry (they are a part of the style's identity). EMBI_OVERLAY_OPACITY_ANIM: an animation or
+ * transition of opacity runs on the element. The element is then a stacking context with an opacity group whatever the
+ * value (CSS Positioned Layout: the element of a running opacity animation creates a stacking context), so the group does
+ * not appear or go when the sampled opacity crosses 1. */
+#define EMBI_OVERLAY_OPACITY_ANIM 1u
+embi_style *embi_style_overlay_flags(embi_style_engine *e, const embi_style *base, const embi_prop_id *props,
+                                     const embi_value *const *vals, uint32_t n, uint32_t flags);
+/* Whether s carries EMBI_OVERLAY_OPACITY_ANIM. */
+void embi_style_install(embi_style_engine *e, embi_element *el, const embi_style *owned);
+bool embi_style_opacity_anim(const embi_style *s);
 /* A reference on a style: the animation layer keeps the before-change style of an element (embi_style_release, above,
  * drops it). */
 void embi_style_retain(const embi_style *s);

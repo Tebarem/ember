@@ -436,6 +436,13 @@ EMB_TEST(text_decoration_on_an_element_with_a_child_is_built_by_context)
     run_misc(st, sizeof st / sizeof st[0]);
 }
 
+EMB_TEST(text_decoration_on_a_leaf_element_is_patched_in_place)
+{
+    /* a decoration that cannot spread to a child (the element has only text) is patched; one that can is built by context */
+    const mstep st[] = {{"x1", "d", P_PATCH}, {"x1", "d r", P_PATCH}, {"x1", "r", P_PATCH}, {"x1", "", P_PATCH}};
+    run_misc(st, sizeof st / sizeof st[0]);
+}
+
 EMB_TEST(visibility_and_several_elements_in_one_frame)
 {
     /* an element with two records (a box and its wrapped text lines) and several elements changed in a frame. Hiding #vis

@@ -1,5 +1,28 @@
 #include "dom/internal.h"
 
+#include <stdatomic.h>
+
+/* Set once an attribute named ontransition* or onanimation* exists in any document (content handlers of the CSS events). */
+static atomic_bool g_css_event_attr;
+
+bool embi_dom_css_event_attr_seen(void)
+{
+    return atomic_load_explicit(&g_css_event_attr, memory_order_relaxed);
+}
+
+void embi_dom_note_attr_name(embi_atom name)
+{
+    if (atomic_load_explicit(&g_css_event_attr, memory_order_relaxed)) {
+        return;
+    }
+    const embi_str n = embi_atom_str(name);
+    if (n.len > 12u && n.ptr[0] == 'o' && n.ptr[1] == 'n' &&
+        ((n.ptr[2] == 't' && SDL_strncmp(n.ptr + 2, "transition", 10) == 0) ||
+         (n.ptr[2] == 'a' && SDL_strncmp(n.ptr + 2, "animation", 9) == 0))) {
+        atomic_store_explicit(&g_css_event_attr, true, memory_order_relaxed);
+    }
+}
+
 /* ------------------------------------------------------------------ attribute blocks */
 
 static embi_attrs *attrs_alloc(embi_slab *s, uint32_t cap)
@@ -118,6 +141,7 @@ embi_element *embi_new_element_attrs(embi_document *doc, uint8_t ns, embi_atom l
         embi_attr *e = &a->entries[i];
         *e = (embi_attr){.name = src[i].name, .value = embi_dstr_empty()};
         has_id = has_id || src[i].name == EMBI_ATOM_id;
+        embi_dom_note_attr_name(src[i].name);
         uint32_t u = units[i];
         if (u != 0) {
             if (wides[i]) {
@@ -324,6 +348,7 @@ static void add_at(embi_element *el, uint8_t ns, embi_atom ns_uri, embi_atom pre
     at->ns_uri = ns_uri;
     at->ns = ns;
     at->value = embi_dstr_copy(el->base.doc->slab, value);
+    embi_dom_note_attr_name(local);
     update_caches(el, ns, local);
     embi_notify_attribute(el, ns, ns_uri, local, embi_dstr_empty(), false);
 }

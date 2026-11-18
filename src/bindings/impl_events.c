@@ -2076,11 +2076,28 @@ static bool signal_aborted(embi_bind_ctx *c, embi_bind_obj *sig);
 static void deps_add(embi_bind_ctx *c, embi_bind_obj *sig, uint32_t kind, embi_js_value a, embi_js_value b,
                      embi_js_value cb);
 
+/* Whether the event type starts with prefix (ASCII, lowercase). */
+static bool type_has_prefix(embi_dstr t, const char *prefix, uint32_t n)
+{
+    if (t.len < n) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (embi_dstr_unit(t, i) != (uint16_t)(unsigned char)prefix[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void embi_impl_EventTarget_addEventListener(embi_bind_ctx *c, embi_bind_obj *self, embi_dstr a0, embi_js_value a1,
                                             embi_bind_union a2)
 {
     if (embi_js_is_nullish(a1) || embi_bind_stale(self)) {
         return;
+    }
+    if (!c->css_ev_listened && (type_has_prefix(a0, "transition", 10) || type_has_prefix(a0, "animation", 9))) {
+        c->css_ev_listened = true;
     }
     bool capture, once, passive;
     embi_bind_obj *signal;

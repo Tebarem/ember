@@ -28,6 +28,8 @@ embi_attrs *embi_el_attrs_reserve(embi_element *el, uint32_t need);
 void embi_attr_value_free(const embi_attrs *a, embi_dstr v);
 /* True when the non-empty value v is stored inside the attribute block a itself. */
 bool embi_attr_value_inline(const embi_attrs *a, embi_dstr v);
+/* Notes an attribute name that is being added to an element (see embi_dom_css_event_attr_seen). */
+void embi_dom_note_attr_name(embi_atom name);
 /* Recomputes the cached id atom from the attribute block. */
 void embi_el_recompute_id(embi_element *el);
 

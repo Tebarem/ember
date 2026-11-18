@@ -91,6 +91,7 @@ struct el_state {
     uint8_t comp_mask;          /* EMBI_COMP_XF, EMBI_COMP_OP: the properties the effects and transitions animate */
     bool comp_xf_on;            /* the slot's style has a transform, translate, rotate or scale (not none) */
     bool comp_op_tr;            /* the slot's opacity is below 1 */
+    bool comp_op_grp;           /* the slot's style has the opacity-animation group (EMBI_OVERLAY_OPACITY_ANIM) */
     uint32_t comp_ver;          /* ver and base_gen when comp_ok was set */
     uint64_t comp_gen;
     EMBI_VEC(embi_anim_effect) ceffs;
@@ -105,6 +106,7 @@ struct el_state {
 #define EMBI_COMP_OP 2u
 #define EMBI_TICK_MOVE 1u       /* an animation or transition of the element moves */
 #define EMBI_TICK_RESTYLE 2u    /* something changed that the restyle must see (a phase, an event, an end) */
+#define EMBI_TICK_END 4u        /* a transition ended with the opacity group still in the slot */
 
 typedef struct an_event {
     int kind;                   /* EMBI_CEV_*, or -1 for an animation event of a (EMBI_ANN_EV_*) */
@@ -159,6 +161,7 @@ struct embi_animator {
     double frame_ms;
     bool want;
     uint32_t marked;
+    bool installed;             /* a frame's end installed a base style: the document must update */
     bool in_frame;
     /* The compositor path. tick: the elements whose animations moved in this frame step; stale: those whose live values are
      * newer than their style slot; upd: what the painter applies after a frame step that sampled. */

@@ -1784,7 +1784,9 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
         uint64_t v = 0;
         (void)embi_hashmap_get(&c->cmap, (uint64_t)(uintptr_t)upd[i].el, &v);
         const embi_pctx_rec *r = &c->rec.data[(uint32_t)v - 1u];
-        if ((r->flags & EMBI_PCF_LAYER) == 0 || !(anim_opacity(upd[i].opacity) < 1.0f)) {
+        /* the group stays at an opacity of 1 only for a running opacity animation (the style's flag), as a full build makes it */
+        if ((r->flags & EMBI_PCF_LAYER) == 0 ||
+            (!(anim_opacity(upd[i].opacity) < 1.0f) && !embi_style_opacity_anim(r->f->box->style))) {
             ok = false;
         }
     }

@@ -515,13 +515,28 @@ double embi_style_root_font_px(embi_document *doc)
     return root_font_px(doc->base.first_child);
 }
 
+/* Gives the element a style without a cascade: the one the animation layer knows is the element's (its base, once nothing
+ * overlays it). The change is recorded as a restyle's is; the children inherit nothing that differs. Takes the owned
+ * reference. */
+void embi_style_install(embi_style_engine *e, embi_element *el, const embi_style *owned)
+{
+    embi_docstate *ds = embi_style_ds_find(e, el->base.doc);
+    if (ds == nullptr || el->style == nullptr || ds->verifying) {
+        embi_style_release(e, owned);
+        return;
+    }
+    embi_style_note_change(ds, el, (const embi_style *)el->style, owned);
+    el_set_style(e, el, owned);
+    ds->dirty = true;
+}
+
 void embi_style_resolve_document(embi_style_engine *e, embi_document *doc)
 {
     embi_docstate *ds = embi_style_ds_find(e, doc);
     if (ds == nullptr) {
         return;
     }
-    if (e->anim.flush != nullptr) {
+    if (e->anim.flush != nullptr && !e->keep_live) {
         e->anim.flush(e->anim.user); /* the elements the animation layer sampled without a restyle are restyled now */
     }
     if (!ds->dirty && ds->resolved) {

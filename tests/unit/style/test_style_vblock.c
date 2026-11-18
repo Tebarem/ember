@@ -369,4 +369,35 @@ EMB_TEST(a_block_sealed_at_engine_teardown_is_freed)
     fx_free(&f); /* the held blocks go with the engine (LSan would see a leak) */
 }
 
+/* The opacity-animation flag of an overlay (EMBI_OVERLAY_OPACITY_ANIM) is a part of the style's identity, and a change of it
+ * is a stacking-context change: layout work, unless the caller redoes the flags in place. */
+EMB_TEST(an_overlay_flag_for_a_running_opacity_animation_is_identity_and_a_stacking_change)
+{
+    fx f;
+    fx_init(&f, "<div id=a></div>");
+    const embi_style *base = embi_style_get(f.eng, by_id(f.doc, "a"), EMBI_PE_NONE);
+    embi_style_vblock *b = embi_style_vblock_open(f.eng, 256);
+    const embi_value *v = value_in(embi_style_vblock_arena(b), "opacity", "1");
+    embi_style_vblock_seal(f.eng, b);
+    embi_prop_id p = prop_of("opacity");
+    embi_style *plain = embi_style_overlay(f.eng, base, &p, &v, 1);
+    embi_style *flagged = embi_style_overlay_flags(f.eng, base, &p, &v, 1, EMBI_OVERLAY_OPACITY_ANIM);
+    embi_style *flagged2 = embi_style_overlay_flags(f.eng, base, &p, &v, 1, EMBI_OVERLAY_OPACITY_ANIM);
+    embi_style_vblock_drop(f.eng, b);
+    EMB_CHECK(!embi_style_opacity_anim(plain));
+    EMB_CHECK(!embi_style_opacity_anim(base));
+    EMB_CHECK(embi_style_opacity_anim(flagged));
+    EMB_CHECK(flagged != plain);
+    EMB_CHECK(flagged == flagged2); /* interned */
+    EMB_CHECK(text_is(flagged, "opacity", "1"));
+    EMB_CHECK_EQ_INT((int)embi_style_classify(plain, flagged), (int)EMBI_SCH_LAYOUT);
+    EMB_CHECK_EQ_INT((int)embi_style_classify(flagged, plain), (int)EMBI_SCH_LAYOUT);
+    EMB_CHECK_EQ_INT((int)embi_style_classify_in_place(plain, flagged, EMBI_INPLACE_OPACITY), (int)EMBI_SCH_PAINT);
+    EMB_CHECK(!embi_style_same_content(plain, flagged));
+    embi_style_release(f.eng, flagged2);
+    embi_style_release(f.eng, flagged);
+    embi_style_release(f.eng, plain);
+    fx_free(&f);
+}
+
 EMB_TEST_MAIN()

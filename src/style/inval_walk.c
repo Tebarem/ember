@@ -182,6 +182,14 @@ static uint8_t style_diff(const embi_style *a, const embi_style *b, uint32_t in_
     }
     const embi_layout *L = embi_layout_get();
     uint8_t cls = custom_same(a, b) ? 0 : EMBI_SCH_REFRESH;
+    if (((a->flags ^ b->flags) & EMBI_STYLEF_OPACITY_ANIM) != 0) {
+        /* an opacity animation starts or ends: the element becomes a stacking context or stops being one, like opacity
+         * crossing 1 */
+        cls = (in_place & EMBI_INPLACE_OPACITY) != 0 ? (uint8_t)EMBI_SCH_PAINT : (uint8_t)EMBI_SCH_LAYOUT;
+        if (cls == EMBI_SCH_LAYOUT) {
+            return cls;
+        }
+    }
     for (uint32_t g = 0; g < L->ngroups; g++) {
         const embi_style_group *ga = a->groups[g], *gb = b->groups[g];
         if (ga == gb) {

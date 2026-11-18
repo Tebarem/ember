@@ -823,7 +823,9 @@ bool embi_bind_idle(embi_bind_ctx *c, bool anim_soon)
 
 void embi_bind_anim_css_event(embi_bind_ctx *c, struct embi_element *el, int kind, embi_str name, double elapsed)
 {
-    if (c->freed) {
+    /* Nothing can hear the event unless a listener for a transition or animation type was added, or a content attribute
+     * handler exists: the realm is not entered (and the events are not built) for nobody. */
+    if (c->freed || (!c->css_ev_listened && !embi_dom_css_event_attr_seen())) {
         return;
     }
     embi_bind_scope sc = embi_bind_enter(c);
