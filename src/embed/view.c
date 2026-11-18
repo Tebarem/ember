@@ -1188,6 +1188,9 @@ bool embi_view_update(emb_view *v)
     }
     const bool scroll_pending = v->scroll_dirty;
     v->scroll_dirty = false;
+    if (embi_gfx_moving_pending(gfx_of(v)) && !embi_view_animating(v)) {
+        v->force_full = true; /* the last draw left layers composited at fractional places: the exact picture is drawn */
+    }
     if (!v->paint_dirty && !v->force_full && !v->style_paint && !scroll_pending && !sb_dirty && v->have_prev &&
         (kids_changed || anim_kept)) {
         /* IF1: only the pictures of frames (or of animated images a frame shows) changed: the list on screen stays, and the

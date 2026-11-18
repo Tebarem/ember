@@ -52,6 +52,8 @@ typedef struct embi_layer {
     uint32_t tex_w;      /* texture size (a size class, a power of two per side) */
     uint32_t tex_h;
     bool nearest;        /* sample with nearest texels (a canvas drawn with image-rendering: pixelated) */
+    uint32_t x;          /* the content's origin in the texture (an atlas rect; 0 for a layer of its own texture) */
+    uint32_t y;
 } embi_layer;
 
 /* format is the render target format the layers are drawn with (the one the renderer uses).
@@ -77,6 +79,37 @@ void embi_layer_pool_trim_unused(embi_layer_pool *p, uint64_t now_ms, uint64_t k
 [[nodiscard]] size_t embi_layer_pool_bytes(const embi_layer_pool *p);
 /* Number of idle textures. */
 [[nodiscard]] uint32_t embi_layer_pool_idle(const embi_layer_pool *p);
+
+/* ------------------------------------------------------------------ layer atlas
+ *
+ * Small layers can share one texture, so that a frame composites them all from one texture slot (one draw), and so that
+ * the layers a frame needs are rendered in one render pass: the content of each is drawn into its own rect of a page, and
+ * the frame that does it clips each layer to its rect. A page is a texture of the pool, packed in shelves, each rect with a
+ * one px gutter on every side that stays transparent (a bilinear composite at a fractional position reads it).
+ *
+ * A rect is never reused alone: its page is given back to the pool when every rect of it has been freed (so a page comes
+ * back as a whole, and its next user clears it: embi_layer_atlas_take_clear). Pages are few and large, and the layers of
+ * one frame lie close in time, so a page empties as a group.
+ */
+typedef struct embi_layer_atlas embi_layer_atlas;
+
+/* Pages of page_w x page_h (acquired from pool: use sizes that are size classes of the pool, powers of two), at most
+ * max_pages of them at a time. */
+[[nodiscard]] embi_layer_atlas *embi_layer_atlas_create(embi_layer_pool *pool, uint32_t page_w, uint32_t page_h,
+                                                        uint32_t max_pages);
+/* Gives every page back to the pool. The rects must not be used any more. */
+void embi_layer_atlas_destroy(embi_layer_atlas *a);
+/* Reserves a w x h content rect. On success *out is the layer (the page's texture, w x h, tex_w x tex_h the page, x and y the
+ * content's origin) and *page is the page's id (1 or more) that embi_layer_atlas_free and take_clear take. False when w x h
+ * (with its gutter) does not fit a page or every page is full and none can be added. */
+[[nodiscard]] bool embi_layer_atlas_alloc(embi_layer_atlas *a, uint32_t w, uint32_t h, embi_layer *out, uint32_t *page);
+/* Frees one rect of the page. The last one gives the page's texture back to the pool. */
+void embi_layer_atlas_free(embi_layer_atlas *a, uint32_t page);
+/* True once for a page that was just acquired (its texture holds old pixels): the frame that renders into it must clear it. */
+[[nodiscard]] bool embi_layer_atlas_take_clear(embi_layer_atlas *a, uint32_t page);
+/* The pages that hold a texture, and the rects in use over all of them. */
+[[nodiscard]] uint32_t embi_layer_atlas_pages(const embi_layer_atlas *a);
+[[nodiscard]] uint32_t embi_layer_atlas_rects(const embi_layer_atlas *a);
 
 /* Draws layer into the frame. src is the part of the layer's content, in its own px (x, y, w,
  * h), and dst the rect it fills, in local CSS px, under xform and clip, as for a fill. radii

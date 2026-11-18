@@ -209,8 +209,8 @@ void embi_frame_layer_proj(embi_frame *f, const embi_layer *layer, const float s
     const embi_atlas_region img = {
         .tex = layer->tex,
         .page = 0,
-        .x = 0,
-        .y = 0,
+        .x = (uint16_t)layer->x,
+        .y = (uint16_t)layer->y,
         .w = (uint16_t)layer->w,
         .h = (uint16_t)layer->h,
         .page_w = (uint16_t)layer->tex_w,
@@ -239,12 +239,223 @@ void embi_frame_layer(embi_frame *f, const embi_layer *layer, const float src[4]
     const embi_atlas_region img = {
         .tex = layer->tex,
         .page = 0,
-        .x = 0,
-        .y = 0,
+        .x = (uint16_t)layer->x,
+        .y = (uint16_t)layer->y,
         .w = (uint16_t)layer->w,
         .h = (uint16_t)layer->h,
         .page_w = (uint16_t)layer->tex_w,
         .page_h = (uint16_t)layer->tex_h,
     };
     embi_frame_image_ex(f, dst, radii, img, uv, tint, xform, clip, layer->nearest);
+}
+
+/* ------------------------------------------------------------------ atlas */
+
+#define EMBI_LAYER_ATLAS_GUTTER 1u
+#define EMBI_LAYER_ATLAS_SHELF_STEP 4u /* shelf heights are multiples of this, so layers of similar heights share one */
+
+typedef struct embi_lat_shelf {
+    uint32_t y;
+    uint32_t h;
+    uint32_t used; /* the x where the next rect starts */
+} embi_lat_shelf;
+
+typedef struct embi_lat_page {
+    embi_layer tex; /* the page's texture (tex.tex == nullptr: no texture, the slot is free) */
+    uint32_t live;  /* rects in use */
+    bool clear;     /* just acquired: the next frame into it clears it */
+    uint32_t next_y; /* the y where a new shelf starts */
+    EMBI_VEC(embi_lat_shelf) shelves;
+} embi_lat_page;
+
+struct embi_layer_atlas {
+    embi_layer_pool *pool;
+    uint32_t page_w, page_h;
+    uint32_t max_pages;
+    EMBI_VEC(embi_lat_page) pages;
+};
+
+embi_layer_atlas *embi_layer_atlas_create(embi_layer_pool *pool, uint32_t page_w, uint32_t page_h, uint32_t max_pages)
+{
+    if (pool == nullptr || page_w <= 2u * EMBI_LAYER_ATLAS_GUTTER || page_h <= 2u * EMBI_LAYER_ATLAS_GUTTER ||
+        page_w > EMBI_LAYER_MAX_SIDE || page_h > EMBI_LAYER_MAX_SIDE || max_pages == 0) {
+        return nullptr;
+    }
+    embi_layer_atlas *a = embi_calloc(1, sizeof *a);
+    a->pool = pool;
+    a->page_w = page_w;
+    a->page_h = page_h;
+    a->max_pages = max_pages;
+    return a;
+}
+
+static void embi_lat_release_page(embi_layer_atlas *a, embi_lat_page *pg)
+{
+    embi_layer_release(a->pool, &pg->tex);
+    pg->live = 0;
+    pg->clear = false;
+    pg->next_y = 0;
+    pg->shelves.len = 0;
+}
+
+void embi_layer_atlas_destroy(embi_layer_atlas *a)
+{
+    if (a == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0; i < a->pages.len; i++) {
+        embi_lat_page *pg = &a->pages.data[i];
+        embi_lat_release_page(a, pg);
+        embi_vec_free(&pg->shelves);
+    }
+    embi_vec_free(&a->pages);
+    embi_free(a, sizeof *a);
+}
+
+/* Places a cell of cw x ch in the page: the best fitting shelf, or a new one. */
+static bool embi_lat_place(const embi_layer_atlas *a, embi_lat_page *pg, uint32_t cw, uint32_t ch, uint32_t *x,
+                           uint32_t *y)
+{
+    uint32_t best = UINT32_MAX, waste = UINT32_MAX;
+    for (uint32_t i = 0; i < pg->shelves.len; i++) {
+        const embi_lat_shelf *sh = &pg->shelves.data[i];
+        if (sh->h >= ch && sh->used + cw <= a->page_w && sh->h - ch < waste) {
+            best = i;
+            waste = sh->h - ch;
+        }
+    }
+    /* A shelf much taller than the cell is only used when no new shelf fits. */
+    const uint32_t sh_h = (ch + EMBI_LAYER_ATLAS_SHELF_STEP - 1u) / EMBI_LAYER_ATLAS_SHELF_STEP * EMBI_LAYER_ATLAS_SHELF_STEP;
+    if (best == UINT32_MAX || waste > ch / 2u + EMBI_LAYER_ATLAS_SHELF_STEP) {
+        if (cw <= a->page_w && pg->next_y + sh_h <= a->page_h) {
+            const embi_lat_shelf sh = {.y = pg->next_y, .h = sh_h, .used = cw};
+            embi_vec_push(&pg->shelves, sh);
+            *x = 0;
+            *y = pg->next_y;
+            pg->next_y += sh_h;
+            return true;
+        }
+    }
+    if (best == UINT32_MAX) {
+        return false;
+    }
+    embi_lat_shelf *sh = &pg->shelves.data[best];
+    *x = sh->used;
+    *y = sh->y;
+    sh->used += cw;
+    return true;
+}
+
+static void embi_lat_fill(const embi_lat_page *pg, uint32_t x, uint32_t y, uint32_t w, uint32_t h, embi_layer *out)
+{
+    *out = pg->tex;
+    out->w = w;
+    out->h = h;
+    out->x = x + EMBI_LAYER_ATLAS_GUTTER;
+    out->y = y + EMBI_LAYER_ATLAS_GUTTER;
+}
+
+bool embi_layer_atlas_alloc(embi_layer_atlas *a, uint32_t w, uint32_t h, embi_layer *out, uint32_t *page)
+{
+    if (out != nullptr) {
+        *out = (embi_layer){0};
+    }
+    if (a == nullptr || out == nullptr || page == nullptr || w == 0 || h == 0) {
+        return false;
+    }
+    const uint32_t g2 = 2u * EMBI_LAYER_ATLAS_GUTTER;
+    if (w > a->page_w - g2 || h > a->page_h - g2) {
+        return false;
+    }
+    const uint32_t cw = w + g2, ch = h + g2;
+    uint32_t x = 0, y = 0;
+    for (uint32_t i = 0; i < a->pages.len; i++) {
+        embi_lat_page *pg = &a->pages.data[i];
+        if (pg->tex.tex != nullptr && embi_lat_place(a, pg, cw, ch, &x, &y)) {
+            pg->live++;
+            embi_lat_fill(pg, x, y, w, h, out);
+            *page = i + 1u;
+            return true;
+        }
+    }
+    /* A page of its own: a free slot first, then a new one, up to the limit. */
+    uint32_t slot = UINT32_MAX, used = 0;
+    for (uint32_t i = 0; i < a->pages.len; i++) {
+        if (a->pages.data[i].tex.tex == nullptr) {
+            if (slot == UINT32_MAX) {
+                slot = i;
+            }
+        } else {
+            used++;
+        }
+    }
+    if (used >= a->max_pages) {
+        return false;
+    }
+    embi_layer t;
+    if (!embi_layer_acquire(a->pool, a->page_w, a->page_h, &t)) {
+        return false;
+    }
+    if (slot == UINT32_MAX) {
+        const embi_lat_page np = {0};
+        embi_vec_push(&a->pages, np);
+        slot = a->pages.len - 1u;
+    }
+    embi_lat_page *pg = &a->pages.data[slot];
+    pg->tex = t;
+    pg->live = 0;
+    pg->clear = true;
+    pg->next_y = 0;
+    pg->shelves.len = 0;
+    if (!embi_lat_place(a, pg, cw, ch, &x, &y)) {
+        embi_lat_release_page(a, pg);
+        return false;
+    }
+    pg->live = 1;
+    embi_lat_fill(pg, x, y, w, h, out);
+    *page = slot + 1u;
+    return true;
+}
+
+void embi_layer_atlas_free(embi_layer_atlas *a, uint32_t page)
+{
+    if (a == nullptr || page == 0 || page > a->pages.len) {
+        return;
+    }
+    embi_lat_page *pg = &a->pages.data[page - 1u];
+    if (pg->tex.tex == nullptr || pg->live == 0) {
+        return;
+    }
+    if (--pg->live == 0) {
+        embi_lat_release_page(a, pg);
+    }
+}
+
+bool embi_layer_atlas_take_clear(embi_layer_atlas *a, uint32_t page)
+{
+    if (a == nullptr || page == 0 || page > a->pages.len) {
+        return false;
+    }
+    embi_lat_page *pg = &a->pages.data[page - 1u];
+    const bool c = pg->clear && pg->tex.tex != nullptr;
+    pg->clear = false;
+    return c;
+}
+
+uint32_t embi_layer_atlas_pages(const embi_layer_atlas *a)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; a != nullptr && i < a->pages.len; i++) {
+        n += a->pages.data[i].tex.tex != nullptr ? 1u : 0u;
+    }
+    return n;
+}
+
+uint32_t embi_layer_atlas_rects(const embi_layer_atlas *a)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; a != nullptr && i < a->pages.len; i++) {
+        n += a->pages.data[i].live;
+    }
+    return n;
 }

@@ -47,7 +47,7 @@ static uint64_t group_hash(const gl *g, uint32_t b, float pad, uint64_t extra, u
     float bb[4];
     uint32_t fl = 0;
     EMB_CHECK(embi_layer_group_bounds(&g->dl, b + 1, g->dl.items.data[b].aux, pad, bb, &fl));
-    embi_group_key k = {bb[0], bb[1], pad, 1.0f, extra, ik, user};
+    embi_group_key k = {bb[0], bb[1], pad, 1.0f, extra, ik, user, false};
     return embi_layer_group_hash(&g->dl, b + 1, g->dl.items.data[b].aux, &k);
 }
 
@@ -337,6 +337,227 @@ EMB_TEST(clear_gives_every_texture_back)
     EMB_CHECK_EQ_INT((int)dr.n, 3);
     EMB_CHECK_EQ_INT((int)c.ents.len, 0);
     EMB_CHECK_EQ_INT((int)c.bytes, 0);
+    embi_layer_cache_free(&c);
+}
+
+/* A group under a translate-only transform, the way the paint snaps it during an animation: the box is placed at whole device
+ * px and the remainder stays in the translation, so the two halves of the position differ in every frame while their sum is
+ * the same, and the size of the box carries float noise. */
+static uint32_t snapped_group(gl *g, float tx, float rect_x, float w_noise, const float cr[4], uint32_t *xf_out)
+{
+    const float m[6] = {1, 0, 0, 1, tx, 0};
+    uint32_t xf = embi_pb_xform(&g->p, m);
+    const float rad[4] = {0, 0, 0, 0};
+    uint32_t clip = embi_pb_clip(&g->p, cr, rad, 0, 0);
+    uint32_t b = embi_pb_fx_begin(&g->p, 0, 0, 0.5f, 0, 0);
+    float r1[4] = {rect_x, 30, 20 + w_noise, 20};
+    float r2[4] = {rect_x + 10, 40, 20 + w_noise, 20};
+    EMB_CHECK(embi_pb_fill(&g->p, r1, rad, PH_RED, xf, clip));
+    EMB_CHECK(embi_pb_fill(&g->p, r2, rad, PH_BLUE, xf, clip));
+    embi_pb_fx_end(&g->p, b);
+    *xf_out = xf;
+    return b;
+}
+
+static uint64_t hash_of(const gl *g, uint32_t b, bool moving, bool cut)
+{
+    float bb[4];
+    EMB_CHECK(embi_layer_group_bounds_ex(&g->dl, b + 1, g->dl.items.data[b].aux, 1.0f, cut, bb, nullptr));
+    embi_group_key k = {bb[0], bb[1], 1.0f, 1.0f, 0, nullptr, nullptr, moving};
+    return embi_layer_group_hash(&g->dl, b + 1, g->dl.items.data[b].aux, &k);
+}
+
+EMB_TEST(a_moving_hash_is_the_same_for_every_frame_of_a_translation)
+{
+    gl a, b, c;
+    gl_init(&a);
+    gl_init(&b);
+    gl_init(&c);
+    const float view[4] = {0, 0, 400, 400};
+    uint32_t xa, xb, xc;
+    uint32_t ia = snapped_group(&a, 3.644f, 0.356f, 0.0f, view, &xa);
+    uint32_t ib = snapped_group(&b, 7.102f, -0.102f, 0.000002f, view, &xb); /* another frame: same sum, size noise */
+    uint32_t ic = snapped_group(&c, 10.414f, -0.414f, -0.000002f, view, &xc);
+    /* The exact hash tells them apart (the sub-pixel positions are different pictures), the moving one does not. */
+    EMB_CHECK(hash_of(&a, ia, false, true) != hash_of(&b, ib, false, true));
+    EMB_CHECK(hash_of(&a, ia, true, false) == hash_of(&b, ib, true, false));
+    EMB_CHECK(hash_of(&a, ia, true, false) == hash_of(&c, ic, true, false));
+    gl_free(&a);
+    gl_free(&b);
+    gl_free(&c);
+}
+
+EMB_TEST(a_moving_hash_leaves_out_the_clip_and_a_changed_box_still_changes_it)
+{
+    gl a, b, c;
+    gl_init(&a);
+    gl_init(&b);
+    gl_init(&c);
+    const float wide[4] = {0, 0, 400, 400};
+    const float narrow[4] = {0, 0, 40, 400}; /* cuts the group */
+    uint32_t xa, xb, xc;
+    uint32_t ia = snapped_group(&a, 5.0f, 20.0f, 0.0f, wide, &xa);
+    uint32_t ib = snapped_group(&b, 5.0f, 20.0f, 0.0f, narrow, &xb);
+    uint32_t ic = snapped_group(&c, 5.0f, 20.0f, 3.0f, wide, &xc); /* a wider box: another picture */
+    EMB_CHECK(hash_of(&a, ia, false, true) != hash_of(&b, ib, false, true));
+    EMB_CHECK(hash_of(&a, ia, true, false) == hash_of(&b, ib, true, false));
+    EMB_CHECK(hash_of(&a, ia, true, false) != hash_of(&c, ic, true, false));
+    /* The bounds without the cut hold the whole group; with it, only what the clip leaves. */
+    float cut[4], whole[4];
+    EMB_CHECK(embi_layer_group_bounds_ex(&b.dl, ib + 1, b.dl.items.data[ib].aux, 1.0f, true, cut, nullptr));
+    EMB_CHECK(embi_layer_group_bounds_ex(&b.dl, ib + 1, b.dl.items.data[ib].aux, 1.0f, false, whole, nullptr));
+    EMB_CHECK(cut[2] <= 40.0f && whole[2] > 40.0f);
+    gl_free(&a);
+    gl_free(&b);
+    gl_free(&c);
+}
+
+/* A group of two overlapping fills, each under a transform that translates by its own amount (a card that slides with a child
+ * that has its own translation). Returns the index of its LAYER_BEGIN. */
+static uint32_t two_translations(gl *g, float tx1, float tx2)
+{
+    const float m1[6] = {1, 0, 0, 1, tx1, 0}, m2[6] = {1, 0, 0, 1, tx2, 0};
+    uint32_t x1 = embi_pb_xform(&g->p, m1), x2 = embi_pb_xform(&g->p, m2);
+    uint32_t b = embi_pb_fx_begin(&g->p, 0, 0, 0.5f, 0, 0);
+    fill(g, 30, 30, 20, 20, PH_RED, x1, 0);
+    fill(g, 40, 40, 20, 20, PH_BLUE, x2, 0);
+    embi_pb_fx_end(&g->p, b);
+    return b;
+}
+
+EMB_TEST(a_moving_hash_keeps_the_translation_of_one_item_relative_to_another)
+{
+    gl a, b, c, d;
+    gl_init(&a);
+    gl_init(&b);
+    gl_init(&c);
+    gl_init(&d);
+    uint32_t ia = two_translations(&a, 5.0f, 8.0f);
+    uint32_t ib = two_translations(&b, 9.3f, 12.3f);  /* the whole group moved by 4.3: the same picture */
+    uint32_t ic = two_translations(&c, 9.3f, 16.3f);  /* the second item moved by 4 more: another picture */
+    uint32_t id = two_translations(&d, 9.3f, 12.31f); /* by a hundredth of a px: the same within the precision */
+    EMB_CHECK(hash_of(&a, ia, true, false) == hash_of(&b, ib, true, false));
+    EMB_CHECK(hash_of(&a, ia, true, false) != hash_of(&c, ic, true, false));
+    EMB_CHECK(hash_of(&a, ia, true, false) == hash_of(&d, id, true, false));
+    gl_free(&a);
+    gl_free(&b);
+    gl_free(&c);
+    gl_free(&d);
+}
+
+/* A group of a translated item and an item in canvas space (no transform): the second one is the group's origin. */
+static uint32_t translated_and_fixed(gl *g, float tx)
+{
+    const float m[6] = {1, 0, 0, 1, tx, 0};
+    uint32_t xf = embi_pb_xform(&g->p, m);
+    uint32_t b = embi_pb_fx_begin(&g->p, 0, 0, 0.5f, 0, 0);
+    fill(g, 30, 30, 20, 20, PH_RED, xf, 0);
+    fill(g, 10, 10, 20, 20, PH_BLUE, 0, 0);
+    embi_pb_fx_end(&g->p, b);
+    return b;
+}
+
+EMB_TEST(a_moving_hash_sees_an_item_that_moves_while_one_in_canvas_space_stays)
+{
+    gl a, b;
+    gl_init(&a);
+    gl_init(&b);
+    uint32_t ia = translated_and_fixed(&a, 5.0f);
+    uint32_t ib = translated_and_fixed(&b, 9.0f); /* the origin (the fixed item) did not move: the picture is another */
+    EMB_CHECK(hash_of(&a, ia, true, false) != hash_of(&b, ib, true, false));
+    gl_free(&a);
+    gl_free(&b);
+}
+
+typedef struct rect_drop {
+    uint32_t page, n;
+    uint32_t ax, ay;
+} rect_drop;
+
+static void on_rect_drop(void *user, const embi_lc_ent *e)
+{
+    rect_drop *r = user;
+    r->page = e->page;
+    r->ax = e->ax;
+    r->ay = e->ay;
+    r->n++;
+}
+
+EMB_TEST(an_atlas_rect_costs_its_own_size_and_the_drop_names_the_page)
+{
+    embi_layer_cache c;
+    rect_drop rd;
+    memset(&rd, 0, sizeof rd);
+    embi_layer_cache_init(&c, 1u << 20);
+    embi_layer_cache_set_drop(&c, on_rect_drop, &rd);
+    embi_layer_cache_begin(&c);
+    EMB_CHECK(embi_layer_cache_touch(&c, 1, 30, 20, 1));
+    embi_layer_cache_bind_rect(&c, 1, 0x500, 2, 5, 7, 2048, 1024);
+    EMB_CHECK_EQ_INT((int)c.bytes, 30 * 20 * 4); /* not the 2048 x 1024 page */
+    const embi_lc_ent *e = embi_layer_cache_find(&c, 1);
+    EMB_REQUIRE(e != nullptr);
+    EMB_CHECK(e->page == 2 && e->ax == 5 && e->ay == 7 && e->handle == 0x500);
+    /* A size change gives the rect back and leaves the entry unbound. */
+    EMB_CHECK(embi_layer_cache_touch(&c, 1, 31, 20, 1));
+    EMB_CHECK_EQ_INT((int)rd.n, 1);
+    EMB_CHECK(rd.page == 2 && rd.ax == 5 && rd.ay == 7);
+    e = embi_layer_cache_find(&c, 1);
+    EMB_REQUIRE(e != nullptr);
+    EMB_CHECK(e->page == 0 && e->handle == 0);
+    embi_layer_cache_bind_rect(&c, 1, 0x501, 3, 1, 1, 2048, 1024);
+    embi_layer_cache_free(&c);
+    EMB_CHECK_EQ_INT((int)rd.n, 2);
+    EMB_CHECK(rd.page == 3);
+}
+
+EMB_TEST(a_page_is_emptied_of_the_entries_a_frame_does_not_use)
+{
+    embi_layer_cache c;
+    rect_drop rd;
+    memset(&rd, 0, sizeof rd);
+    embi_layer_cache_init(&c, 1u << 20);
+    embi_layer_cache_set_drop(&c, on_rect_drop, &rd);
+    embi_layer_cache_begin(&c);
+    for (uint64_t k = 1; k <= 4; k++) {
+        EMB_CHECK(embi_layer_cache_touch(&c, k, 30, 20, k));
+        embi_layer_cache_bind_rect(&c, k, 0x500 + k, k <= 3 ? 1 : 2, (uint32_t)k, 1, 2048, 512);
+    }
+    embi_layer_cache_end(&c);
+    embi_layer_cache_begin(&c);
+    (void)embi_layer_cache_touch(&c, 3, 30, 20, 3); /* page 1 is used by this frame again */
+    uint32_t live[3], busy[3];
+    embi_layer_cache_page_use(&c, 3, live, busy);
+    EMB_CHECK(live[0] == 3 && busy[0] == 1);
+    EMB_CHECK(live[1] == 1 && busy[1] == 0);
+    EMB_CHECK(live[2] == 0 && busy[2] == 0);
+    /* The entries of page 1 that are not in use go, the one in use stays; page 2's single entry goes. */
+    EMB_CHECK_EQ_INT((int)embi_layer_cache_drop_page(&c, 1), 2);
+    EMB_CHECK(embi_layer_cache_find(&c, 3) != nullptr && embi_layer_cache_find(&c, 1) == nullptr);
+    EMB_CHECK_EQ_INT((int)embi_layer_cache_drop_page(&c, 2), 1);
+    EMB_CHECK_EQ_INT((int)rd.n, 3);
+    EMB_CHECK_EQ_INT((int)c.bytes, 30 * 20 * 4);
+    embi_layer_cache_free(&c);
+}
+
+EMB_TEST(an_entry_that_was_never_rendered_is_dropped_by_its_key_even_in_use)
+{
+    embi_layer_cache c;
+    rect_drop rd;
+    memset(&rd, 0, sizeof rd);
+    embi_layer_cache_init(&c, 1u << 20);
+    embi_layer_cache_set_drop(&c, on_rect_drop, &rd);
+    embi_layer_cache_begin(&c);
+    EMB_CHECK(embi_layer_cache_touch(&c, 1, 30, 20, 1));
+    embi_layer_cache_bind_rect(&c, 1, 0x500, 1, 4, 4, 2048, 512);
+    EMB_CHECK(embi_layer_cache_touch(&c, 2, 30, 20, 2));
+    embi_layer_cache_bind_rect(&c, 2, 0x500, 1, 40, 4, 2048, 512);
+    /* Both are used in this frame; the first one's frame did not begin, so it goes, and its rect with it. */
+    EMB_CHECK(embi_layer_cache_drop_key(&c, 1));
+    EMB_CHECK(!embi_layer_cache_drop_key(&c, 1));
+    EMB_CHECK(embi_layer_cache_find(&c, 1) == nullptr && embi_layer_cache_find(&c, 2) != nullptr);
+    EMB_CHECK_EQ_INT((int)rd.n, 1);
+    EMB_CHECK(rd.page == 1 && rd.ax == 4);
+    EMB_CHECK_EQ_INT((int)c.bytes, 30 * 20 * 4);
     embi_layer_cache_free(&c);
 }
 
