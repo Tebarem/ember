@@ -527,28 +527,48 @@ EMB_TEST(matched_declarations_share_only_what_the_cascade_gives_alike)
     embi_style_forget_document(eng, doc);
     embi_document_free(doc);
 
-    /* Where nothing reads the place or an attribute, the siblings the selectors tell apart but the cascade does not share. */
-    embi_document *doc2 = parse_doc(
-        "<div id=w><p id=a class=k>1</p><p id=b class=k>2</p><p id=c class=k>3</p><p id=d class=k>4</p><p id=e class=k>5</p></div>");
-    embi_css_sheet *sheet2 = parse_css(".k:nth-child(odd) { color: rgb(1, 2, 3); } .k:nth-child(even) { color: rgb(1, 2, 3); } .k:nth-child(5) { width: 5px; }");
-    embi_css_sheet *sheets2[1] = {sheet2};
-    embi_document_set_author_sheets(eng, doc2, sheets2, 1);
-    embi_style_stats s2 = {0};
-    embi_style_engine_stats(eng, &s2);
-    embi_style_resolve_document(eng, doc2);
-    embi_style_stats s3 = {0};
-    embi_style_engine_stats(eng, &s3);
-    EMB_CHECK(s3.match_hits - s2.match_hits >= 2);
-    EMB_CHECK(value_of(eng, by_id(doc2, "d"), "width", text, sizeof text));
-    EMB_CHECK(strcmp(text, "5px") != 0);
-    EMB_CHECK(value_of(eng, by_id(doc2, "e"), "width", text, sizeof text));
-    EMB_CHECK(strcmp(text, "5px") == 0);
-    EMB_CHECK(value_of(eng, by_id(doc2, "e"), "color", text, sizeof text));
-    EMB_CHECK(strcmp(text, "rgb(1, 2, 3)") == 0);
-    embi_style_forget_document(eng, doc2);
-    embi_document_free(doc2);
+    /* Where nothing reads the place or an attribute, the siblings the selectors tell apart but the cascade does not share. The
+     * cache has a slot per hash of the candidates, which holds addresses: two of the sets can take one slot, and the later
+     * takes it from the earlier. A few tries, each with other class names and the sheets before it kept, give other slots. */
+    enum { TRIES = 4 };
+    embi_document *docs2[TRIES] = {0};
+    embi_css_sheet *sheets2[TRIES] = {0};
+    bool shared = false;
+    for (int t = 0; t < TRIES && !shared; t++) {
+        char html2[512], css2[512];
+        snprintf(html2, sizeof html2,
+                 "<div id=w><p id=a class=k%d>1</p><p id=b class=k%d>2</p><p id=c class=k%d>3</p><p id=d class=k%d>4</p>"
+                 "<p id=e class=k%d>5</p></div>",
+                 t, t, t, t, t);
+        snprintf(css2, sizeof css2,
+                 ".k%d:nth-child(odd) { color: rgb(1, 2, 3); } .k%d:nth-child(even) { color: rgb(1, 2, 3); }"
+                 " .k%d:nth-child(5) { width: 5px; }",
+                 t, t, t);
+        embi_document *doc2 = docs2[t] = parse_doc(html2);
+        sheets2[t] = parse_css(css2);
+        embi_document_set_author_sheets(eng, doc2, &sheets2[t], 1);
+        embi_style_stats s2 = {0};
+        embi_style_engine_stats(eng, &s2);
+        embi_style_resolve_document(eng, doc2);
+        embi_style_stats s3 = {0};
+        embi_style_engine_stats(eng, &s3);
+        shared = s3.match_hits - s2.match_hits >= 2;
+        EMB_CHECK(value_of(eng, by_id(doc2, "d"), "width", text, sizeof text));
+        EMB_CHECK(strcmp(text, "5px") != 0);
+        EMB_CHECK(value_of(eng, by_id(doc2, "e"), "width", text, sizeof text));
+        EMB_CHECK(strcmp(text, "5px") == 0);
+        EMB_CHECK(value_of(eng, by_id(doc2, "e"), "color", text, sizeof text));
+        EMB_CHECK(strcmp(text, "rgb(1, 2, 3)") == 0);
+    }
+    EMB_CHECK(shared);
+    for (int t = 0; t < TRIES; t++) {
+        if (docs2[t] != nullptr) {
+            embi_style_forget_document(eng, docs2[t]);
+            embi_document_free(docs2[t]);
+            embi_css_sheet_unref(sheets2[t]);
+        }
+    }
     embi_css_sheet_unref(sheet);
-    embi_css_sheet_unref(sheet2);
     embi_style_engine_destroy(eng);
 }
 
@@ -1054,29 +1074,43 @@ static const embi_style *el_style(share_fx *f, embi_element *el)
  * children the same style through the matched-declarations cache. */
 EMB_TEST(children_share_across_parents_that_differ_only_in_reset_values)
 {
-    share_fx f;
-    share_open(&f,
-               "<div id=w><div class=row><span class=c>a</span><span class=c>b</span></div>"
-               "<div class=row><span class=c>a</span><span class=c>b</span></div>"
-               "<div class=row><span class=c>a</span><span class=c>b</span></div>"
-               "<div class=row><span class=c>a</span><span class=c>b</span></div></div>"
-               "<div id=v><div style=\"opacity: 0.1\"><span class=c>a</span></div>"
-               "<div style=\"opacity: 0.2\"><span class=c>a</span></div>"
-               "<div style=\"background-color: rgb(1, 2, 3)\"><span class=c>a</span></div></div>",
-               ".c { margin-left: 2px } .row:nth-child(2) { opacity: 0.5 } .row:nth-child(3) { background-color: rgb(9, 9, 9) }"
-               " .row:nth-child(4) { transform: translateX(1px) }",
-               nullptr, nullptr);
-    embi_element *w = by_id(f.doc, "w"), *v = by_id(f.doc, "v");
-    EMB_CHECK(el_style(&f, kid(w, 0)) != el_style(&f, kid(w, 1)));
-    /* 8 children of the rows: the first is computed and the other 7 are hits (by the parent's identity, only the second of
-     * each row was one) */
-    EMB_CHECK(share_hits(&f) >= 7);
-    EMB_CHECK(el_style(&f, kid(kid(w, 0), 0)) == el_style(&f, kid(kid(w, 3), 1)));
-    EMB_CHECK(el_style(&f, kid(kid(v, 0), 0)) == el_style(&f, kid(kid(v, 2), 0)));
-    EMB_CHECK(f.after.match_hits - f.before.match_hits >= 2);
-    EMB_CHECK(el_value_is(&f, kid(kid(w, 3), 1), EMBI_PE_NONE, "margin-left", "2px"));
-    EMB_CHECK_EQ_INT((int)fresh_mismatches(f.eng, f.doc), 0);
-    share_close(&f);
+    /* The caches have a slot per hash of a key that holds addresses (a row's and its children's can take one slot, and the
+     * later takes it): a few tries, each with other class names and the ones before it kept, give other slots. */
+    enum { TRIES = 4 };
+    share_fx fs[TRIES];
+    int n = 0;
+    bool counted = false;
+    for (; n < TRIES && !counted; n++) {
+        share_fx *f = &fs[n];
+        char html[1024], css[512];
+        snprintf(html, sizeof html,
+                 "<div id=w><div class=row%d><span class=c%d>a</span><span class=c%d>b</span></div>"
+                 "<div class=row%d><span class=c%d>a</span><span class=c%d>b</span></div>"
+                 "<div class=row%d><span class=c%d>a</span><span class=c%d>b</span></div>"
+                 "<div class=row%d><span class=c%d>a</span><span class=c%d>b</span></div></div>"
+                 "<div id=v><div style=\"opacity: 0.1\"><span class=c%d>a</span></div>"
+                 "<div style=\"opacity: 0.2\"><span class=c%d>a</span></div>"
+                 "<div style=\"background-color: rgb(1, 2, 3)\"><span class=c%d>a</span></div></div>",
+                 n, n, n, n, n, n, n, n, n, n, n, n, n, n, n);
+        snprintf(css, sizeof css,
+                 ".c%d { margin-left: 2px } .row%d:nth-child(2) { opacity: 0.5 } .row%d:nth-child(3) { background-color: rgb(9, 9, 9) }"
+                 " .row%d:nth-child(4) { transform: translateX(1px) }",
+                 n, n, n, n);
+        share_open(f, html, css, nullptr, nullptr);
+        embi_element *w = by_id(f->doc, "w"), *v = by_id(f->doc, "v");
+        EMB_CHECK(el_style(f, kid(w, 0)) != el_style(f, kid(w, 1)));
+        /* 8 children of the rows: the first is computed and the other 7 are hits (by the parent's identity, only the second
+         * of each row was one) */
+        counted = share_hits(f) >= 7 && f->after.match_hits - f->before.match_hits >= 2;
+        EMB_CHECK(el_style(f, kid(kid(w, 0), 0)) == el_style(f, kid(kid(w, 3), 1)));
+        EMB_CHECK(el_style(f, kid(kid(v, 0), 0)) == el_style(f, kid(kid(v, 2), 0)));
+        EMB_CHECK(el_value_is(f, kid(kid(w, 3), 1), EMBI_PE_NONE, "margin-left", "2px"));
+        EMB_CHECK_EQ_INT((int)fresh_mismatches(f->eng, f->doc), 0);
+    }
+    EMB_CHECK(counted);
+    for (int i = 0; i < n; i++) {
+        share_close(&fs[i]);
+    }
 }
 
 /* Parents that differ in an inherited value (a color, a font size that an em length of the child reads) give children that

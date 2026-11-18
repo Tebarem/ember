@@ -136,6 +136,7 @@ struct embi_paint_cache {
                            * an element whose context came or went) */
     embi_hashmap rs_stk;  /* restack_build: the elements whose contexts came or went (element -> 1) */
     bool dmg_unknown;     /* the last call built the list and cannot tell its damage: the caller compares the lists */
+    bool rigid0;          /* the master depended on the scroll offsets when the call began (scroll_rigid) */
     embi_dl old;          /* rebuild_whole: the master it builds over, kept until the contexts built again are compared */
 };
 
@@ -806,6 +807,19 @@ static bool replace_in_place(embi_paint_cache *c, embi_dl *s, const tlens *sv, c
     return same;
 }
 
+/* Whether the parent element of the context's box has a perspective: the walk that paints the parent applies it to the
+ * transform of the context (paint.c, parent_perspective), and a context painted again on its own would not have it. */
+static bool under_perspective(const embi_frag *f)
+{
+    const embi_element *par = f != nullptr && f->box != nullptr ? embi_lay_parent_el(f->box) : nullptr;
+    const embi_style *ps = par != nullptr ? (const embi_style *)par->style : nullptr;
+    if (ps == nullptr) {
+        return false;
+    }
+    const embi_value *v = embi_style_value(ps, EMBI_PROP_perspective);
+    return v != nullptr && v->kind != EMBI_V_NONE && !(v->kind == EMBI_V_KEYWORD && v->kw == EMBI_KW_none);
+}
+
 /* Builds context ci again and replaces its range. False (the master is then useless: the caller builds it again) when
  * the context cannot be replaced in place. *changed is false when the context came out as it was. */
 static bool rebuild_ctx(embi_paint_cache *c, const embi_layout_engine *e, const embi_document *doc, const embi_paint_cfg *cfg,
@@ -814,6 +828,9 @@ static bool rebuild_ctx(embi_paint_cache *c, const embi_layout_engine *e, const 
     *changed = true;
     embi_dl *m = &c->master;
     embi_pctx_rec r = c->rec.data[ci];
+    if (under_perspective(r.f)) {
+        return false; /* the list is built again, with the perspective */
+    }
     uint32_t sub_end = r.sub_end;
     uint32_t i0 = m->ctxs.data[ci].first, i1 = m->ctxs.data[ci].end;
 
@@ -1701,6 +1718,18 @@ enum { SPLICE_MAX = 8 };
 static bool full_build(embi_paint_cache *c, const embi_layout_engine *e, const embi_document *doc, const embi_paint_cfg *cfg,
                        uint64_t serial);
 
+/* Whether the damage of the change the call made to the master can be told from the bounds of its items. Not when the list
+ * has filter groups or backdrops (a blur spreads beyond its items, a backdrop reads what is under it) or 3D planes (their
+ * items are in the planes' own space): the full diff of the lists redraws the whole view for them, and so must the damage the
+ * cache gives. The comparison of contexts by their items does not compare the filter, plane and clip path tables either. Nor
+ * when the change made a part that depends on the scroll offsets (a list that had one before keeps its damage: what it
+ * paints is at the offsets now, as the diff sees it). */
+static bool damage_from_items(const embi_paint_cache *c)
+{
+    const embi_dl *m = &c->master;
+    return m->fx_items == 0 && m->planes.len == 0 && (!m->scroll_rigid || c->rigid0);
+}
+
 /* Whether context a of list x and context b of list y paint the same: the same items, naming the same entries. */
 static bool ctx_same(const embi_dl *x, uint32_t a, const embi_dl *y, uint32_t b)
 {
@@ -1768,6 +1797,9 @@ static bool rebuild_whole(embi_paint_cache *c, const embi_layout_engine *e, cons
     c->old = prev;
     if (!built) {
         return false;
+    }
+    if (!damage_from_items(c)) {
+        c->dmg_unknown = true; /* the caller compares the lists */
     }
     c->whole = true;
     return true;
@@ -1846,6 +1878,9 @@ static bool rebuild_dirty(embi_paint_cache *c, const embi_layout_engine *e, cons
                 }
             }
         }
+    }
+    if (ok && !damage_from_items(c)) {
+        c->dmg_unknown = true; /* a rebuilt context made filters, planes or a dependence on the offsets: the caller compares */
     }
     return ok;
 }
@@ -2709,8 +2744,15 @@ static bool restack_build(embi_paint_cache *c, const embi_layout_engine *e, cons
             }
             c->dmg_unknown = true; /* the list is built: its damage is the diff's */
         }
-        if (pass == 0 && !full_build(c, e, doc, cfg, serial)) {
-            return false;
+        if (pass == 0) {
+            if (!full_build(c, e, doc, cfg, serial)) {
+                return false;
+            }
+            if (!damage_from_items(c)) {
+                /* the change made filters, planes or a dependence on the offsets: the list is built, its damage is the diff's */
+                c->dmg_unknown = true;
+                break;
+            }
         }
     }
     c->whole = true;
@@ -2735,6 +2777,7 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
     c->last_patch_items = 0;
     c->whole = false;
     c->dmg_unknown = false;
+    c->rigid0 = c->master.scroll_rigid;
     const bool same = c->valid && c->doc == doc && c->serial == serial && cfg_same(c, cfg) &&
                       c->run_epoch == embi_layout_run_epoch((embi_layout_engine *)(uintptr_t)e, doc);
     embi_element *const *stk = nullptr;

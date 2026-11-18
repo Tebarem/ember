@@ -564,7 +564,9 @@ static int pair_damage(const embi_paint_cache *c, const pair *p, const float *li
     embi_damage_compute(&full, &p->l[p->cur ^ 1], &p->l[p->cur], 1.0f, 800u, 600u, false);
     embi_damage_set_page_rects(&got, r, n, 1.0f, 800u, 600u);
     int res = 0;
-    if (full.any && !full.full && !got.full) {
+    if (full.full && !got.full) {
+        res = 2; /* the diff redraws the whole view: so must the damage */
+    } else if (full.any && !full.full && !got.full) {
         for (uint32_t i = 0; i < full.rects.len && res == 0; i++) {
             if (!embi_drect_covered(&full.rects.data[i], got.rects.data, got.rects.len)) {
                 res = 2;
@@ -784,9 +786,177 @@ EMB_TEST(contexts_that_change_their_paint_order_keep_the_damage_whole)
         (void)embi_layout_document(h.eng, h.doc);
         pair_paint(&h, c, &p, true);
         EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
-        const int d = pair_damage(c, &p, nullptr);
-        EMB_CHECK(d == 0 || d == 1);
+        /* a z-index is a layout change: the list is built in full. A context that comes or goes in place restacks, and its
+         * move against the others leaves the damage to the diff of the lists. */
+        EMB_CHECK(embi_paint_cache_last_incremental(c) == (ids[i][0] == 'n'));
+        EMB_CHECK_EQ_INT(pair_damage(c, &p, nullptr), 1);
     }
+    EMB_CHECK(embi_incr_verify_failures() == fails0);
+    embi_incr_set_verify(0);
+    pair_free(&p);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Whether the full diff of the two lists of p redraws the whole view. */
+static bool pair_diff_full(const pair *p)
+{
+    embi_damage full;
+    embi_damage_init(&full);
+    embi_damage_compute(&full, &p->l[p->cur ^ 1], &p->l[p->cur], 1.0f, 800u, 600u, false);
+    const bool f = full.full;
+    embi_damage_free(&full);
+    return f;
+}
+
+/* One class change and a paint: the list equals a full build, the call took the path inc says (built from the cache or not),
+ * pair_damage gives dmg, and, when full is set, the full diff of the lists redraws the whole view. */
+static void change_step(ph *h, embi_paint_cache *c, pair *p, const char *id, const char *cls, bool inc, int dmg, bool full)
+{
+    set_class(h, id, cls);
+    (void)embi_layout_document(h->eng, h->doc);
+    pair_paint(h, c, p, true);
+    EMB_REQUIRE(equals_full(h, &p->l[p->cur]));
+    EMB_CHECK(embi_paint_cache_last_incremental(c) == inc);
+    EMB_CHECK_EQ_INT(pair_damage(c, p, nullptr), dmg);
+    if (full) {
+        EMB_CHECK(pair_diff_full(p));
+    }
+}
+
+/* A change that makes a filter group (a blur spreads beyond the items it blurs), a 3D plane (its items are in the plane's own
+ * space) or a part that follows the scroll offsets: the bounds of the items do not tell the damage, and it is left to the diff
+ * of the lists, which redraws the whole view for filters and planes. A filter, a backdrop and a blend mode come with a layout
+ * change, and the list is built in full. A plane comes with a restack (a transform under a perspective, a preserve-3d context
+ * that stops being flattened by its opacity) or with a context built again (a transform with a perspective of its own), and a
+ * fixed background with a context built again: the call builds the list, and leaves its damage to the diff. A list that has a
+ * plane is built in full; one that follows the offsets keeps its damage once it did. */
+EMB_TEST(a_change_that_makes_a_filter_a_plane_or_a_scroll_dependence_leaves_the_damage_to_the_diff)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    embi_paint_cache *c = embi_paint_cache_create();
+    pair p;
+    pair_open(&p);
+    {
+        ph h = ph_make("<div id=f>blurred text</div><div id=big>big</div>",
+                       " div{padding:4px;width:120px} #big{height:200px;background-color:#ddd}"
+                       " .blur{filter:blur(4px)} .bd{backdrop-filter:blur(3px)} .mb{mix-blend-mode:multiply}");
+        pair_paint(&h, c, &p, false);
+        static const char *const cls[] = {"blur", "", "bd", "", "mb", ""};
+        for (int i = 0; i < 6; i++) {
+            change_step(&h, c, &p, "f", cls[i], false, 1, true);
+        }
+        ph_free(&h);
+    }
+    {
+        ph h = ph_make("<div id=p><div id=k>turned</div></div><div id=big>big</div>",
+                       " div{padding:4px;width:120px} #big{height:200px;background-color:#ddd}"
+                       " #p{perspective:300px} #k{background-color:#cfc} #k.t{transform:rotateY(30deg)}");
+        pair_paint(&h, c, &p, false);
+        change_step(&h, c, &p, "k", "t", true, 1, true);
+        EMB_CHECK(p.l[p.cur].planes.len > 0);
+        change_step(&h, c, &p, "k", "", false, 1, true);
+        ph_free(&h);
+    }
+    {
+        ph h = ph_make("<div id=p><div id=k>turned</div></div><div id=big>big</div>",
+                       " div{padding:4px;width:120px} #big{height:200px;background-color:#ddd}"
+                       " #p{transform-style:preserve-3d} #p.o{opacity:.5} #k{transform:rotateY(30deg);background-color:#cfc}");
+        pair_paint(&h, c, &p, false);
+        change_step(&h, c, &p, "p", "o", false, 1, true);
+        EMB_CHECK(p.l[p.cur].planes.len == 0);
+        change_step(&h, c, &p, "p", "", true, 1, true);
+        EMB_CHECK(p.l[p.cur].planes.len > 0);
+        ph_free(&h);
+    }
+    {
+        ph h = ph_make("<div id=k>turned</div><div id=big>big</div>",
+                       " div{padding:4px;width:120px} #big{height:200px;background-color:#ddd}"
+                       " #k{transform:translateX(2px);background-color:#cfc} #k.r{transform:rotateY(30deg)}"
+                       " #k.z{transform:perspective(100px) rotateY(30deg)}");
+        pair_paint(&h, c, &p, false);
+        change_step(&h, c, &p, "k", "r", true, 0, false); /* flat: the damage is the context's */
+        change_step(&h, c, &p, "k", "z", true, 1, true);
+        EMB_CHECK(p.l[p.cur].planes.len > 0);
+        change_step(&h, c, &p, "k", "", false, 1, true);
+        ph_free(&h);
+    }
+    {
+        ph h = ph_make("<div id=p><div id=k>k</div></div><div id=big>big</div>",
+                       " div{padding:4px;width:120px} #big{height:200px;background-color:#ddd}"
+                       " #k{position:relative;z-index:1;background-color:#cfc}"
+                       " #k.g{background-image:linear-gradient(#f00,#00f);background-attachment:fixed}");
+        pair_paint(&h, c, &p, false);
+        change_step(&h, c, &p, "k", "g", true, 1, false);
+        EMB_CHECK(p.l[p.cur].scroll_rigid);
+        change_step(&h, c, &p, "k", "", true, 0, false);
+        ph_free(&h);
+    }
+    EMB_CHECK(embi_incr_verify_failures() == fails0);
+    embi_incr_set_verify(0);
+    pair_free(&p);
+    embi_paint_cache_free(c);
+}
+
+/* A context whose parent has a perspective is painted with it by the walk that paints the parent: a change of its transform
+ * builds the list again (a plane may come), not the context alone. */
+EMB_TEST(a_context_under_a_perspective_is_not_built_again_alone)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    embi_paint_cache *c = embi_paint_cache_create();
+    pair p;
+    pair_open(&p);
+    ph h = ph_make("<div id=p><div id=k>turned</div><div id=q>plain</div></div><div id=big>big</div>",
+                   " div{padding:4px;width:120px} #big{height:200px;background-color:#ddd}"
+                   " #p{perspective:300px} #k{transform:translateX(2px);background-color:#cfc} #k.r{transform:rotateY(30deg)}"
+                   " #k.z{transform:translateZ(20px)} #q{position:relative;z-index:1} #q.c{background-color:#fcc}");
+    pair_paint(&h, c, &p, false);
+    change_step(&h, c, &p, "k", "r", false, 1, true);
+    change_step(&h, c, &p, "k", "", false, 1, true);
+    change_step(&h, c, &p, "k", "z", false, 1, false);
+    change_step(&h, c, &p, "k", "", false, 1, false);
+    ph_free(&h);
+    EMB_CHECK(embi_incr_verify_failures() == fails0);
+    embi_incr_set_verify(0);
+    pair_free(&p);
+    embi_paint_cache_free(c);
+}
+
+/* Most rows of a list change their transforms at once under a perspective: their contexts are built with the whole list, which
+ * now has planes, and the damage is left to the diff of the lists (a full redraw), not taken from the rows' bounds. A few rows
+ * are not built again alone, without the perspective of the list. */
+EMB_TEST(rows_that_get_planes_together_leave_the_damage_to_the_diff)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    static char page[8192];
+    rows_page(page, sizeof page, 20);
+    ph h = ph_make(page, " ul{perspective:300px} li{transform:translateX(1px)} li.fx{transform:rotateY(20deg)}");
+    embi_paint_cache *c = embi_paint_cache_create();
+    pair p;
+    pair_open(&p);
+    pair_paint(&h, c, &p, false);
+    rows_class(&h, 0, 20, "fx");
+    (void)embi_layout_document(h.eng, h.doc);
+    pair_paint(&h, c, &p, true);
+    EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+    EMB_CHECK(embi_paint_cache_last_incremental(c));
+    EMB_CHECK(p.l[p.cur].planes.len > 0);
+    EMB_CHECK(pair_diff_full(&p));
+    EMB_CHECK_EQ_INT(pair_damage(c, &p, nullptr), 1);
+    rows_class(&h, 0, 20, "");
+    (void)embi_layout_document(h.eng, h.doc);
+    pair_paint(&h, c, &p, true);
+    EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+    EMB_CHECK(!embi_paint_cache_last_incremental(c));
+    EMB_CHECK_EQ_INT(pair_damage(c, &p, nullptr), 1);
+    rows_class(&h, 0, 3, "fx");
+    (void)embi_layout_document(h.eng, h.doc);
+    pair_paint(&h, c, &p, true);
+    EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+    EMB_CHECK(!embi_paint_cache_last_incremental(c));
     EMB_CHECK(embi_incr_verify_failures() == fails0);
     embi_incr_set_verify(0);
     pair_free(&p);
@@ -816,8 +986,7 @@ EMB_TEST(an_update_after_a_restack_that_was_not_painted_is_not_taken_for_the_dam
         (void)embi_layout_document(h.eng, h.doc);
         pair_paint(&h, c, &p, true);
         EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
-        const int d = pair_damage(c, &p, nullptr);
-        EMB_CHECK(d == 0 || d == 1);
+        EMB_CHECK_EQ_INT(pair_damage(c, &p, nullptr), 1);
         EMB_CHECK(!embi_paint_cache_last_incremental(c));
     }
     /* the second update only paints: still not known */
@@ -828,8 +997,9 @@ EMB_TEST(an_update_after_a_restack_that_was_not_painted_is_not_taken_for_the_dam
         (void)embi_layout_document(h.eng, h.doc);
         pair_paint(&h, c, &p, true);
         EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
-        const int d = pair_damage(c, &p, nullptr);
-        EMB_CHECK(d == 0 || d == 1);
+        /* a full build: no damage of its own */
+        EMB_CHECK(!embi_paint_cache_last_incremental(c));
+        EMB_CHECK_EQ_INT(pair_damage(c, &p, nullptr), 1);
     }
     EMB_CHECK(embi_incr_verify_failures() == fails0);
     embi_incr_set_verify(0);
