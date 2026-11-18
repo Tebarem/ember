@@ -329,6 +329,9 @@ void embi_frame_note_dropped(embi_frame *f);
 /* The renderer's outline cache (gpu/slug.h). */
 typedef struct embi_slug embi_slug;
 [[nodiscard]] embi_slug *embi_renderer_slug(embi_renderer *r);
+/* The renderer's glyph coverage cache (gpu/glyph.h): gray grid-fitted text drawn by embi_frame_fill_text goes through it. */
+typedef struct embi_glyph_cache embi_glyph_cache;
+[[nodiscard]] embi_glyph_cache *embi_renderer_glyphs(embi_renderer *r);
 
 /* Number of draw calls recorded by the last embi_frame_end. */
 uint32_t embi_renderer_last_draw_calls(const embi_renderer *r);

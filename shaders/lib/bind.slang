@@ -13,24 +13,25 @@
 //   their texture id), 5 run tables (retained scene batches, see box.slang primOf).
 //   SPIR-V set 0 binding k, DXIL t<k> space0, MSL buffer(k). The three targets agree.
 //
-// Fragment stage: SDL puts the sampled textures first (EMBI_DRAW_TEXS = 12 of them, one shared
-// sampler), then the storage buffers. The layout is:
-//   sampled texture k (0..11: an atlas array, a solo image or a layer, each a 2D array), with
-//   its sampler (SDL binds the same sampler object to all of them):
+// Fragment stage: SDL puts the sampled textures first (13 of them: the EMBI_DRAW_TEXS = 12 texture
+// slots and the glyph coverage atlas, one shared sampler), then the storage buffers. The layout is:
+//   sampled texture k (0..11: an atlas array, a solo image or a layer, each a 2D array; 12: the
+//   glyph coverage atlas, a one-layer array), with its sampler (SDL binds the same sampler object
+//   to all of them):
 //       SPIR-V set 2 binding k (combined image sampler), DXIL t<k> and s<k> in space2, MSL
 //       texture(k) and sampler(k).
 //   storage buffers, SDL slot k = storage index k, bound at SDL slot 0 on every backend:
-//       0 prims      SPIR-V binding 12, DXIL t12, MSL buffer(0)
-//       1 transforms SPIR-V binding 13, DXIL t13, MSL buffer(1)
-//       2 clips      SPIR-V binding 14, DXIL t14, MSL buffer(2)
-//       3 borders    SPIR-V binding 15, DXIL t15, MSL buffer(3)
-//       4 gradients  SPIR-V binding 16, DXIL t16, MSL buffer(4)
-//       5 stops      SPIR-V binding 17, DXIL t17, MSL buffer(5)
-//       6 slug blobs SPIR-V binding 18, DXIL t18, MSL buffer(6) (outline prims; bound in every batch)
-//       7 channel    SPIR-V binding 19, DXIL t19, MSL buffer(7) (the subpixel offset of the LCD text
+//       0 prims      SPIR-V binding 13, DXIL t13, MSL buffer(0)
+//       1 transforms SPIR-V binding 14, DXIL t14, MSL buffer(1)
+//       2 clips      SPIR-V binding 15, DXIL t15, MSL buffer(2)
+//       3 borders    SPIR-V binding 16, DXIL t16, MSL buffer(3)
+//       4 gradients  SPIR-V binding 17, DXIL t17, MSL buffer(4)
+//       5 stops      SPIR-V binding 18, DXIL t18, MSL buffer(5)
+//       6 slug blobs SPIR-V binding 19, DXIL t19, MSL buffer(6) (outline prims; bound in every batch)
+//       7 channel    SPIR-V binding 20, DXIL t20, MSL buffer(7) (the subpixel offset of the LCD text
 //                    pass; bound in every batch, read only by LCD text prims)
 //   SPIR-V and DXIL count the sampled textures (and their samplers) before the storage buffers,
-//   so the buffers start at 12. Metal numbers its buffers from 0 and SDL's Metal backend copies
+//   so the buffers start at 13. Metal numbers its buffers from 0 and SDL's Metal backend copies
 //   the storage buffers from array[0..num_storage-1] into buffer(0..num_storage-1)
 //   (SDL_gpu_metal.m, setFragmentBuffers with range {num_uniform, num_storage}). So on Metal the
 //   buffers must be numbered 0..7, and SDL slot 0 maps to buffer(0).
@@ -42,8 +43,9 @@
 //   numbers never reach the shader (the same trick box.slang uses for the textures). The
 //   EMB_FS_SSBO macro declares both sets, and fsPrims() and the other accessors pick one with
 //   __target_switch. The macro arguments are: the name, the SPIR-V/DXIL register and binding n
-//   (12..19), a distinct SPIR-V binding number for the Metal set (only needs to differ from the
-//   others in its set), and the Metal buffer index m (n - 12).
+//   (13..20 in box.slang), a distinct SPIR-V binding number for the Metal set (only needs to
+//   differ from the others in its set), and the Metal buffer index m (n - 13 in box.slang). A
+//   program with no sampled textures (glyph.slang) numbers its buffers from 0 on every target.
 //
 // Every storage buffer is a ByteAddressBuffer (read with the loaders in types.slang). Raw
 // views are what SDL_gpu creates for storage buffers on D3D12, and Slang maps ByteAddressBuffer
@@ -63,8 +65,9 @@
 #define EMB_VS_SSBO(name, n) \
     [[vk::binding(n, 0)]] ByteAddressBuffer name : register(t##n, space0)
 
-// n: SPIR-V binding and DXIL register number (12..19). vkm: the SPIR-V binding of the Metal set
-// (unused on SPIR-V, any distinct value). m: the Metal buffer index, which is n - 12.
+// n: SPIR-V binding and DXIL register number (13..20 in box.slang). vkm: the SPIR-V binding of the
+// Metal set (unused on SPIR-V, any distinct value). m: the Metal buffer index (n less the number of
+// sampled textures).
 #define EMB_FS_SSBO(name, n, vkm, m) \
     [[vk::binding(n, 2)]] ByteAddressBuffer name##_vk : register(t##n, space2); \
     [[vk::binding(vkm, 2)]] ByteAddressBuffer name##_msl : register(t##m, space7); \

@@ -6,15 +6,15 @@
 #include "bind.slang"
 #include "types.slang"
 
-// Fragment storage buffers. Each one has a SPIR-V/DXIL register (12..17, after the 12 textures)
-// and a Metal buffer index (0..5). fsPrims() and the other accessors pick the right one per
-// target. See bind.slang.
-EMB_FS_SSBO(fsPrims, 12, 112, 0);
-EMB_FS_SSBO(fsXforms, 13, 113, 1);
-EMB_FS_SSBO(fsClips, 14, 114, 2);
-EMB_FS_SSBO(fsBorders, 15, 115, 3);
-EMB_FS_SSBO(fsGradients, 16, 116, 4);
-EMB_FS_SSBO(fsStops, 17, 117, 5);
+// Fragment storage buffers. Each one has a SPIR-V/DXIL register (13..18, after the 13 sampled
+// textures) and a Metal buffer index (0..5). fsPrims() and the other accessors pick the right one
+// per target. See bind.slang.
+EMB_FS_SSBO(fsPrims, 13, 112, 0);
+EMB_FS_SSBO(fsXforms, 14, 113, 1);
+EMB_FS_SSBO(fsClips, 15, 114, 2);
+EMB_FS_SSBO(fsBorders, 16, 115, 3);
+EMB_FS_SSBO(fsGradients, 17, 116, 4);
+EMB_FS_SSBO(fsStops, 18, 117, 5);
 
 // Signed distance to a rounded rectangle, and its local gradient. q is relative to the center,
 // hb is the half size, r is (tl, tr, br, bl). Corner order follows CSS, with y pointing down.

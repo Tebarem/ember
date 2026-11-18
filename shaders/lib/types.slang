@@ -82,6 +82,12 @@ static const uint KIND_SHADOW = 6;
 // A layer or image through a projective map (EMBI_PRIM_PLANE): xform i holds X and Y, xform i + 1 holds W.
 static const uint KIND_PLANE = 12;
 static const uint KIND_IMAGE_REC = 13;
+// A glyph drawn from the glyph coverage cache (EMBI_PRIM_GLYPH): rect is the cell's device px rect, extra the cell's
+// texel origin and the glyph's offset along x within its whole px, and the index bits hold the text bits of a text prim
+// (box.slang).
+static const uint KIND_GLYPH = 14;
+// Coverage samples per device px along x in a cell of the glyph coverage atlas (EMBI_GLYPH_SUBPX in src/gpu/glyph.h).
+static const uint GLYPH_SUBPX = 16;
 // Outline flag (EMBI_PRIM_OUTLINE) and the mask of the kind bits below it.
 static const uint KIND_OUTLINE = 0x80u;
 static const uint KIND_MASK = 0x7Fu;

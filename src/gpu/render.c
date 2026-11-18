@@ -8,6 +8,7 @@
 #include <SDL3/SDL_stdinc.h>
 
 #include "gpu/atlas.h"
+#include "gpu/glyph.h"
 #include "gpu/scene.h"
 #include "gpu/slug.h"
 
@@ -171,6 +172,7 @@ struct embi_renderer {
     SDL_GPUGraphicsPipeline *pipeline;       /* the ubershader: box and outline prims */
     SDL_GPUGraphicsPipeline *clear_pipeline; /* the same shader, replacing blend (region clear) */
     embi_slug *slug;
+    embi_glyph_cache *glyphs; /* coverage of untransformed text (gpu/glyph.h), bound at sampler slot 12 */
     SDL_Thread *clear_thread; /* making the region clear pipeline; never joined by a full frame */
     SDL_Thread *warm_thread;  /* embi_renderer_warm: creating the first frame's buffers */
     SDL_AtomicInt buffer_creates; /* GPU buffers created by this renderer */
@@ -560,9 +562,10 @@ embi_renderer *embi_renderer_create(embi_gpu *g, SDL_GPUTextureFormat target_for
     /* The replacing (region clear) pipeline is made by the warm-up or, failing that, by the first region frame: a
      * full frame never draws with it. */
     r->slug = embi_slug_create(r->dev);
+    r->glyphs = embi_glyph_create(g);
     /* The sampler and the 1x1 blank texture are made by the warm-up, or by the first frame when there was none: only
      * frames use them, and a committed resource costs about 0.4 ms. */
-    if (r->pipeline == nullptr || r->slug == nullptr) {
+    if (r->pipeline == nullptr || r->slug == nullptr || r->glyphs == nullptr) {
         embi_log_error("render: renderer setup failed: %s", SDL_GetError());
         embi_renderer_destroy(r);
         return nullptr;
@@ -711,6 +714,7 @@ void embi_renderer_warm(embi_renderer *r)
     if (r->clear_thread == nullptr) {
         (void)embi_clear_make(r);
     }
+    embi_glyph_warm(r->glyphs); /* the cell pipeline, on a thread of its own */
     r->warm_thread = SDL_CreateThread(embi_warm_main, "ember-gpu-warm", r);
     if (r->warm_thread == nullptr) {
         (void)embi_warm_main(r); /* no thread: the same work, here */
@@ -818,6 +822,7 @@ void embi_renderer_destroy(embi_renderer *r)
         SDL_ReleaseGPUGraphicsPipeline(dev, r->dstin_pipeline);
     }
     embi_scene_destroy(r->scene, dev);
+    embi_glyph_destroy(r->glyphs);
     embi_gbuf_release(dev, &r->run_buf);
     embi_vec_free(&r->runs);
     embi_slug_destroy(r->slug);
@@ -966,6 +971,10 @@ static embi_frame *embi_frame_open(embi_renderer *r, uint32_t width_px, uint32_t
     }
 
     embi_slug_begin_frame(r->slug);
+    if (embi_glyph_begin_frame(r->glyphs) && r->scene != nullptr) {
+        /* The glyph cache dropped its cells for pressure: no chunk may draw the cells it recorded. */
+        embi_scene_clear(r->scene);
+    }
     r->frame_open = true;
     return f;
 }
@@ -2060,11 +2069,93 @@ bool embi_frame_text_target(const embi_frame *f, uint32_t xform, embi_text_targe
 #define EMBI_TEXTBIT_TEXT 1u
 #define EMBI_TEXTBIT_LCD 2u
 
+/* The glyph cache path of embi_frame_fill_text (gpu/glyph.h): a gray glyph of grid-fitted text whose map to device px is
+ * an axis-aligned scale and a translation is drawn from its cell. bits are the text bits of the prim. Returns true when
+ * the glyph is done with (drawn from the cache, or culled), false when it is for the Slug path. */
+static bool embi_frame_glyph(embi_frame *f, uint64_t key, const embi_qcurve *curves, uint32_t n, const float to_local[6],
+                             uint32_t rgba, uint32_t bits, uint32_t xform, uint32_t clip)
+{
+    embi_renderer *r = f->r;
+    if (curves == nullptr || n == 0 || to_local == nullptr || (rgba >> 24) == 0u || !embi_xform_usable(f, xform) ||
+        clip >= f->clips.len || f->prims.len >= EMBI_RENDER_MAX_PRIMS) {
+        return false; /* the Slug path has the answer for each of these */
+    }
+    /* The caller checked that the transform is plain (embi_frame_text_target: a skew within its tolerance, such as what
+     * rotate(360deg) leaves, counts as none, as it does for Slug text), so its map is the scale and translation. The
+     * glyph's own map must have no skew (synthetic oblique text stays on Slug). */
+    const float *m = embi_vec_at(&f->xforms, xform).m;
+    if (to_local[1] != 0.0f || to_local[2] != 0.0f) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (!embi_finite(to_local[i])) {
+            return false;
+        }
+    }
+    if (!embi_glyph_prepare(r->glyphs)) {
+        return false;
+    }
+    const embi_glyph_req q = {
+        .key = key,
+        .sx = m[0] * to_local[0],
+        .sy = m[3] * to_local[3],
+        .ox = (double)m[0] * (double)to_local[4] + (double)m[4],
+        .oy = (double)m[3] * (double)to_local[5] + (double)m[5],
+    };
+    embi_glyph_place pl;
+    const embi_glyph_found found = embi_glyph_find(r->glyphs, &q, &pl);
+    if (found == EMBI_GLYPH_NO) {
+        return false;
+    }
+    if (found == EMBI_GLYPH_MISS) {
+        embi_slug_entry ent;
+        if (!embi_slug_get(r->slug, key, curves, n, &ent) || !embi_glyph_add(r->glyphs, &q, &ent, &pl)) {
+            return false;
+        }
+    }
+    if (f->region && f->scene == nullptr) {
+        const float dx0 = (float)f->damage.x - 2.0f;
+        const float dy0 = (float)f->damage.y - 2.0f;
+        const float dx1 = (float)((int64_t)f->damage.x + f->damage.w) + 2.0f;
+        const float dy1 = (float)((int64_t)f->damage.y + f->damage.h) + 2.0f;
+        if (pl.rect[0] + pl.rect[2] < dx0 || pl.rect[0] > dx1 || pl.rect[1] + pl.rect[3] < dy0 || pl.rect[1] > dy1) {
+            return true;
+        }
+    }
+    /* A cached glyph prim: its cell's device px rect, the cell's texel origin and the glyph's offset within its whole
+     * px in the extra block (see EMBI_PRIM_GLYPH). */
+    embi_prim pr = {0};
+    for (int i = 0; i < 4; i++) {
+        pr.rect[i] = pl.rect[i];
+    }
+    pr.extra[0] = pl.texel[0];
+    pr.extra[1] = pl.texel[1];
+    pr.extra[2] = pl.offset;
+    pr.radii[0] = pl.span[0];
+    pr.radii[1] = pl.span[1];
+    pr.color = rgba;
+    pr.kind = EMBI_PRIM_GLYPH | (bits << 8);
+    pr.xform = xform;
+    pr.clip = clip;
+    embi_frame_push_prim(f, &pr, EMBI_NO_TEX);
+    return true;
+}
+
 void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves, uint32_t n,
                           const float to_local[6], uint32_t rgba, float darken_px, bool lcd,
                           uint32_t xform, uint32_t clip)
 {
     if (f == nullptr) {
+        return;
+    }
+    embi_text_target tt;
+    const bool have_target = embi_frame_text_target(f, xform, &tt);
+    const bool use_lcd = lcd && have_target && tt.lcd;
+    float dk = darken_px;
+    dk = dk > 0.0f ? (dk < 0.49f ? dk : 0.49f) : 0.0f;
+    const uint32_t dbits = (uint32_t)(dk * 512.0f + 0.5f) << 2;
+    if (!use_lcd && have_target && tt.fit &&
+        embi_frame_glyph(f, key, curves, n, to_local, rgba, EMBI_TEXTBIT_TEXT | dbits, xform, clip)) {
         return;
     }
     const uint32_t before = f->prims.len;
@@ -2073,12 +2164,7 @@ void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves
     if (f->prims.len != before + 1u) {
         return;
     }
-    embi_text_target tt;
-    const bool use_lcd = lcd && embi_frame_text_target(f, xform, &tt) && tt.lcd;
-    float dk = darken_px;
-    dk = dk > 0.0f ? (dk < 0.49f ? dk : 0.49f) : 0.0f;
-    uint32_t bits = EMBI_TEXTBIT_TEXT | (use_lcd ? EMBI_TEXTBIT_LCD : 0u) |
-                    ((uint32_t)(dk * 512.0f + 0.5f) << 2);
+    uint32_t bits = EMBI_TEXTBIT_TEXT | (use_lcd ? EMBI_TEXTBIT_LCD : 0u) | dbits;
     embi_prim *p = &embi_vec_at(&f->prims, before);
     p->kind |= bits << 8;
     if (use_lcd) {
@@ -2134,14 +2220,15 @@ static void embi_build_batches(embi_renderer *r)
     }
 }
 
-/* Turns every outline prim of the frame into a prim that paints nothing: a solid fill of color 0
- * with no radii. Used when the Slug blobs did not reach the GPU, so no outline reads stale data.
- * The prim keeps its place, so the batches stay contiguous. */
-static void embi_frame_hide_outlines(embi_frame *f)
+/* Turns every outline prim of the frame (or, with glyphs, every cached glyph prim) into a prim that paints nothing: a
+ * solid fill of color 0 with no radii. Used when the Slug blobs did not reach the GPU, so no outline reads stale data, and
+ * when the glyph cache could not render its cells. The prim keeps its place, so the batches stay contiguous. */
+static void embi_frame_hide_outlines(embi_frame *f, bool glyphs)
 {
     for (uint32_t i = 0; i < f->prims.len; i++) {
         embi_prim *p = &embi_vec_at(&f->prims, i);
-        if ((p->kind & EMBI_PRIM_OUTLINE) != 0u) {
+        const bool glyph = (p->kind & EMBI_PRIM_OUTLINE) == 0u && (p->kind & EMBI_PRIM_KIND_MASK) == EMBI_PRIM_GLYPH;
+        if (glyphs ? glyph : (p->kind & EMBI_PRIM_OUTLINE) != 0u) {
             p->kind = EMBI_PRIM_FILL;
             p->color = 0;
             for (int k = 0; k < 4; k++) {
@@ -2209,7 +2296,11 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
     /* Slug blobs built this frame go up even when nothing is drawn, so the cache never names a
      * blob that did not reach the GPU. */
     if (f->region && (f->damage.w <= 0 || f->damage.h <= 0)) {
-        (void)embi_slug_upload(r->slug, cmd);
+        if (embi_slug_upload(r->slug, cmd)) {
+            (void)embi_glyph_flush(r->glyphs, cmd, embi_slug_buffer(r->slug)); /* the cells go up with their blobs */
+        } else {
+            embi_glyph_reset(r->glyphs); /* the new cells' blobs did not go up */
+        }
         r->last_draws = 0;
         return;
     }
@@ -2227,7 +2318,13 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
      * draw. Growth of the slug buffer happens here too. */
     const bool slug_ok = embi_slug_upload(r->slug, cmd);
     if (!slug_ok) {
-        embi_frame_hide_outlines(f);
+        embi_frame_hide_outlines(f, false);
+        /* The blobs of the cells added this frame did not go up either: the cache drops its cells, and so must the
+         * frame. */
+        embi_glyph_reset(r->glyphs);
+        embi_frame_hide_outlines(f, true);
+    } else if (!embi_glyph_flush(r->glyphs, cmd, embi_slug_buffer(r->slug))) {
+        embi_frame_hide_outlines(f, true); /* the cache dropped its cells (logged) */
     }
 
     embi_build_batches(r);
@@ -2461,17 +2558,24 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
     if (slug_buf == nullptr) {
         slug_buf = r->slug_dummy.buf;
     }
+    SDL_GPUTexture *glyph_tex = embi_glyph_texture(r->glyphs);
+    if (glyph_tex == nullptr) {
+        glyph_tex = r->blank;
+    }
     uint32_t draws = 0;
     SDL_GPUGraphicsPipeline *bound = nullptr;
     for (uint32_t i = 0; i < nb; i++) {
         const embi_batch *b = &embi_vec_at(&r->batches, i);
-        /* The window's textures at slots 0..ntex-1, the blank array in the others (never sampled). */
-        SDL_GPUTextureSamplerBinding ts[EMBI_DRAW_TEXS];
+        /* The window's textures at slots 0..ntex-1, the blank array in the others (never sampled), and the glyph cache's
+         * atlas after them. */
+        SDL_GPUTextureSamplerBinding ts[EMBI_DRAW_TEXS + 1];
         for (uint32_t k = 0; k < EMBI_DRAW_TEXS; k++) {
             ts[k].texture = embi_batch_texture(r, k < b->ntex ? b->texs[k] : EMBI_NO_TEX);
             ts[k].sampler = r->sampler;
         }
-        SDL_BindGPUFragmentSamplers(pass, 0, ts, EMBI_DRAW_TEXS);
+        ts[EMBI_DRAW_TEXS].texture = glyph_tex;
+        ts[EMBI_DRAW_TEXS].sampler = r->sampler;
+        SDL_BindGPUFragmentSamplers(pass, 0, ts, EMBI_DRAW_TEXS + 1);
         SDL_GPUBuffer *vs_bufs[6] = {r->prim_bufs.data[i].buf, r->xform_buf.buf, r->frame_buf.buf,
                                      r->lut_bufs.data[i].buf, r->border_buf.buf, r->slug_dummy.buf};
         SDL_BindGPUVertexStorageBuffers(pass, 0, vs_bufs, 6);
@@ -2677,6 +2781,11 @@ embi_slug *embi_renderer_slug(embi_renderer *r)
     return r != nullptr ? r->slug : nullptr;
 }
 
+embi_glyph_cache *embi_renderer_glyphs(embi_renderer *r)
+{
+    return r != nullptr ? r->glyphs : nullptr;
+}
+
 bool embi_renderer_scene_failed(const embi_renderer *r)
 {
     return r != nullptr && r->scene_failed;
@@ -2764,7 +2873,11 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         embi_vec_clear(&f->order); /* an empty frame rather than a partial one (still cleared when asked) */
     }
     if (f->region && (f->damage.w <= 0 || f->damage.h <= 0)) {
-        (void)embi_slug_upload(r->slug, cmd);
+        if (!embi_slug_upload(r->slug, cmd) || !embi_glyph_flush(r->glyphs, cmd, embi_slug_buffer(r->slug))) {
+            /* Cells whose blobs or coverage never reached the GPU: no chunk may keep them. */
+            embi_glyph_reset(r->glyphs);
+            embi_scene_clear(sc);
+        }
         return;
     }
     if (f->region && clear) {
@@ -2799,6 +2912,14 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         /* The blobs did not reach the GPU, so the chunks' outline prims cannot draw: nothing is drawn, and the scene is
          * rebuilt so that no chunk keeps prims that point at blobs that were never written. */
         embi_log_error("render: outline upload failed; the scene frame is dropped");
+        embi_glyph_reset(r->glyphs);
+        embi_scene_clear(sc);
+        r->scene_failed = true;
+        return;
+    }
+    if (!embi_glyph_flush(r->glyphs, cmd, embi_slug_buffer(r->slug))) {
+        /* The cache dropped its cells (logged): the chunks that name them go too, and the caller draws the frame again
+         * without the scene. */
         embi_scene_clear(sc);
         r->scene_failed = true;
         return;
@@ -2962,17 +3083,23 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
     SDL_GPUBuffer *sprims = embi_scene_buffer(sc, EMBI_SB_PRIMS);
     SDL_GPUBuffer *sxf = embi_scene_buffer(sc, EMBI_SB_XFORMS);
     SDL_GPUBuffer *sbd = embi_scene_buffer(sc, EMBI_SB_BORDERS);
+    SDL_GPUTexture *glyph_tex = embi_glyph_texture(r->glyphs);
+    if (glyph_tex == nullptr) {
+        glyph_tex = r->blank;
+    }
     uint32_t draws = 0;
     uint32_t prims = 0;
     SDL_GPUGraphicsPipeline *bound = nullptr;
     for (uint32_t i = 0; i < nb; i++) {
         const embi_batch *b = &r->batches.data[i];
-        SDL_GPUTextureSamplerBinding ts[EMBI_DRAW_TEXS];
+        SDL_GPUTextureSamplerBinding ts[EMBI_DRAW_TEXS + 1];
         for (uint32_t k = 0; k < EMBI_DRAW_TEXS; k++) {
             ts[k].texture = embi_scene_batch_texture(r, k < b->ntex ? b->texs[k] : EMBI_NO_TEX);
             ts[k].sampler = r->sampler;
         }
-        SDL_BindGPUFragmentSamplers(pass, 0, ts, EMBI_DRAW_TEXS);
+        ts[EMBI_DRAW_TEXS].texture = glyph_tex;
+        ts[EMBI_DRAW_TEXS].sampler = r->sampler;
+        SDL_BindGPUFragmentSamplers(pass, 0, ts, EMBI_DRAW_TEXS + 1);
         SDL_GPUBuffer *vs_bufs[6] = {sprims, sxf, r->frame_buf.buf, r->lut_bufs.data[i].buf, sbd, r->run_buf.buf};
         SDL_BindGPUVertexStorageBuffers(pass, 0, vs_bufs, 6);
         const bool three = b->pipe == EMBI_PIPE_LCD && r->lcd_pipeline[0] != nullptr;
