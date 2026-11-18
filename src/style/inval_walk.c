@@ -217,6 +217,41 @@ uint8_t embi_style_diff(const embi_style *a, const embi_style *b)
     return style_diff(a, b, 0);
 }
 
+/* Whether the properties that differ between a and b are all colors the element's own box paints (the ones that paint-only
+ * animations overlay): the painter can repeat the element's own paint alone, whatever its style gives other boxes. */
+static bool colors_only(const embi_style *a, const embi_style *b)
+{
+    if (a == nullptr || b == nullptr || ((a->flags ^ b->flags) & EMBI_STYLEF_OPACITY_ANIM) != 0 || !custom_same(a, b)) {
+        return false;
+    }
+    const embi_layout *L = embi_layout_get();
+    for (uint32_t g = 0; g < L->ngroups; g++) {
+        const embi_style_group *ga = a->groups[g], *gb = b->groups[g];
+        if (ga == gb) {
+            continue;
+        }
+        for (uint32_t i = 0; i < L->n[g]; i++) {
+            const embi_value *va = ga->vals[i], *vb = gb->vals[i];
+            if (va == vb || value_same(va, vb)) {
+                continue;
+            }
+            switch (L->props[g][i]) {
+            case EMBI_PROP_color:
+            case EMBI_PROP_background_color:
+            case EMBI_PROP_border_top_color:
+            case EMBI_PROP_border_right_color:
+            case EMBI_PROP_border_bottom_color:
+            case EMBI_PROP_border_left_color:
+            case EMBI_PROP_outline_color:
+                break;
+            default:
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /* W6e: the class of the change when the crossings named by in_place (EMBI_INPLACE_*) are not counted as layout changes: they
  * only flip the stacking-context and containing-block flags of the element's fragment, which layout can redo in place.
  * LAYOUT only when something else needs layout. */
@@ -659,7 +694,8 @@ void embi_style_take_delta(embi_style_engine *e, embi_document *doc, embi_style_
         }
         uint8_t cls = cur != c->old ? embi_style_classify(c->old, cur) : (uint8_t)EMBI_SCH_NONE;
         cls = c->pseudo > cls ? c->pseudo : cls; /* CF1: was EMBI_SCH_LAYOUT for any pseudo-element change */
-        embi_style_change ch = {c->el, c->old, cls, c->pseudo != 0};
+        const bool colors = cls == EMBI_SCH_PAINT && c->pseudo == 0 && colors_only(c->old, cur);
+        embi_style_change ch = {c->el, c->old, cls, c->pseudo != 0, colors};
         embi_vec_push(&ds->outc, ch);
         embi_vec_push(&ds->grave, c->old); /* the reference moves to the grave */
         c->old = nullptr;

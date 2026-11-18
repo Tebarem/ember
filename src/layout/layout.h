@@ -256,6 +256,9 @@ void embi_layout_set_images_stable(embi_layout_engine *e, bool stable);
  * layout) changed their paint since embi_layout_paint_clean; when false everything must be painted again. */
 bool embi_layout_paint_dirty(embi_layout_engine *e, const embi_document *doc, uint64_t *serial, embi_element *const **els,
                              uint32_t *n);
+/* Parallel to the els of embi_layout_paint_dirty: 1 where only color, background-color, a border color or outline-color of the
+ * element changed (its own paint is repeated alone whatever its style gives other boxes), else 0. Valid with those els. */
+const uint8_t *embi_layout_paint_dirty_colors(embi_layout_engine *e, const embi_document *doc);
 /* The paint module has painted: forget the dirty elements. */
 void embi_layout_paint_clean(embi_layout_engine *e, const embi_document *doc);
 /* The epoch of the document's shaped runs: it changes whenever a layout freed runs that a display list may name, and a layout

@@ -219,6 +219,8 @@ typedef struct embi_style_change {
     bool pseudo;                 /* CF1: a pseudo-element style of the element changed (cls counts that change: a ::before,
                                   * ::after or ::marker that stays generated with the same layout properties is a paint
                                   * change, the boxes of the pseudo-element then take its new style) */
+    bool colors;                 /* cls is EMBI_SCH_PAINT and only color, background-color, border colors or outline-color
+                                  * differ: what the element paints itself changes, nothing it gives to other boxes */
 } embi_style_change;
 
 /* DOM changes layout has to look at, per element (the parent for child and text changes). */
@@ -382,6 +384,9 @@ embi_style *embi_style_overlay_flags(embi_style_engine *e, const embi_style *bas
 /* Whether s carries EMBI_OVERLAY_OPACITY_ANIM. */
 void embi_style_install(embi_style_engine *e, embi_element *el, const embi_style *owned);
 bool embi_style_opacity_anim(const embi_style *s);
+/* Whether the cascade of s took the value of a property that does not inherit from the parent style (`inherit`): a change of
+ * such a property in the parent's style changes this one's. */
+bool embi_style_inherits_reset(const embi_style *s);
 /* A reference on a style: the animation layer keeps the before-change style of an element (embi_style_release, above,
  * drops it). */
 void embi_style_retain(const embi_style *s);

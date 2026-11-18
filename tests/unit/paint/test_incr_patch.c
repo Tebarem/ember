@@ -378,6 +378,52 @@ static const char *k_misc =
     "<div id=x1>one</div><div id=x2>two</div><div id=vis><span id=vc>visible child</span></div>"
     "<div id=gr class=g>gradient</div>";
 
+/* A context rebuild takes its damage from what it rebuilt: the rectangles cover everything the lists differ in. */
+EMB_TEST(the_damage_of_a_context_rebuild_covers_the_difference_of_the_lists)
+{
+    ph h = ph_make(k_misc, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_dl lists[2], before;
+    embi_dl_init(&lists[0]);
+    embi_dl_init(&lists[1]);
+    embi_paint_cfg cfg = cfg800();
+    uint32_t cur = 0;
+    embi_paint_document_incr(c, &lists[cur], h.eng, h.doc, &cfg, false);
+    const char *ids[] = {"op", "op", "d", "dsp", "d"};
+    const char *steps[] = {"r", "", "d", "r", ""};
+    uint32_t checked = 0;
+    for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+        copy_list(&before, &lists[cur], lists[cur].items.len);
+        set_class(&h, ids[i], steps[i]);
+        (void)embi_layout_document(h.eng, h.doc);
+        const uint32_t next = cur ^ 1u;
+        embi_paint_document_incr(c, &lists[next], h.eng, h.doc, &cfg, true);
+        const float (*rects)[4] = nullptr;
+        uint32_t n = 0;
+        if (embi_paint_cache_last_incremental(c) && embi_paint_cache_damage(c, &lists[cur], &rects, &n)) {
+            embi_damage full, mine;
+            embi_damage_init(&full);
+            embi_damage_init(&mine);
+            embi_damage_compute(&full, &before, &lists[next], 1.0f, 800, 600, false);
+            embi_damage_set_page_rects(&mine, rects, n, 1.0f, 800, 600);
+            EMB_CHECK(full.any);
+            for (uint32_t k = 0; k < full.rects.len && !mine.full; k++) {
+                EMB_CHECK(embi_drect_covered(&full.rects.data[k], mine.rects.data, mine.rects.len));
+            }
+            embi_damage_free(&full);
+            embi_damage_free(&mine);
+            checked++;
+        }
+        embi_dl_free(&before);
+        cur = next;
+    }
+    EMB_CHECK(checked >= 3);
+    embi_dl_free(&lists[0]);
+    embi_dl_free(&lists[1]);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
 typedef struct mstep {
     const char *id, *cls;
     int want; /* P_PATCH, P_CTX or P_FULL */
@@ -627,7 +673,7 @@ EMB_TEST(a_focused_control_that_is_patched_follows_its_caret_and_its_value)
 
 /* A control with no record to repaint (inside an opacity group, or with an opacity of its own) is built again by its context
  * when the caller says it changed: a patch with no edit would leave its caret and text as they were. */
-static void unrecorded_control(const char *html, const char *id)
+static void unrecorded_control(const char *html, const char *id, bool typed_patches)
 {
     rig r;
     ctl_open(&r, html, id, "ab");
@@ -639,7 +685,7 @@ static void unrecorded_control(const char *html, const char *id)
     EMB_CHECK(expect_path(&r, P_CTX, "caret on"));
     ctl_set(&r, id, "abcd", true, true);
     embi_paint_cache_touch(r.c, EMBI_TOUCH_CONTROLS);
-    EMB_CHECK(expect_path(&r, P_CTX, "typed text"));
+    EMB_CHECK(expect_path(&r, typed_patches ? P_PATCH : P_CTX, "typed text"));
     ctl_set(&r, id, "abcd", false, false);
     embi_paint_cache_touch(r.c, EMBI_TOUCH_CONTROLS);
     EMB_CHECK(expect_path(&r, P_CTX, "focus lost"));
@@ -651,14 +697,14 @@ EMB_TEST(a_control_inside_an_opacity_group_is_built_by_context_on_a_tick)
     embi_incr_set_verify(1); /* every update is compared with a full build by the engine itself */
     unrecorded_control("<style>body{margin:0} input{display:block;width:200px}</style><div style='opacity:.9'><input id=u value=ab></div>"
                        "<input id=v value=cd>",
-                       "u");
+                       "u", true); /* the group is recorded: a text that keeps the items' number and kinds is repeated in place */
 }
 
 EMB_TEST(a_control_with_an_opacity_of_its_own_is_built_by_context_on_a_tick)
 {
     unrecorded_control("<style>body{margin:0} input{display:block;width:200px}</style><input id=u value=ab style='opacity:.6'>"
                        "<input id=v value=cd>",
-                       "u");
+                       "u", false);
 }
 
 EMB_TEST(a_control_with_a_filter_is_rebuilt_in_full_on_a_tick)

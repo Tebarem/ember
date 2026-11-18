@@ -971,8 +971,10 @@ static void self_paint(embi_pst *p, const embi_frag *k, const float bb[4], uint3
     uint8_t flags = p->ctl_flags;
     /* what makes a repeat of the call wrong is decided now as well as when the element is repainted: a record that was risky
      * (an abspos clip, a ::first-line) is rebuilt by context even when the style no longer says so */
-    if (ctxroot || p->rec_unsafe || deco_spreads(p, k) || embi_paint_frag_risky(p, k)) {
+    if (p->rec_unsafe || deco_spreads(p, k) || embi_paint_frag_risky(p, k, true)) {
         flags |= EMBI_PRF_UNSAFE;
+    } else if (ctxroot || embi_paint_frag_risky(p, k, false)) {
+        flags |= EMBI_PRF_OWN; /* a stacking context root, a transform, a clip: repeated for a change of its own paint only */
     }
     rec_push(p, k, EMBI_PR_SELF, first, xf, clip, raw, 0.0f, 0.0f, 0.0f, flags);
 }
@@ -1004,17 +1006,21 @@ static bool deco_spreads(const embi_pst *p, const embi_frag *k)
     return false;
 }
 
-bool embi_paint_frag_risky(const embi_pst *p, const embi_frag *f)
+bool embi_paint_frag_risky(const embi_pst *p, const embi_frag *f, bool own_only)
 {
     if (f->kind != EMBI_FK_BOX || f->box == nullptr || f->box->style == nullptr) {
         return false;
     }
     const embi_style *s = f->box->style;
-    if ((f->flags & (EMBI_FF_STACKING)) != 0 || embi_pb_hidden(s) || contains_paint(s) || deco_spreads(p, f) ||
-        embi_lay_has_transform(s)) {
+    if (embi_pb_hidden(s) || deco_spreads(p, f)) {
         return true;
     }
-    if ((f->box->flags & EMBI_BF_ABSPOS) != 0) {
+    /* A change that only touches what the box paints itself (a color, a matrix that moved) leaves what the box gives other
+     * boxes as it was: its stacking context, containment, transform and clip are the ones its record was made under. */
+    if (!own_only && ((f->flags & (EMBI_FF_STACKING)) != 0 || contains_paint(s) || embi_lay_has_transform(s))) {
+        return true;
+    }
+    if (!own_only && (f->box->flags & EMBI_BF_ABSPOS) != 0) {
         const embi_value *v = embi_style_value(s, EMBI_PROP_clip);
         if (v != nullptr && v->kind == EMBI_V_LIST) {
             return true;

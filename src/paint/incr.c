@@ -57,6 +57,7 @@ typedef struct tlens {
 } tlens;
 
 typedef EMBI_VEC(uint32_t) u32_vec;
+static bool ctx_bounds(const struct embi_paint_cache *c, float scale, uint32_t k, float out[4]);
 /* A transform entry that an animation moved, with the matrix it had. */
 typedef struct anim_undo {
     uint32_t xf;
@@ -82,6 +83,9 @@ struct embi_paint_cache {
     uint64_t gen;              /* moves with every change of the master that the handed-out list does not have */
     const embi_dl *sync_list;  /* the list the cache last filled, and the gen it has */
     uint64_t sync_gen;
+    uint32_t sync_len;         /* the items of the master when it filled it */
+    bool dmg_ok;               /* the last embi_paint_document_incr was incremental from the list sync_list was: pdmg is its damage */
+    const embi_dl *dmg_prev;   /* ... and that list */
     uint32_t base_clips, base_xforms, base_stops, base_runs, base_urls, base_shadows, base_paths;
     float cfg_vw, cfg_vh, cfg_scale;  /* scroll60: what the master was built for */
     uint32_t cfg_focus;
@@ -94,6 +98,7 @@ struct embi_paint_cache {
     embi_hashmap ctxmap;  /* fragment -> context index */
     embi_hashmap dirty;   /* element -> 1 */
     embi_hashmap seen;    /* element -> 1: the targets of a patch */
+    embi_hashmap lite;    /* element -> 1: a target whose change only touches what its own records paint (colors, a moved matrix) */
     EMBI_VEC(const embi_element *) targets;
     int touch;            /* EMBI_TOUCH_*: controls to paint again at the next call */
     embi_pscratch sc;     /* the scratch of the walk, kept between builds */
@@ -112,6 +117,9 @@ struct embi_paint_cache {
     EMBI_VEC(embi_ditem) old_copy;
     EMBI_VEC(anim_undo) a_undo;   /* the transform entries an animation moved: what to put back */
     u32_vec a_top, a_set;         /* the contexts an animation update moves (outermost first) and those it names */
+    EMBI_VEC(embi_element *) a_els; /* the targets of an animation update: the dirty elements and the boxes a moved matrix re-snaps */
+    EMBI_VEC(uint8_t) a_lite;       /* parallel to a_els: the colors-only flag of embi_layout_paint_dirty_colors */
+    EMBI_VEC(rect4) a_pre;          /* what the moved contexts covered before the update */
 };
 
 embi_paint_cache *embi_paint_cache_create(void)
@@ -137,6 +145,10 @@ void embi_paint_cache_free(embi_paint_cache *c)
     embi_hashmap_free(&c->ctxmap);
     embi_hashmap_free(&c->dirty);
     embi_hashmap_free(&c->seen);
+    embi_hashmap_free(&c->lite);
+    embi_vec_free(&c->a_els);
+    embi_vec_free(&c->a_lite);
+    embi_vec_free(&c->a_pre);
     embi_vec_free(&c->targets);
     embi_pscratch_free(&c->sc);
     embi_ctlc_free(c->ctlc);
@@ -168,6 +180,16 @@ uint32_t embi_paint_cache_rebuilt(const embi_paint_cache *c)
 bool embi_paint_cache_last_incremental(const embi_paint_cache *c)
 {
     return c->last_incr;
+}
+
+bool embi_paint_cache_damage(const embi_paint_cache *c, const embi_dl *prev, const float (**rects)[4], uint32_t *n)
+{
+    if (!c->dmg_ok || c->dmg_prev != prev) {
+        return false;
+    }
+    *rects = (const float (*)[4])c->pdmg.data;
+    *n = c->pdmg.len;
+    return true;
 }
 
 bool embi_paint_cache_last_patch(const embi_paint_cache *c, uint32_t *items)
@@ -863,6 +885,18 @@ static bool plan_record(embi_paint_cache *c, plan *pl, uint32_t ri)
         tlens_restore(s, &sv);
         return false;
     }
+    if ((r->flags & EMBI_PRF_GROUPED) != 0) {
+        /* inside an opacity group the items may change but not their number or kinds: the group closes as it did (a group left
+         * with one item folds its opacity into it, with none it goes), so the markers and the contexts around stay valid */
+        bool same = nn == on;
+        for (uint32_t q = 0; same && q < nn; q++) {
+            same = nw[q].kind == od[q].kind && nw[q].flags == od[q].flags && nw[q].sub == od[q].sub;
+        }
+        if (!same) {
+            tlens_restore(s, &sv);
+            return false;
+        }
+    }
     /* what is the same at the start and at the end of the call's items stays as it is */
     uint32_t pre = 0, mn = on < nn ? on : nn;
     while (pre < mn && item_same(s, &od[pre], s, &nw[pre])) {
@@ -1000,6 +1034,7 @@ static bool plan_record(embi_paint_cache *c, plan *pl, uint32_t ri)
 static bool plan_element(embi_paint_cache *c, plan *pl, const embi_element *el)
 {
     uint64_t head = 0;
+    const bool lite = embi_hashmap_len(&c->lite) > 0 && embi_hashmap_get(&c->lite, (uint64_t)(uintptr_t)el, &head);
     if (embi_hashmap_get(&c->unrec, (uint64_t)(uintptr_t)el, &head)) {
         return false; /* it has a part that is not recorded (inside a group, a table part, hidden) */
     }
@@ -1012,7 +1047,8 @@ static bool plan_element(embi_paint_cache *c, plan *pl, const embi_element *el)
     }
     for (uint32_t i = (uint32_t)head; i != 0; i = c->prec.data[i - 1].next) {
         const embi_prec *r = &c->prec.data[i - 1];
-        if ((r->flags & (EMBI_PRF_UNSAFE | EMBI_PRF_GROUPED)) != 0 || (r->kind == EMBI_PR_SELF && embi_paint_frag_risky(&pl->p, r->f))) {
+        if ((r->flags & EMBI_PRF_UNSAFE) != 0 || ((r->flags & EMBI_PRF_OWN) != 0 && !lite) ||
+            (r->kind == EMBI_PR_SELF && embi_paint_frag_risky(&pl->p, r->f, lite))) {
             return false;
         }
     }
@@ -1024,17 +1060,22 @@ static bool plan_element(embi_paint_cache *c, plan *pl, const embi_element *el)
     return true;
 }
 
-static void add_target(embi_paint_cache *c, const embi_element *el)
+static void add_target(embi_paint_cache *c, const embi_element *el, bool lite)
 {
     if (embi_hashmap_put(&c->seen, (uint64_t)(uintptr_t)el, 1)) {
         embi_vec_push(&c->targets, el);
+        if (lite) {
+            (void)embi_hashmap_put(&c->lite, (uint64_t)(uintptr_t)el, 1);
+        }
+    } else if (!lite) {
+        (void)embi_hashmap_remove(&c->lite, (uint64_t)(uintptr_t)el);
     }
 }
 
 /* Plans the repaint of the dirty elements and of the controls the caller touched. The elements that cannot be painted alone
  * are left in c->dirty. False when the list has to be built again (the root or body is dirty). *opened says that pl is open. */
 static bool plan_targets(embi_paint_cache *c, const embi_layout_engine *e, const embi_document *doc, const embi_paint_cfg *cfg,
-                         embi_element *const *els, uint32_t nels, plan *pl, bool *opened)
+                         embi_element *const *els, const uint8_t *lite, uint32_t nels, plan *pl, bool *opened)
 {
     *opened = false;
     embi_vec_clear(&c->ops);
@@ -1043,12 +1084,13 @@ static bool plan_targets(embi_paint_cache *c, const embi_layout_engine *e, const
     embi_vec_clear(&c->targets);
     embi_hashmap_clear(&c->dirty);
     embi_hashmap_clear(&c->seen);
+    embi_hashmap_clear(&c->lite);
     for (uint32_t i = 0; i < nels; i++) {
         const embi_element *el = els[i];
         if (embi_pb_named(el, "html") || embi_pb_named(el, "body")) {
             return false; /* the canvas background may come from them */
         }
-        add_target(c, el);
+        add_target(c, el, lite != nullptr && lite[i] != 0);
     }
     index_build(c);
     if (c->touch != 0) {
@@ -1056,7 +1098,7 @@ static bool plan_targets(embi_paint_cache *c, const embi_layout_engine *e, const
         for (uint32_t i = 0; i < c->ctl_ids.len; i++) {
             const embi_prec *r = &c->prec.data[c->ctl_ids.data[i]];
             if (c->touch >= EMBI_TOUCH_CONTROLS || (r->flags & EMBI_PRF_FOCUSED) != 0) {
-                add_target(c, r->el);
+                add_target(c, r->el, false);
             }
         }
     }
@@ -1067,7 +1109,7 @@ static bool plan_targets(embi_paint_cache *c, const embi_layout_engine *e, const
         uint64_t key = 0, val = 0;
         while (embi_hashmap_iter_next(&it, &key, &val)) {
             if ((val & EMBI_PRF_CTL) != 0 && (c->touch >= EMBI_TOUCH_CONTROLS || (val & EMBI_PRF_FOCUSED) != 0)) {
-                add_target(c, (const embi_element *)(uintptr_t)key);
+                add_target(c, (const embi_element *)(uintptr_t)key, false);
             }
         }
     }
@@ -1286,10 +1328,20 @@ static bool rebuild_dirty(embi_paint_cache *c, const embi_layout_engine *e, cons
             embi_vec_push(&c->todo, ci);
             reach = c->rec.data[ci].sub_end;
         }
-        /* from the last to the first, so that a rebuilt context does not move the indices still to do */
+        /* from the last to the first, so that a rebuilt context does not move the indices still to do. The damage is what the
+         * context covered before and what it covers after: the rest of the list is as it was. */
+        const float scale = cfg != nullptr && cfg->scale > 0.0f ? cfg->scale : 1.0f;
         for (uint32_t i = c->todo.len; i > 0 && ok; i--) {
-            ok = rebuild_ctx(c, e, doc, cfg, c->todo.data[i - 1]);
+            const uint32_t ci = c->todo.data[i - 1];
+            rect4 b;
+            if (ctx_bounds(c, scale, ci, b.r)) {
+                embi_vec_push(&c->pdmg, b);
+            }
+            ok = rebuild_ctx(c, e, doc, cfg, ci);
             c->rebuilt++;
+            if (ok && ctx_bounds(c, scale, ci, b.r)) {
+                embi_vec_push(&c->pdmg, b);
+            }
         }
     }
     return ok;
@@ -1312,7 +1364,8 @@ static bool incremental(embi_paint_cache *c, const embi_layout_engine *e, const 
     }
     plan pl = {0}; /* plan_close reads pl.open: plan_targets may return before it opens the plan */
     bool opened = false;
-    bool ok = plan_targets(c, e, doc, cfg, els, nels, &pl, &opened);
+    const uint8_t *lite = embi_layout_paint_dirty_colors((embi_layout_engine *)(uintptr_t)e, doc);
+    bool ok = plan_targets(c, e, doc, cfg, els, lite, nels, &pl, &opened);
     plan_close(c, &pl);
     if (!ok) {
         return false;
@@ -1326,7 +1379,8 @@ static bool incremental(embi_paint_cache *c, const embi_layout_engine *e, const 
         c->last_patch = true;
         return true;
     }
-    return rebuild_dirty(c, e, doc, cfg);
+    bool rb = rebuild_dirty(c, e, doc, cfg);
+    return rb;
 }
 
 int embi_paint_document_scroll(embi_paint_cache *c, embi_dl *list, uint32_t content_len, embi_layout_engine *e,
@@ -1430,6 +1484,33 @@ static const char *state_diff(const embi_paint_cache *c, const embi_dl *list, co
     return nullptr;
 }
 
+/* The damage the cache gives for the change from before to after (c->pdmg, page px) covers what the full diff of the two lists
+ * gives, exactly (embi_drect_covered); what is outside the rects is the same on both. */
+static void verify_damage(const embi_paint_cache *c, const embi_paint_cfg *cfg, const embi_dl *before, const embi_dl *after,
+                          const char *msg)
+{
+    if (cfg == nullptr || !(cfg->scale > 0.0f) || !(cfg->viewport_w > 0.0f) || !(cfg->viewport_h > 0.0f)) {
+        return;
+    }
+    uint32_t vw = (uint32_t)ceilf(cfg->viewport_w * cfg->scale), vh = (uint32_t)ceilf(cfg->viewport_h * cfg->scale);
+    embi_damage full, patch;
+    embi_damage_init(&full);
+    embi_damage_init(&patch);
+    embi_damage_compute(&full, before, after, cfg->scale, vw, vh, false);
+    embi_damage_set_page_rects(&patch, (const float (*)[4])c->pdmg.data, c->pdmg.len, cfg->scale, vw, vh);
+    if (full.any && !full.full && !patch.full) {
+        for (uint32_t i = 0; i < full.rects.len; i++) {
+            const embi_drect *a = &full.rects.data[i];
+            if (!embi_drect_covered(a, patch.rects.data, patch.rects.len)) {
+                embi_incr_verify_fail(msg);
+                break;
+            }
+        }
+    } /* a bigger damage (a full redraw of the patch's) is fine */
+    embi_damage_free(&full);
+    embi_damage_free(&patch);
+}
+
 /* Verification of a patched list: it equals a full build, and its damage covers what the full diff of the lists gives. */
 static void verify_patch(embi_paint_cache *c, const embi_layout_engine *e, const embi_document *doc, const embi_paint_cfg *cfg,
                          const embi_dl *list, const embi_dl *before)
@@ -1449,26 +1530,8 @@ static void verify_patch(embi_paint_cache *c, const embi_layout_engine *e, const
         embi_incr_verify_fail("paint: a list patched in place differs from the master");
     } else if ((diff = state_diff(c, list, &fprec, &fun)) != nullptr) {
         embi_incr_verify_fail(diff);
-    } else if (before != nullptr && cfg != nullptr && cfg->scale > 0.0f && cfg->viewport_w > 0.0f && cfg->viewport_h > 0.0f) {
-        uint32_t vw = (uint32_t)ceilf(cfg->viewport_w * cfg->scale), vh = (uint32_t)ceilf(cfg->viewport_h * cfg->scale);
-        embi_damage full, patch;
-        embi_damage_init(&full);
-        embi_damage_init(&patch);
-        embi_damage_compute(&full, before, list, cfg->scale, vw, vh, false);
-        embi_damage_set_page_rects(&patch, (const float (*)[4])c->pdmg.data, c->pdmg.len, cfg->scale, vw, vh);
-        if (full.any && !full.full && !patch.full) {
-            for (uint32_t i = 0; i < full.rects.len; i++) {
-                const embi_drect *a = &full.rects.data[i];
-                if (!embi_drect_covered(a, patch.rects.data, patch.rects.len)) {
-                    embi_incr_verify_fail("paint: the damage of a patch does not cover the damage of the full diff");
-                    break;
-                }
-            }
-        } else if (full.any && !full.full && patch.full) {
-            /* a bigger damage is fine */
-        }
-        embi_damage_free(&full);
-        embi_damage_free(&patch);
+    } else if (before != nullptr) {
+        verify_damage(c, cfg, before, list, "paint: the damage of a patch does not cover the damage of the full diff");
     }
     embi_dl_free(&fresh);
     embi_vec_free(&fprec);
@@ -1499,7 +1562,7 @@ int embi_paint_document_patch(embi_paint_cache *c, embi_dl *list, uint32_t *cont
     bool opened = false;
     bool ok = true;
     if (nels != 0 || c->touch != 0) {
-        ok = plan_targets(c, e, doc, cfg, els, nels, &pl, &opened);
+        ok = plan_targets(c, e, doc, cfg, els, embi_layout_paint_dirty_colors(e, doc), nels, &pl, &opened);
         plan_close(c, &pl);
     } else {
         embi_vec_clear(&c->ops);
@@ -1611,7 +1674,9 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
     *nrects = 0;
     *rects = nullptr;
     bool lay_ok = embi_layout_paint_dirty(e, doc, &serial, &els, &nels);
-    if (nupd == 0 || nels != 0 || c->touch != 0 || !lay_ok || !c->painted || !c->valid || c->doc != doc || c->serial != serial ||
+    /* The elements whose paint changed in this frame (their colors moved with the animation, or something else painted) are
+     * repainted in the same update: they are targets of the patch below, next to the boxes a moved matrix re-snaps. */
+    if (nupd == 0 || !lay_ok || c->touch != 0 || !c->painted || !c->valid || c->doc != doc || c->serial != serial ||
         !cfg_same(c, cfg) || c->run_epoch != embi_layout_run_epoch((embi_layout_engine *)(uintptr_t)e, doc) ||
         list != c->sync_list || c->sync_gen != c->gen || *content_len != c->master.items.len ||
         list->items.len < *content_len || !master_ok(c)) {
@@ -1651,16 +1716,16 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
     if (verify) {
         dl_copy(&before, list);
     }
-    embi_vec_clear(&c->pdmg);
     embi_vec_clear(&c->a_undo);
     embi_vec_clear(&c->ops);
     embi_vec_clear(&c->pitems);
-    {
-        for (uint32_t i = 0; i < c->a_top.len; i++) {
-            rect4 b;
-            if (ctx_bounds(c, scale, c->a_top.data[i], b.r)) {
-                embi_vec_push(&c->pdmg, b);
-            }
+    embi_vec_clear(&c->a_pre);
+    embi_vec_clear(&c->a_els);
+    embi_vec_clear(&c->a_lite);
+    for (uint32_t i = 0; i < c->a_top.len; i++) {
+        rect4 b;
+        if (ctx_bounds(c, scale, c->a_top.data[i], b.r)) {
+            embi_vec_push(&c->a_pre, b);
         }
     }
     plan pl = {0};
@@ -1671,7 +1736,6 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
         return 0;
     }
     bool ok = true;
-    uint32_t replayed = 0;
     /* the transforms: each context of the subtree gets the matrix its style and live value give, under its parent's entry */
     for (uint32_t t = 0; t < c->a_top.len && ok; t++) {
         const uint32_t top = c->a_top.data[t];
@@ -1730,13 +1794,14 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
             ok = false;
             break;
         }
-        /* a box that is snapped to the device grid under a translation is made again where an edge of it moved */
-        for (uint32_t i = c->crec.data[top] + 1; i < c->prec.len && ok; i++) {
+        /* a box that is snapped to the device grid under a translation is made again where an edge of it moved: it is a target
+         * of the patch below, whose repeat of its records is the check */
+        for (uint32_t i = c->crec.data[top] + 1; i < c->prec.len; i++) {
             const embi_prec *r = &c->prec.data[i];
             if (r->ctx < top || r->ctx >= tr->sub_end) {
                 break;
             }
-            if (r->kind != EMBI_PR_SELF || r->count == 0) {
+            if (r->kind != EMBI_PR_SELF || r->count == 0 || r->el == nullptr) {
                 continue;
             }
             bool moved = false, snaps = false;
@@ -1746,33 +1811,9 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
                     snaps = xf_translation(c->a_undo.data[u].m) || xf_translation(m->xforms.data[r->xf].m);
                 }
             }
-            if (!moved || !snaps) {
-                continue;
-            }
-            embi_dl *s = &pl.s;
-            const tlens sv = tlens_of(s);
-            s->items.len = 0;
-            s->ctxs.len = 0;
-            pl.p.cur_ctx = r->ctx;
-            pl.p.ctl_flags = 0;
-            embi_paint_replay(&pl.p, r);
-            bool same_shape = s->items.len == r->count && s->ctxs.len == 0 && s->scrolls.len == sv.scrolls &&
-                              s->planes.len == sv.planes && s->fx_items == sv.fx_items && s->xforms.len == sv.xforms &&
-                              !has_layer(s->items.data, s->items.len);
-            for (uint32_t q = 0; same_shape && q < r->count; q++) {
-                same_shape = s->items.data[q].kind == m->items.data[r->first + q].kind;
-            }
-            if (!same_shape) {
-                ok = false;
-                break;
-            }
-            if (memcmp(s->items.data, m->items.data + r->first, (size_t)r->count * sizeof(embi_ditem)) != 0) {
-                patch_op op = {i, r->first, r->count, r->count, c->pitems.len, r->flags};
-                embi_vec_reserve(&c->pitems, c->pitems.len + r->count);
-                memcpy(&c->pitems.data[c->pitems.len], s->items.data, (size_t)r->count * sizeof(embi_ditem));
-                c->pitems.len += r->count;
-                embi_vec_push(&c->ops, op);
-                replayed += r->count;
+            if (moved && snaps) {
+                embi_vec_push(&c->a_els, (embi_element *)(uintptr_t)r->el);
+                embi_vec_push(&c->a_lite, (uint8_t)1u);
             }
         }
     }
@@ -1791,12 +1832,33 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
         }
     }
     plan_close(c, &pl);
+    /* the elements whose paint changed, and those a moved matrix re-snaps: repainted over the matrices the master holds now */
+    bool patched = false;
+    if (ok && (nels > 0 || c->a_els.len > 0)) {
+        const uint8_t *lite = embi_layout_paint_dirty_colors(e, doc);
+        for (uint32_t i = 0; i < nels; i++) {
+            embi_vec_push(&c->a_els, els[i]);
+            embi_vec_push(&c->a_lite, (uint8_t)(lite != nullptr ? lite[i] : 0u));
+        }
+        embi_ctlc_begin(c->ctlc, c->run_epoch, false);
+        plan pl2 = {0};
+        bool opened = false;
+        ok = plan_targets(c, e, doc, cfg, c->a_els.data, c->a_lite.data, c->a_els.len, &pl2, &opened);
+        plan_close(c, &pl2);
+        ok = ok && embi_hashmap_len(&c->dirty) == 0 && (c->ops.len == 0 || list_tables_ok(list, &c->master));
+        patched = true;
+    }
     if (!ok) {
         anim_undo_all(c);
+        embi_vec_clear(&c->pdmg);
+        embi_hashmap_clear(&c->dirty);
         if (verify) {
             embi_dl_free(&before);
         }
         return 0;
+    }
+    if (!patched) {
+        embi_vec_clear(&c->pdmg);
     }
     /* commit: the transforms, the repainted boxes and the opacities, in the master and in the list handed out */
     for (uint32_t i = 0; i < c->a_undo.len; i++) {
@@ -1805,14 +1867,12 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
             memcpy(list->xforms.data[x].m, m->xforms.data[x].m, sizeof list->xforms.data[x].m);
         }
     }
+    uint32_t replayed = 0;
     if (c->ops.len > 0) {
+        list->scroll_rigid = list->scroll_rigid || m->scroll_rigid;
         list_take_tables(list, m);
-        for (uint32_t i = 0; i < c->ops.len; i++) {
-            const patch_op *op = &c->ops.data[i];
-            const embi_ditem *nw = c->pitems.data + op->off;
-            memcpy(&m->items.data[op->pos], nw, (size_t)op->new_n * sizeof *nw);
-            memcpy(&list->items.data[op->pos], nw, (size_t)op->new_n * sizeof *nw);
-        }
+        ops_apply(c, list);
+        replayed = c->last_patch_items;
     }
     for (uint32_t i = 0; i < nupd; i++) {
         if (upd[i].opacity == nullptr) {
@@ -1826,12 +1886,13 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
         list->items.data[first].f[0] = a;
     }
     /* the damage: what the contexts covered before, and what they cover now */
-    {
-        for (uint32_t i = 0; i < c->a_top.len; i++) {
-            rect4 b;
-            if (ctx_bounds(c, scale, c->a_top.data[i], b.r)) {
-                embi_vec_push(&c->pdmg, b);
-            }
+    for (uint32_t i = 0; i < c->a_pre.len; i++) {
+        embi_vec_push(&c->pdmg, c->a_pre.data[i]);
+    }
+    for (uint32_t i = 0; i < c->a_top.len; i++) {
+        rect4 b;
+        if (ctx_bounds(c, scale, c->a_top.data[i], b.r)) {
+            embi_vec_push(&c->pdmg, b);
         }
     }
     if (verify) {
@@ -1841,6 +1902,10 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
     embi_vec_clear(&c->a_undo);
     embi_vec_clear(&c->ops);
     embi_vec_clear(&c->pitems);
+    if (patched) {
+        embi_layout_paint_clean(e, doc);
+        embi_ctlc_commit(c->ctlc);
+    }
     c->last_patch_items = replayed;
     c->n_incr++;
     c->n_patch++;
@@ -1874,6 +1939,11 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
     uint32_t nels = 0;
     bool lay_ok = embi_layout_paint_dirty(e, doc, &serial, &els, &nels);
     bool used = false;
+    /* the list the cache filled last is the one the damage of this call is taken from, when the master has not moved since */
+    const embi_dl *prev_list = c->sync_list;
+    const uint32_t prev_len = c->sync_len;
+    const bool chain = c->painted && c->valid && prev_list != nullptr && prev_list != out && c->sync_gen == c->gen;
+    c->dmg_ok = false;
     c->rebuilt = 0;
     c->last_patch = false;
     c->last_patch_items = 0;
@@ -1919,6 +1989,23 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
     dl_copy(out, &c->master);
     c->sync_list = out;
     c->sync_gen = c->gen;
+    c->sync_len = c->master.items.len;
+    if (used && chain) {
+        /* the damage is what the call patched and rebuilt, before and after: the rest of the list is the one on screen */
+        c->dmg_ok = true;
+        c->dmg_prev = prev_list;
+        if (c->pdmg.len > 64) {
+            rect4 u = c->pdmg.data[0];
+            for (uint32_t i = 1; i < c->pdmg.len; i++) {
+                u.r[0] = fminf(u.r[0], c->pdmg.data[i].r[0]);
+                u.r[1] = fminf(u.r[1], c->pdmg.data[i].r[1]);
+                u.r[2] = fmaxf(u.r[2], c->pdmg.data[i].r[2]);
+                u.r[3] = fmaxf(u.r[3], c->pdmg.data[i].r[3]);
+            }
+            c->pdmg.len = 1;
+            c->pdmg.data[0] = u;
+        }
+    }
     if (used && embi_incr_verify_mode() != 0) {
         embi_dl fresh;
         memset(&fresh, 0, sizeof fresh);
@@ -1931,6 +2018,10 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
             embi_incr_verify_fail("paint: an incrementally rebuilt display list differs from a full build");
         } else if ((diff = state_diff(c, out, &fprec, &fun)) != nullptr) {
             embi_incr_verify_fail(diff);
+        } else if (c->dmg_ok && prev_len <= prev_list->items.len) {
+            embi_dl before = *prev_list;
+            before.items.len = prev_len; /* the page of the list on screen: its scrollbars are the caller's */
+            verify_damage(c, cfg, &before, out, "paint: the damage of an incremental build does not cover the damage of the full diff");
         }
         embi_dl_free(&fresh);
         embi_vec_free(&fprec);

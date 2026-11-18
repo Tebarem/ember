@@ -276,6 +276,7 @@ static void doc_destroy(embi_lay_doc *ld)
     embi_vec_free(&ld->preps);
     embi_vec_free(&ld->tents);
     embi_vec_free(&ld->pdirty);
+    embi_vec_free(&ld->pdirty_colors);
     embi_vec_free(&ld->reb);
     lay_unpoison_arena(&ld->ba);
     embi_arena_free(&ld->ba);

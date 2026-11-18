@@ -193,6 +193,9 @@ int embi_doc_paint_anim(embi_doc *d, embi_dl *list, uint32_t *content_len, float
 void embi_doc_updates_done(embi_doc *d);
 void embi_doc_flush_anim(embi_doc *d);
 uint32_t embi_doc_comp_patches(const embi_doc *d);
+/* The damage of the last cached paint as page-px rects (x0, y0, x1, y1) when it built or patched part of the list that was
+ * on screen (prev) and left the rest as it was: what it replaced, before and after. False when the lists must be compared. */
+bool embi_doc_paint_damage(const embi_doc *d, const embi_dl *prev, const float (**rects)[4], uint32_t *n);
 /* Whether the last cached paint changed the list by patches of single elements only, and the items they replaced. */
 bool embi_doc_last_paint_patch(const embi_doc *d, uint32_t *items);
 /* scroll60: a paint after a change of scroll offsets only: the list on screen (its first content_len items are the page) is

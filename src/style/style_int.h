@@ -158,7 +158,13 @@ struct embi_style {
  * is its parent's as it is), nothing but var() reads the map (no attr(), which makes a style unsafe), and vrefs holds the
  * names its var()s looked up. A restyle that changes only custom properties of the parent that none of them reads keeps
  * the element's values (embi_style_enter_custom_only). */
-enum { EMBI_STYLEF_CUSTOM_PASS = 1u, EMBI_STYLEF_OPACITY_ANIM = 2u /* EMBI_OVERLAY_OPACITY_ANIM */ };
+enum {
+    EMBI_STYLEF_CUSTOM_PASS = 1u,
+    EMBI_STYLEF_OPACITY_ANIM = 2u, /* EMBI_OVERLAY_OPACITY_ANIM */
+    /* a property that does not inherit takes its value from the parent through `inherit` (or `all: inherit`): the parent's value
+     * of it is read by this style, so a change of it must restyle this element */
+    EMBI_STYLEF_INHERIT_RESET = 4u,
+};
 static inline uint64_t embi_style_vbit(embi_atom name)
 {
     return 1ull << (((uint64_t)name * 0x9E3779B97F4A7C15ull) >> 58);
@@ -198,6 +204,7 @@ typedef struct embi_sctx {
     bool custom_ready;              /* ccustom is final: var() reads it */
     bool custom_passthrough;        /* build_custom took the parent's map as it is (nothing declared or reset) */
     uint32_t sflags;                /* EMBI_STYLEF_* of the style being built */
+    bool inh_reset;                 /* the cascade took a non-inherited property from the parent (EMBI_STYLEF_INHERIT_RESET) */
     uint64_t vrefs;                 /* the custom properties var() looked up for it (embi_style_vbit) */
     double root_px;                 /* computed font size of the root element */
     bool is_root;

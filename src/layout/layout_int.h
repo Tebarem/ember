@@ -304,6 +304,7 @@ typedef struct embi_lay_doc {
     uint32_t rebuilt_boxes; /* boxes built by the last surgery */
     uint64_t n_surgery, n_paint, n_none, n_full;
     EMBI_VEC(embi_element *) pdirty; /* elements whose paint changed since the paint module last looked (paint-only updates) */
+    EMBI_VEC(uint8_t) pdirty_colors; /* parallel to pdirty: 1 when only the colors the element paints itself changed */
     bool pover;          /* ... or too many: repaint everything */
     uint64_t fserial;    /* counts the layouts that rebuilt the fragments (the paint module's cache is valid for one) */
     uint64_t run_epoch;  /* a new value (embi_lay_next_run_epoch) when the state is made and whenever shaped runs that a display

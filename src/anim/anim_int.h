@@ -88,7 +88,14 @@ struct el_state {
      * frame without a restyle (comp_try). comp_ok is set by the restyle that last gave its style the animated values, with
      * the effects that restyle sampled (ceffs); anything that changes them (ver, base_gen) or ends a phase restyles. */
     bool comp_ok;
-    uint8_t comp_mask;          /* EMBI_COMP_XF, EMBI_COMP_OP: the properties the effects and transitions animate */
+    uint8_t comp_mask;          /* EMBI_COMP_XF, EMBI_COMP_OP, EMBI_COMP_PAINT: what the effects and transitions animate */
+    /* EMBI_COMP_PAINT: the effects and transitions animate colors (and maybe transform and opacity, which then go this way
+     * too). Each frame the element's slot gets the sampled values from an overlay of the slot, installed without a cascade
+     * and without live values: the layout sees a style change that only paints and the painter repaints the element's records
+     * (or its context). pn <= EMBI_COMP_PAINT_MAX. */
+    uint8_t pn;
+    embi_prop_id pp[12];
+    const embi_node *kid_first, *kid_last; /* the children the paint set was checked against (a change restyles) */
     bool comp_xf_on;            /* the slot's style has a transform, translate, rotate or scale (not none) */
     bool comp_op_tr;            /* the slot's opacity is below 1 */
     bool comp_op_grp;           /* the slot's style has the opacity-animation group (EMBI_OVERLAY_OPACITY_ANIM) */
@@ -104,6 +111,8 @@ struct el_state {
 };
 #define EMBI_COMP_XF 1u
 #define EMBI_COMP_OP 2u
+#define EMBI_COMP_PAINT 4u
+#define EMBI_COMP_PAINT_MAX 12u
 #define EMBI_TICK_MOVE 1u       /* an animation or transition of the element moves */
 #define EMBI_TICK_RESTYLE 2u    /* something changed that the restyle must see (a phase, an event, an end) */
 #define EMBI_TICK_END 4u        /* a transition ended with the opacity group still in the slot */

@@ -516,6 +516,7 @@ embi_style *embi_style_cascade_finish(embi_style_engine *e, embi_sctx *sc)
     sc->gen++;
     sc->dirty = 0;
     sc->ntargets = 0;
+    sc->inh_reset = false;
     sc->dark = false;
     sc->wm = EMBI_KW_horizontal_tb;
     sc->dir = EMBI_KW_ltr;
@@ -558,6 +559,6 @@ embi_style *embi_style_cascade_finish(embi_style_engine *e, embi_sctx *sc)
     embi_style_fix_display(sc);
     embi_style_fix_widths(sc);
     embi_style_fix_text_align(sc);
-    sc->sflags = custom_pass(sc) ? EMBI_STYLEF_CUSTOM_PASS : 0u;
+    sc->sflags = (custom_pass(sc) ? EMBI_STYLEF_CUSTOM_PASS : 0u) | (sc->inh_reset ? EMBI_STYLEF_INHERIT_RESET : 0u);
     return embi_style_finish_groups(e, sc);
 }
