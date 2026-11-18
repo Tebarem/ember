@@ -155,6 +155,11 @@ bool embi_style_opacity_anim(const embi_style *s)
     return s != nullptr && (s->flags & EMBI_STYLEF_OPACITY_ANIM) != 0;
 }
 
+bool embi_style_inherits_reset(const embi_style *s)
+{
+    return s != nullptr && (s->flags & EMBI_STYLEF_INHERIT_RESET) != 0;
+}
+
 embi_style *embi_style_overlay_flags(embi_style_engine *e, const embi_style *base, const embi_prop_id *props,
                                      const embi_value *const *vals, uint32_t n, uint32_t flags)
 {
@@ -217,7 +222,10 @@ embi_style *embi_style_overlay_flags(embi_style_engine *e, const embi_style *bas
             groups[g] = ng;
         }
     }
-    return embi_style_intern_flags(e, groups, base->custom, (flags & EMBI_OVERLAY_OPACITY_ANIM) != 0 ? EMBI_STYLEF_OPACITY_ANIM : 0u, 0);
+    return embi_style_intern_flags(e, groups, base->custom,
+                                   ((flags & EMBI_OVERLAY_OPACITY_ANIM) != 0 ? EMBI_STYLEF_OPACITY_ANIM : 0u) |
+                                       (base->flags & EMBI_STYLEF_INHERIT_RESET),
+                                   0);
 }
 
 /* ------------------------------------------------------------------ comparing and holding styles */

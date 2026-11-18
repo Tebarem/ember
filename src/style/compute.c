@@ -906,8 +906,13 @@ static const embi_value *compute_winner(embi_sctx *sc, uint16_t t, int32_t ci, u
     switch (v->kind) {
     case EMBI_V_INITIAL:
         return embi_style_initial_value(sc, t);
-    case EMBI_V_INHERIT:
+    case EMBI_V_INHERIT: {
+        const embi_layout *L = embi_layout_get();
+        if (t < EMBI_PROP_COUNT && L->gid[t] < L->ngroups && !L->inherited[L->gid[t]]) {
+            sc->inh_reset = true;
+        }
         return embi_style_parent_value(sc, t);
+    }
     case EMBI_V_UNSET:
         return unset_value(sc, t);
     case EMBI_V_REVERT:

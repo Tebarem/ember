@@ -1635,6 +1635,107 @@ static bool xf_other(const embi_style *s)
            xf_active(embi_style_value(s, EMBI_PROP_scale));
 }
 
+/* The paint-only properties a running animation or transition may overlay without a restyle: colors that no layout, box or
+ * stacking context reads. The painter repaints the element's own records for them (a patch of the display list). */
+static bool paint_prop(embi_prop_id p)
+{
+    switch (p) {
+    case EMBI_PROP_color:
+    case EMBI_PROP_background_color:
+    case EMBI_PROP_border_top_color:
+    case EMBI_PROP_border_right_color:
+    case EMBI_PROP_border_bottom_color:
+    case EMBI_PROP_border_left_color:
+    case EMBI_PROP_outline_color:
+    case EMBI_PROP_text_decoration_color:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool paint_in_set(const el_state *st, embi_prop_id p)
+{
+    for (uint32_t i = 0; i < st->pn; i++) {
+        if (st->pp[i] == p) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool pset_push(el_state *st, embi_prop_id p)
+{
+    if (!paint_in_set(st, p)) {
+        if (st->pn >= EMBI_COMP_PAINT_MAX) {
+            return false;
+        }
+        st->pp[st->pn++] = p;
+    }
+    return true;
+}
+
+static bool paint_set_add(el_state *st, embi_prop_id p)
+{
+    return paint_prop(p) && pset_push(st, p);
+}
+
+/* Whether a style of the element's own can stand in for a restyle of what depends on it. A restyle of the element gives its
+ * children their inherited properties again, so the colors are only taken without one when nothing below reads them from this
+ * element's style: `color` is inherited, so the element must have no element child and no generated box; the others are not
+ * inherited, so only a child (or a ::before, ::after, ::marker) that takes a property that does not inherit from its parent
+ * with `inherit` reads them. */
+static bool paint_set_ok(embi_animator *an, el_state *st)
+{
+    const embi_element *el = st->el;
+    bool color = false;
+    for (uint32_t i = 0; i < st->pn; i++) {
+        color = color || st->pp[i] == EMBI_PROP_color;
+    }
+    for (const embi_node *n = el->base.first_child; n != nullptr; n = n->next) {
+        if (!embi_is_element(n)) {
+            continue;
+        }
+        const embi_style *cs = ((const embi_element *)n)->style;
+        if (color || cs == nullptr || embi_style_inherits_reset(cs)) {
+            return false;
+        }
+    }
+    /* every generated pseudo-element has the element's style as its parent: ::first-line and ::first-letter inherit the color,
+     * and any of them may take a property with inherit */
+    for (int pe = EMBI_PE_BEFORE; pe <= EMBI_PE_SCROLLBAR_CORNER; pe++) {
+        const embi_style *ps = embi_style_generated(an->se, (embi_element *)(uintptr_t)el, (embi_sel_pseudo)pe);
+        if (ps != nullptr && (color || embi_style_inherits_reset(ps))) {
+            return false;
+        }
+    }
+    st->kid_first = el->base.first_child;
+    st->kid_last = el->base.last_child;
+    return true;
+}
+
+/* The same, at each sample: a child that came since the restyle that checked them gets the restyle it would need. */
+static bool paint_set_still_ok(const el_state *st)
+{
+    const embi_element *el = st->el;
+    if (el->base.first_child != st->kid_first || el->base.last_child != st->kid_last) {
+        return false;
+    }
+    /* every sample looks at every element child: one inserted in the middle, or one that took a property with inherit after a
+     * restyle of its own (which leaves this element's state alone), is not served by an overlay of this element's slot */
+    const bool color = paint_in_set(st, EMBI_PROP_color);
+    for (const embi_node *n = el->base.first_child; n != nullptr; n = n->next) {
+        if (!embi_is_element(n)) {
+            continue;
+        }
+        const embi_style *cs = ((const embi_element *)n)->style;
+        if (color || cs == nullptr || embi_style_inherits_reset(cs)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* A restyle of the element just gave its style the animated values (result): notes whether the next frames may sample it
  * without one. That needs every running effect and transition to animate only transform and opacity, and the effects to
  * be the ones this restyle sampled. The live values the element held are in the slot now. */
@@ -1645,6 +1746,7 @@ static void comp_note(embi_animator *an, el_state *st, const embi_style *result)
     }
     st->cv_mask = 0;
     st->comp_ok = false;
+    st->pn = 0;
     /* Only elements with a box of their own whose readers all see live values (embi_lay_box_matrix_box, the painter): not
      * the children of an svg or of display: contents (no box), and not the elements whose style the page background and
      * the canvas read (the root element and its children). */
@@ -1668,6 +1770,8 @@ static void comp_note(embi_animator *an, el_state *st, const embi_style *result)
                 mask |= EMBI_COMP_XF;
             } else if (p == EMBI_PROP_opacity) {
                 mask |= EMBI_COMP_OP;
+            } else if (paint_set_add(st, p)) {
+                mask |= EMBI_COMP_PAINT;
             } else {
                 ok = false;
             }
@@ -1679,11 +1783,20 @@ static void comp_note(embi_animator *an, el_state *st, const embi_style *result)
             mask |= EMBI_COMP_XF;
         } else if (p == EMBI_PROP_opacity) {
             mask |= EMBI_COMP_OP;
+        } else if (paint_set_add(st, p)) {
+            mask |= EMBI_COMP_PAINT;
         } else {
             ok = false;
         }
     }
-    if (!ok || mask == 0) {
+    if (ok && (mask & EMBI_COMP_PAINT) != 0) {
+        /* an element that animates colors takes all of its animated values through its slot (below): its transform and
+         * opacity are not live values, the paint of the element is made again from the style */
+        ok = ((mask & EMBI_COMP_XF) == 0 || pset_push(st, EMBI_PROP_transform)) &&
+             ((mask & EMBI_COMP_OP) == 0 || pset_push(st, EMBI_PROP_opacity));
+        mask = EMBI_COMP_PAINT;
+    }
+    if (!ok || mask == 0 || ((mask & EMBI_COMP_PAINT) != 0 && !paint_set_ok(an, st))) {
         return;
     }
     st->ceffs.len = 0;
@@ -1714,6 +1827,73 @@ static void stale_remove(embi_animator *an, el_state *st)
     }
 }
 
+/* Gives the element's slot the paint-only values of the sample in an->ov: an overlay of the slot (the values the properties of
+ * the paint set have now: sampled, or the base style's once nothing animates them) installed without a cascade. The layout
+ * sees a style change that only paints. False when the slot has no style. */
+static bool paint_install(embi_animator *an, el_state *st)
+{
+    const embi_style *slot = st->el->style;
+    if (slot == nullptr || st->base == nullptr) {
+        return false;
+    }
+    embi_prop_id props[EMBI_COMP_PAINT_MAX];
+    const embi_value *vals[EMBI_COMP_PAINT_MAX];
+    const embi_value *sampled[EMBI_COMP_PAINT_MAX];
+    uint32_t n = 0, ns = 0;
+    for (uint32_t k = 0; k < st->pn; k++) {
+        const embi_prop_id p = st->pp[k];
+        const embi_value *sv = nullptr;
+        for (uint32_t i = 0; i < an->ov.n; i++) {
+            if (an->ov.e[i].prop == p) {
+                sv = &an->ov.e[i].value;
+            }
+        }
+        const embi_value *use = sv != nullptr ? sv : embi_style_value(st->base, p);
+        const embi_value *cur = embi_style_value(slot, p);
+        if (use == nullptr) {
+            return false;
+        }
+        if (cur != nullptr && (cur == use || embi_value_identical(cur, use))) {
+            continue;
+        }
+        props[n] = p;
+        vals[n] = use;
+        sampled[n] = sv;
+        n++;
+        ns += sv != nullptr ? 1u : 0u;
+    }
+    if (n == 0) {
+        return true; /* the slot has these values already */
+    }
+    embi_style_vblock *vb = nullptr;
+    if (ns > 0) {
+        /* the lifetime rule (top of the file): the sampled values are deep copies in a value block the overlay's groups pin */
+        vb = embi_style_vblock_open(an->se, 256);
+        embi_arena *va = embi_style_vblock_arena(vb);
+        for (uint32_t i = 0; i < n; i++) {
+            if (sampled[i] != nullptr) {
+                embi_value *pv = embi_arena_alloc(va, sizeof *pv, 8);
+                embi_value_copy(va, sampled[i], pv);
+                clamp_value(props[i], pv);
+                vals[i] = pv;
+            }
+        }
+        embi_style_vblock_seal(an->se, vb);
+    }
+    /* an animation of opacity keeps its stacking context and group whatever the value (EMBI_OVERLAY_OPACITY_ANIM) */
+    bool op_anim = false;
+    for (uint32_t i = 0; i < an->ov.n; i++) {
+        op_anim = op_anim || an->ov.e[i].prop == EMBI_PROP_opacity;
+    }
+    embi_style *ns_style = embi_style_overlay_flags(an->se, slot, props, vals, n, op_anim ? EMBI_OVERLAY_OPACITY_ANIM : 0u);
+    if (vb != nullptr) {
+        embi_style_vblock_drop(an->se, vb);
+    }
+    embi_style_install(an->se, st->el, ns_style);
+    an->installed = true;
+    return true;
+}
+
 /* Samples the element's effects and transitions at the frame's time without a restyle and keeps the transform and opacity
  * as live values. False (nothing changed) when the element needs a restyle: the effects are not the ones of its last
  * restyle, or a value would change what layout or the painter build for it (a transform or an opacity that crosses none or
@@ -1735,9 +1915,12 @@ static bool comp_try(embi_animator *an, el_state *st)
     an->ov.n = 0;
     embi_anim_sample_effects(ar, &env, st->ceffs.data, st->ceffs.len, &st->trans, an->time, &an->ov);
     const embi_value *xf = nullptr, *op = nullptr;
-    bool ok = true, op_sampled = false, xf_sampled = false;
+    bool ok = true, op_sampled = false, xf_sampled = false, paint_sampled = false;
+    const uint8_t mask = st->comp_mask;
     for (uint32_t i = 0; i < an->ov.n; i++) {
-        if (an->ov.e[i].prop == EMBI_PROP_transform) {
+        if ((mask & EMBI_COMP_PAINT) != 0 && paint_in_set(st, an->ov.e[i].prop)) {
+            paint_sampled = true;
+        } else if (an->ov.e[i].prop == EMBI_PROP_transform) {
             xf = &an->ov.e[i].value;
             xf_sampled = true;
         } else if (an->ov.e[i].prop == EMBI_PROP_opacity) {
@@ -1747,7 +1930,9 @@ static bool comp_try(embi_animator *an, el_state *st)
             ok = false;
         }
     }
-    const uint8_t mask = st->comp_mask;
+    if (ok && (mask & EMBI_COMP_PAINT) != 0 && !paint_set_still_ok(st)) {
+        ok = false;
+    }
     if ((xf != nullptr && (mask & EMBI_COMP_XF) == 0) || (op != nullptr && (mask & EMBI_COMP_OP) == 0)) {
         ok = false;
     }
@@ -1768,7 +1953,7 @@ static bool comp_try(embi_animator *an, el_state *st)
              (op_sampled ? st->comp_op_grp : st->comp_op_grp || (op->num < 1.0) == st->comp_op_tr);
     }
     if (ok && (st->tick_flags & EMBI_TICK_END) != 0 && st->trans.n == 0) {
-        if (xf_sampled || op_sampled) {
+        if (xf_sampled || op_sampled || paint_sampled) {
             ok = false; /* another animation still runs on the element: the restyle gives its group and values */
         } else {
             /* Nothing overlays the element any more: its style is its base. It takes it without a cascade (the group of the
@@ -1786,23 +1971,29 @@ static bool comp_try(embi_animator *an, el_state *st)
             return true;
         }
     }
+    if (ok && (mask & EMBI_COMP_PAINT) != 0 && !paint_install(an, st)) {
+        ok = false;
+    }
     if (ok) {
-        embi_arena_reset(&st->cvar);
-        if ((mask & EMBI_COMP_XF) != 0) {
-            embi_value_copy(&st->cvar, xf, &st->cv_xf);
+        const uint8_t live = mask & (EMBI_COMP_XF | EMBI_COMP_OP);
+        if (live != 0) {
+            embi_arena_reset(&st->cvar);
+            if ((mask & EMBI_COMP_XF) != 0) {
+                embi_value_copy(&st->cvar, xf, &st->cv_xf);
+            }
+            if ((mask & EMBI_COMP_OP) != 0) {
+                embi_value_copy(&st->cvar, op, &st->cv_op);
+                clamp_value(EMBI_PROP_opacity, &st->cv_op);
+            }
+            st->cv_mask = live;
+            if (!st->stale) {
+                st->stale = true;
+                embi_vec_push(&an->stale, st);
+            }
+            embi_style_live u = {st->el, (mask & EMBI_COMP_XF) != 0 ? &st->cv_xf : nullptr,
+                                 (mask & EMBI_COMP_OP) != 0 ? &st->cv_op : nullptr};
+            embi_vec_push(&an->upd, u);
         }
-        if ((mask & EMBI_COMP_OP) != 0) {
-            embi_value_copy(&st->cvar, op, &st->cv_op);
-            clamp_value(EMBI_PROP_opacity, &st->cv_op);
-        }
-        st->cv_mask = mask;
-        if (!st->stale) {
-            st->stale = true;
-            embi_vec_push(&an->stale, st);
-        }
-        embi_style_live u = {st->el, (mask & EMBI_COMP_XF) != 0 ? &st->cv_xf : nullptr,
-                             (mask & EMBI_COMP_OP) != 0 ? &st->cv_op : nullptr};
-        embi_vec_push(&an->upd, u);
         an->comp_samples++;
     }
     an->ov.n = 0;
@@ -2336,7 +2527,9 @@ void embi_animator_frame(embi_animator *an, double now_ms)
             const bool ended = st->trans.n < before;
             queue_trans_events(an, st->el, &tev);
             embi_trans_events_free(&tev);
-            tick_note(an, st, ended && st->comp_op_grp ? EMBI_TICK_MOVE | EMBI_TICK_END : EMBI_TICK_MOVE);
+            tick_note(an, st,
+                      ended && (st->comp_op_grp || (st->comp_mask & EMBI_COMP_PAINT) != 0) ? EMBI_TICK_MOVE | EMBI_TICK_END
+                                                                                              : EMBI_TICK_MOVE);
         }
     }
     /* the elements whose animated values move or change phase */

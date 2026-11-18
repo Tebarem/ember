@@ -1518,6 +1518,11 @@ double embi_doc_paint_ex(embi_doc *d, embi_dl *out, float vw, float vh, uint32_t
     return (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
 }
 
+bool embi_doc_paint_damage(const embi_doc *d, const embi_dl *prev, const float (**rects)[4], uint32_t *n)
+{
+    return d->pcache != nullptr && embi_paint_cache_damage(d->pcache, prev, rects, n);
+}
+
 bool embi_doc_last_paint_patch(const embi_doc *d, uint32_t *items)
 {
     return d->pcache != nullptr && embi_paint_cache_last_patch(d->pcache, items);

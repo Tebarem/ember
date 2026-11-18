@@ -172,6 +172,10 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
                              const embi_document *doc, const embi_paint_cfg *cfg, const embi_style_live *upd, uint32_t nupd,
                              const float (**rects)[4], uint32_t *nrects);
 /* Of the last call: whether it changed the list by patches of single elements only, and the items they replaced. */
+/* The damage of the last embi_paint_document_incr in page px rects, when it was incremental and the master it started from was
+ * the list prev (the one the cache filled before): what the call patched and rebuilt, before and after, so the rest of the list is
+ * the same as in prev. False when the caller must compare the lists (a full build, another list). */
+bool embi_paint_cache_damage(const embi_paint_cache *c, const embi_dl *prev, const float (**rects)[4], uint32_t *n);
 bool embi_paint_cache_last_patch(const embi_paint_cache *c, uint32_t *items);
 /* The form controls whose text the cache keeps shaped. */
 uint32_t embi_paint_cache_controls(const embi_paint_cache *c);

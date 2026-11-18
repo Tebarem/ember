@@ -71,7 +71,9 @@ enum {
     EMBI_PRF_UNSAFE = 1u,  /* the call cannot be repeated alone: a stacking context root, a clip container, decorations, nested contexts */
     EMBI_PRF_CTL = 2u,     /* the box is a form control */
     EMBI_PRF_FOCUSED = 4u, /* ... and it was focused (it shows a caret or a selection) */
-    EMBI_PRF_GROUPED = 8u, /* the call is inside an opacity group: only the compositor path repeats it, in place */
+    EMBI_PRF_GROUPED = 8u, /* the call is inside an opacity group: it may change its items, not their number or kinds */
+    EMBI_PRF_OWN = 16u,    /* a stacking context root, a transform or a clip container: repeated alone only for a change of what it
+                            * paints itself (a color, a matrix that moved), never for a change of its style in general */
 };
 typedef struct embi_prec {
     const embi_frag *f;
@@ -213,8 +215,10 @@ bool embi_pb_has_deco(const embi_style *s);
 /* Whether the replay of a record of fragment f may be wrong because of what f's style gives other boxes: it sets text
  * decorations (which its descendants' text draws), it makes a stacking context or sets contain: paint, it has a transform or is
  * hidden, or it is a positioned box with a clip or the block of a ::first-line. The record of a call is marked with it when the
- * call is made (EMBI_PRF_UNSAFE), so that a call that was risky stays so for the repaint after the style stopped saying it. */
-bool embi_paint_frag_risky(const embi_pst *p, const embi_frag *f);
+ * call is made (EMBI_PRF_UNSAFE), so that a call that was risky stays so for the repaint after the style stopped saying it.
+ * own_only: the repaint is for a change of what the box paints itself (a color, a matrix that moved), which cannot change the
+ * stacking context, the containment, the transform or the clip: only hidden, spreading decorations and ::first-line count. */
+bool embi_paint_frag_risky(const embi_pst *p, const embi_frag *f, bool own_only);
 
 /* The painting of a stacking context f (its border box at kx, ky) from its own items down, under the transform xf and the
  * clip clip_parent. alpha below 1 puts it in an opacity layer. paint_ctx and plane3d.c share it. */

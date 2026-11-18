@@ -1226,9 +1226,10 @@ bool embi_view_update(emb_view *v)
         embi_doc_updates_done(v->doc);
         comp_ok = false;
     }
-    if (comp_ok && (v->paint_dirty || v->paint_other || v->force_full || v->style_paint || v->forms_touch || !v->have_prev ||
-                    scroll_pending || sb_dirty || kids_changed || anim_kept ||
-                    v->content_len[v->cur] > v->dl[v->cur].items.len)) {
+    /* (style_paint is not among them: the elements whose paint changed, their colors animating or not, are repainted by the same
+     * in-place update, which gives the frame to the restyle below when it cannot) */
+    if (comp_ok && (v->paint_dirty || v->paint_other || v->force_full || v->forms_touch || !v->have_prev || scroll_pending ||
+                    sb_dirty || kids_changed || anim_kept || v->content_len[v->cur] > v->dl[v->cur].items.len)) {
         embi_doc_flush_anim(v->doc);
         embi_view_layout(v);
         note_layout_serial(v, &lay_serial, &run_epoch);
@@ -1272,6 +1273,7 @@ bool embi_view_update(emb_view *v)
     uint32_t nprects = 0;
     uint32_t patched_len = v->content_len[v->cur];
     bool patched = false;
+    bool rect_damage = false; /* the damage is the rects the cache gave (prects), as for a patch, though the list was built */
     if (comp_ok) {
         /* the moved contexts of the list on screen are updated in place: no restyle, no layout, no build */
         save_tail(v, &old_tail, &old_n);
@@ -1317,8 +1319,17 @@ bool embi_view_update(emb_view *v)
         /* A paint that only the update's paint-only changes asked for may rebuild just the contexts they touch. */
         bool incr = (v->style_paint || v->forms_touch) && !v->paint_other && !v->force_full && v->have_prev && !scroll_pending &&
                     !sb_dirty;
+        if (incr) {
+            save_tail(v, &old_tail, &old_n); /* the scrollbars of the list on screen, for the damage below */
+        }
         paint_ms = embi_doc_paint_ex(v->doc, out, (float)v->css_w, (float)v->css_h, EMBI_VIEW_FOCUS, true, incr);
         v->content_len[next] = out->items.len;
+        /* what an incremental build replaced is the damage: the rest of the list is the one on screen */
+        rect_damage = incr && embi_doc_paint_damage(v->doc, &v->dl[v->cur], &prects, &nprects);
+        if (!rect_damage) {
+            old_tail = nullptr;
+            old_n = 0;
+        }
     }
     v->st.scroll_reused = reused == 2;
     embi_doc_emit_scrollbars(v->doc, out, sbs, nsb);
@@ -1328,10 +1339,10 @@ bool embi_view_update(emb_view *v)
     /* The damage against the list on screen, which is compared only when it belongs to the same layout. */
     bool full = v->force_full || !v->have_prev;
     uint64_t td0 = SDL_GetPerformanceCounter();
-    if (patched) {
+    if (patched || rect_damage) {
         /* A patch: the damage is the bounds of the items it replaced and of the ones that replace them, and the scrollbar items
          * that differ from the ones on screen. */
-        enum { PR_MAX = 64 };
+        enum { PR_MAX = 160 };
         float rr[PR_MAX][4];
         uint32_t nr = nprects;
         bool whole = nprects > PR_MAX / 2;

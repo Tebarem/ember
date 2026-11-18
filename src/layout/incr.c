@@ -460,6 +460,13 @@ static void pdirty_full(embi_lay_doc *ld)
 {
     ld->pover = false;
     embi_vec_clear(&ld->pdirty);
+    embi_vec_clear(&ld->pdirty_colors);
+}
+
+static void pdirty_push(embi_lay_doc *ld, embi_element *el, bool colors)
+{
+    embi_vec_push(&ld->pdirty, el);
+    embi_vec_push(&ld->pdirty_colors, (uint8_t)(colors ? 1u : 0u));
 }
 
 /* True when a transform property starting or ending on B (which makes B the containing block of its absolutely and fixed
@@ -659,18 +666,19 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
             }
             restacked = true;
         } else if (ch->cls == EMBI_SCH_PAINT && !ld->pover) {
-            embi_vec_push(&ld->pdirty, ch->el);
+            pdirty_push(ld, ch->el, ch->colors);
         }
     }
     /* CF1: an element whose paint-only attribute changed is painted again (its boxes and fragments stay) */
     for (uint32_t i = 0; i < d.norigins && !ld->pover; i++) {
         if (d.origins[i].bits == EMBI_ORIG_PAINT) {
-            embi_vec_push(&ld->pdirty, d.origins[i].el);
+            pdirty_push(ld, d.origins[i].el, false);
         }
     }
     if (restacked && !restack) {
         ld->pover = true; /* the stacking contexts changed: the paint cache cannot patch that */
         embi_vec_clear(&ld->pdirty);
+        embi_vec_clear(&ld->pdirty_colors);
     }
     if (!layout && (restack || resized)) {
         /* No box is built: the kept tree is laid out again (the partial relayout has nothing to start from). */
@@ -686,6 +694,7 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
         if (ld->pdirty.len > 4096u) {
             ld->pover = true;
             embi_vec_clear(&ld->pdirty);
+            embi_vec_clear(&ld->pdirty_colors);
         }
         ld->t_epoch = d.to_epoch;
         return EMBI_LU_PAINT;
@@ -1127,7 +1136,17 @@ void embi_layout_paint_clean(embi_layout_engine *e, const embi_document *doc)
         embi_lay_doc *ld = (embi_lay_doc *)(uintptr_t)v;
         ld->pover = false;
         ld->pdirty.len = 0;
+        ld->pdirty_colors.len = 0;
     }
+}
+
+const uint8_t *embi_layout_paint_dirty_colors(embi_layout_engine *e, const embi_document *doc)
+{
+    uint64_t v = 0;
+    if (!embi_hashmap_get(e->docs, (uint64_t)(uintptr_t)doc, &v)) {
+        return nullptr;
+    }
+    return ((const embi_lay_doc *)(uintptr_t)v)->pdirty_colors.data;
 }
 
 void embi_layout_invalidate_all(embi_layout_engine *e, const embi_document *doc)

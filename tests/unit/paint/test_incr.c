@@ -75,7 +75,16 @@ EMB_TEST(paint_only_change_rebuilds_one_context)
     EMB_CHECK(!embi_paint_cache_last_incremental(c));
     EMB_CHECK(equals_full(&h, &out));
 
-    set_class(&h, "a1", "z g"); /* inside the context of #a1 (z-index 2) */
+    /* only the colors of a context root change: its own records are repeated, no context is built */
+    set_class(&h, "a1", "z g");
+    (void)embi_layout_document(h.eng, h.doc);
+    paint_both(&h, c, &out, true);
+    EMB_CHECK(embi_paint_cache_last_incremental(c));
+    EMB_CHECK(embi_paint_cache_rebuilt(c) == 0);
+    EMB_CHECK(embi_paint_cache_last_patch(c, nullptr));
+    EMB_CHECK(equals_full(&h, &out));
+
+    set_class(&h, "a1", "z g o"); /* an outline: more than the colors of the context root change, so its context is built */
     (void)embi_layout_document(h.eng, h.doc);
     paint_both(&h, c, &out, true);
     EMB_CHECK(embi_paint_cache_last_incremental(c));
