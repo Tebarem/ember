@@ -41,9 +41,15 @@
 // shader looks the id up in the batch's table (gVsTexLut, word k = the id bound at slot k) and passes the
 // slot to the fragment shader, which samples that slot. A frame of up to 12 textures is one draw.
 //
+// Cached glyphs (KIND_GLYPH, see the glyph coverage cache in src/gpu/glyph.h): a glyph of untransformed text has its
+// Slug coverage rendered once into a cell of the coverage atlas, sampled GLYPH_SUBPX times per device px along x, and
+// its prim is the cell's device px rect. The fragment shader reads the two samples around its pixel's offset in the cell
+// and blends them, then shapes the coverage as for any text. The atlas is bound at sampler slot 12, after the 12 texture slots,
+// in every draw, so text through the cache never breaks a batch.
+//
 // Output is premultiplied. The pipeline blends ONE, ONE_MINUS_SRC_ALPHA.
 //! vs: samplers=0 storage_textures=0 storage_buffers=6 uniform_buffers=0
-//! fs: samplers=12 storage_textures=0 storage_buffers=8 uniform_buffers=0
+//! fs: samplers=13 storage_textures=0 storage_buffers=8 uniform_buffers=0
 
 #include "lib/paint.slang"
 #include "lib/outline.slang"
@@ -64,12 +70,12 @@ EMB_VS_SSBO(gVsRuns, 5);
 
 // The Slug blob buffer (src/gpu/slug.c). Fragment storage slot 6, after the six shared slots of
 // paint.slang. Every batch binds it, even one without outlines.
-EMB_FS_SSBO(fsSlugData, 18, 118, 6);
+EMB_FS_SSBO(fsSlugData, 19, 118, 6);
 
 // Fragment storage slot 7: one float, the subpixel offset in device px (-1/3, 0, 1/3) of the color
 // channel the current LCD text draw writes (render.c draws LCD text prims three times, with write
 // masks R, G and B, binding a different buffer each time). Unused by every other prim.
-EMB_FS_SSBO(fsChan, 19, 119, 7);
+EMB_FS_SSBO(fsChan, 20, 119, 7);
 
 // Text prims (solid outline prims with the text bits in the kind word's index field, mirrored from
 // render.c): bit 0 text, bit 1 LCD, bits 2..9 total stem darkening in 1/512 device px.
@@ -94,18 +100,21 @@ static const float DARKEN_BOOST = 0.84;
     [[vk::binding(vt, 2)]] Texture2DArray<float4> gFsTexT##k : register(t##k, space2); \
     [[vk::binding(vs, 2)]] SamplerState gFsTexS##k : register(s##k, space2)
 
-EMB_TEX(0, 32, 20, 40);
-EMB_TEX(1, 33, 21, 41);
-EMB_TEX(2, 34, 22, 42);
-EMB_TEX(3, 35, 23, 43);
-EMB_TEX(4, 36, 24, 44);
-EMB_TEX(5, 37, 25, 45);
-EMB_TEX(6, 38, 26, 46);
-EMB_TEX(7, 39, 27, 47);
-EMB_TEX(8, 40, 28, 48);
-EMB_TEX(9, 41, 29, 49);
-EMB_TEX(10, 42, 30, 50);
-EMB_TEX(11, 43, 31, 51);
+EMB_TEX(0, 32, 60, 80);
+EMB_TEX(1, 33, 61, 81);
+EMB_TEX(2, 34, 62, 82);
+EMB_TEX(3, 35, 63, 83);
+EMB_TEX(4, 36, 64, 84);
+EMB_TEX(5, 37, 65, 85);
+EMB_TEX(6, 38, 66, 86);
+EMB_TEX(7, 39, 67, 87);
+EMB_TEX(8, 40, 68, 88);
+EMB_TEX(9, 41, 69, 89);
+EMB_TEX(10, 42, 70, 90);
+EMB_TEX(11, 43, 71, 91);
+// Slot 12: the glyph coverage atlas (a one-layer array, coverage in the red channel), read texel by texel. Its sampler
+// is bound like the others and never used.
+EMB_TEX(12, 44, 72, 92);
 
 
 struct VSOut {
@@ -211,6 +220,14 @@ VSOut vsMain(uint vid : SV_VertexID, uint iid : SV_InstanceID)
         return o;
     }
 
+    if ((p.kind & KIND_MASK) == KIND_GLYPH && (p.kind & KIND_OUTLINE) == 0u) {
+        // A cached glyph: its rect is in device px already, and its cell holds the antialiasing fringe.
+        const float2 dev = lerp(p.rect.xy, p.rect.xy + p.rect.zw, corner);
+        o.pos = float4(dev.x / fr.viewport.x * 2.0 - 1.0, 1.0 - dev.y / fr.viewport.y * 2.0, 0.0, 1.0);
+        o.local = dev;
+        return o;
+    }
+
     if ((p.kind & KIND_OUTLINE) == 0u) {
         // Local-space expansion that puts a one device px fringe on every edge, per axis.
         const float2 pad = float2(x.padX, x.padY);
@@ -306,6 +323,65 @@ float4 sampleTex(uint slot, float2 uv, uint layer)
         default: return gFsTexT11.SampleLevel(gFsTexS11, uvl, 0);
         }
     }
+}
+
+
+// One texel of the glyph coverage atlas, at integer texel coordinates.
+float glyphTexel(int2 t)
+{
+    __target_switch
+    {
+    case spirv:
+        return gFsTexC12.Load(int4(t, 0, 0)).r;
+    default:
+        return gFsTexT12.Load(int4(t, 0, 0)).r;
+    }
+}
+
+// Coverage of a cached glyph prim at the device pixel center pos. The prim's rect is the cell's device px rect (x, y,
+// w, h, whole px), extra.xy the cell's texel origin in the atlas and extra.z the glyph's offset along x within its
+// whole px (0 to 1). A cell row holds the coverage of the glyph at offset 0 for pixel centers GLYPH_SUBPX to a px apart,
+// its texel j for the center half a px left of the rect plus j / GLYPH_SUBPX; a glyph at offset f covers the pixel at
+// cell x the way the glyph at offset 0 covers the pixel at x - f, so the pixel reconstructs the row at that point from
+// the samples around it. radii.xy is the span of samples whose pixels the glyph's Slug quad covers (its em box grown by
+// half a px): a pixel outside it is not covered, as it would not be drawn. The cell's outer columns are empty, so a read
+// clamped to the cell reads zero coverage.
+//
+// The reconstruction. Along x the coverage of a straight edge is linear in the pixel's position, with a kink where the
+// edge enters or leaves the pixel, so a row is mostly straight runs meeting at kinks. Between samples c0 and c1 the
+// pixel takes the line through them, unless the slopes on either side (c0 - c-1, c2 - c1) say that a single kink lies
+// between them: the run on each side is then extended to the point and the two meet as the kink does (the lower of the
+// two where the slope falls, as where coverage reaches full; the higher where it rises, as at the foot of a ramp). That
+// is exact for straight runs and one kink between two samples, and it never leaves the range of c0 and c1.
+float glyphCoverage(Prim p, float2 pos)
+{
+    const float2 t = pos - p.rect.xy;
+    const float u = (t.x + 0.5 - p.extra.z) * float(GLYPH_SUBPX);
+    if (u < p.radii.x || u > p.radii.y) {
+        return 0.0;
+    }
+    const float u0 = floor(u);
+    const float w = u - u0;
+    const int last = int(p.rect.z) * int(GLYPH_SUBPX) + 1;
+    const int j = int(u0);
+    const int y = int(t.y) + int(p.extra.y);
+    const int ox = int(p.extra.x);
+    const float cm = glyphTexel(int2(ox + clamp(j - 1, 0, last), y));
+    const float c0 = glyphTexel(int2(ox + clamp(j, 0, last), y));
+    const float c1 = glyphTexel(int2(ox + clamp(j + 1, 0, last), y));
+    const float c2 = glyphTexel(int2(ox + clamp(j + 2, 0, last), y));
+    const float sl = c0 - cm;
+    const float sm = c1 - c0;
+    const float sr = c2 - c1;
+    const float left = c0 + sl * w;
+    const float right = c1 - sr * (1.0 - w);
+    float cov = c0 + sm * w;
+    if (sl >= sm && sm >= sr) {
+        cov = min(left, right);
+    } else if (sl <= sm && sm <= sr) {
+        cov = max(left, right);
+    }
+    return clamp(cov, min(c0, c1), max(c0, c1));
 }
 
 
@@ -461,25 +537,7 @@ float4 sideShade(uint k, float2 u, float2 size, Border b, Xform px)
 // subpixels use 3).
 float outlineCoverageEx(float2 em, float2 foot, Prim p, float widthScale)
 {
-    ByteAddressBuffer sb = fsSlugData();
-    const uint nh = p.extraBits.w & 31u;
-    const uint nv = (p.extraBits.w >> 5) & 31u;
-    const bool evenOdd = ((p.extraBits.w >> 10) & 1u) != 0u;
-    const uint blob = p.extraBits.z;
-    const uint curveBase = 16u + 8u * (nh + nv);
-
-    const float2 bmin = p.rect.xy;
-    const float2 ext = max(p.rect.zw - p.rect.xy, float2(1e-9, 1e-9));
-    const uint jh = (uint)clamp(floor((em.y - bmin.y) / ext.y * float(nh)), 0.0, float(nh - 1u));
-    const uint jv = (uint)clamp(floor((em.x - bmin.x) / ext.x * float(nv)), 0.0, float(nv - 1u));
-
-    const SlugRay h = slugCastRay(sb, blob, 16u + 8u * jh, curveBase, em, foot.x * widthScale, true);
-    const SlugRay v = slugCastRay(sb, blob, 16u + 8u * (nh + jv), curveBase, em, foot.y, false);
-    const float ch = slugCover(h.sum, evenOdd);
-    const float cv = slugCover(v.sum, evenOdd);
-    const float wsum = h.weight + v.weight;
-    return clamp((wsum > 1e-4) ? (h.weight * ch + v.weight * cv) / wsum : 0.5 * (ch + cv),
-                 0.0, 1.0);
+    return outlineCoverageBlob(fsSlugData(), p.extraBits.z, p.extraBits.w, p.rect, em, foot, widthScale);
 }
 
 float outlineCoverage(float2 em, float2 foot, Prim p)
@@ -544,6 +602,9 @@ float4 fsMain(VSOut i) : SV_Target
     } else if (kind == KIND_PLANE) {
         // The plane's quad is its whole layer region, transparent at the edge: no edge coverage.
         cov = 1.0;
+    } else if (kind == KIND_GLYPH) {
+        const float boost = float((index >> 2) & 255u) * (DARKEN_BOOST / 512.0);
+        cov = textContrast(glyphCoverage(p, i.pos.xy), embiUnpackRGBA8(p.color), boost);
     } else {
         const float2 hb = p.rect.zw * 0.5;
         const float2 center = p.rect.xy + hb;
@@ -551,7 +612,7 @@ float4 fsMain(VSOut i) : SV_Target
     }
     float4 pm = float4(0.0, 0.0, 0.0, 0.0); // premultiplied color
 
-    if (kind == KIND_FILL) {
+    if (kind == KIND_FILL || kind == KIND_GLYPH) {
         pm = premul(embiUnpackRGBA8(p.color));
     } else if (!outline && kind == KIND_BORDER) {
         Border b = loadBorder(fsBorders(), index);

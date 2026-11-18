@@ -30,6 +30,12 @@ enum {
     /* An image that needs its own record (a sub-rect uv, or nearest sampling): the index bits hold the record index in
      * the border buffer (embi_image_rec), which carries the atlas layer and the sampling state. */
     EMBI_PRIM_IMAGE_REC = 13,
+    /* A glyph drawn from the glyph coverage cache (gpu/glyph.h). rect is the device px rect of its cell (whole px: the
+     * transform is not applied to it), extra[0..1] the cell's texel origin in the cache's atlas, extra[2] the glyph's
+     * offset along x within its whole device px (0 to 1), radii[0..1] the span of a cell row whose pixels the glyph's
+     * quad covers (in samples), and the index bits hold the text bits of a text prim (render.c). The xform and clip are
+     * the text's, as for any prim. */
+    EMBI_PRIM_GLYPH = 14,
 };
 /* Set on an outline prim (a glyph or a path, drawn by the Slug coverage in the same ubershader).
  * Its geometry is the blob's em box and its paint kind is one of the kinds above (FILL or a

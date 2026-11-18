@@ -19,8 +19,14 @@
  * "scene-retained" records it into chunks of the retained scene (gpu/scene.h, SCENE_CHUNK items each) once, and every
  * later frame draws the unchanged chunks again: it must record no prim.
  *
- *     bench_render [--budget MS]
+ *     bench_render [--budget MS] [--only KINDS] [--scale S]
  *
+ * --only KINDS  records only the scene items of these kinds, a comma-separated list of text, paths, images, fills,
+ *              borders, gradients and none (an empty scene: the fixed cost of a frame). It splits the GPU time of the
+ *              scene by kind. Default: all of them.
+ * --scale S    the device scale of the scene (default 1). The target keeps its size and the items shrink, so the
+ *              pixels shaded scale by S * S while the prims and vertices stay the same: a cost that does not follow
+ *              S * S is per prim, not per pixel.
  * --budget MS  the steady-state budget of bench_budget.h, gated on the retained scene's CPU (begin + chunk lookups + end):
  *              p95 at most MS, one draw call, and no prim recorded after the warm-up; the GPU time is reported for both
  *              modes and the full re-record is reported, neither gated (a full redraw of the glyphs is fill bound). CPU
@@ -31,6 +37,7 @@
 #include "base/base.h"
 #include "bench_budget.h"
 #include "gpu/atlas.h"
+#include "gpu/glyph.h"
 #include "gpu/path.h"
 #include "gpu/render.h"
 #include "gpu/scene.h"
@@ -295,12 +302,19 @@ static bool scene_build(scene *s, SDL_GPUDevice *dev)
     return true;
 }
 
+static double g_budget_ms;           /* --budget: 0 is off */
+static uint32_t g_only = 0x3fu;      /* --only: a bit per ITEM_ kind recorded */
+static float g_scale = 1.0f;         /* --scale: the device scale of the scene */
+
 static void scene_record(embi_frame *f, const scene *s, uint32_t first, uint32_t end)
 {
     const float uv[4] = {0.1f, 0.1f, 0.9f, 0.9f};
     const embi_stop stops[2] = {{0.0f, 0xffffffffu}, {1.0f, 0xff000000u}};
     for (uint32_t i = first; i < end; i++) {
         const scene_item *it = &s->items[i];
+        if ((g_only & (1u << it->kind)) == 0) {
+            continue;
+        }
         const float rect[4] = {it->x, it->y, it->w, it->h};
         const float radii[4] = {4.0f, 4.0f, 4.0f, 4.0f};
         switch (it->kind) {
@@ -337,7 +351,6 @@ static void scene_record(embi_frame *f, const scene *s, uint32_t first, uint32_t
     }
 }
 
-static double g_budget_ms; /* --budget: 0 is off */
 
 /* The retained mode: the scene in chunks of SCENE_CHUNK items, each looked up by its key and recorded only when missing. */
 static void scene_record_retained(embi_frame *f, const scene *s)
@@ -391,6 +404,8 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r, bool retained)
     uint64_t recorded = 0; /* prims recorded into the retained scene after the warm-up */
     bb_scn bs;
     bb_init(&bs, retained ? "scene-retained" : "scene", !retained); /* the retained mode gates its CPU only */
+    double gpu_ms[BENCH_FRAMES]; /* the retained mode's GPU times, reported apart from its gate */
+    uint32_t gpu_n = 0;
     embi_scene *sc = retained ? embi_renderer_scene(r) : nullptr;
     for (uint32_t frame = 0; frame < BENCH_WARMUP + BENCH_FRAMES; frame++) {
         SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(dev);
@@ -399,7 +414,7 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r, bool retained)
         if (retained) {
             embi_scene_begin_frame(sc);
             const embi_dev_rect none = {0, 0, 0, 0};
-            embi_frame *f = embi_frame_begin_scene(r, SCENE_W, SCENE_H, 1.0f, false, none);
+            embi_frame *f = embi_frame_begin_scene(r, SCENE_W, SCENE_H, g_scale, false, none);
             if (f != nullptr) {
                 scene_record_retained(f, s);
                 embi_frame_end(f, cmd, stex, true, 0);
@@ -409,7 +424,7 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r, bool retained)
                 recorded += embi_scene_get_stats(sc).prims_added;
             }
         } else {
-            embi_frame *f = embi_frame_begin(r, SCENE_W, SCENE_H, 1.0f);
+            embi_frame *f = embi_frame_begin(r, SCENE_W, SCENE_H, g_scale);
             if (f != nullptr) {
                 scene_record(f, s, 0, SCENE_ITEMS);
                 embi_frame_end(f, cmd, stex, true, 0);
@@ -436,6 +451,9 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r, bool retained)
             const double cpu = bench_ms(t0, t1);
             const double gpu = bench_ms(t1, t2);
             bb_add(&bs, false, cpu, gpu, gc.draws, gc.render_passes, gc.copy_passes, false, 0);
+            if (gpu_n < BENCH_FRAMES) {
+                gpu_ms[gpu_n++] = gpu;
+            }
             cpu_total += cpu;
             gpu_total += gpu;
             if (cpu > cpu_worst) {
@@ -456,10 +474,20 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r, bool retained)
                 "ms, worst %.3f ms; submit to idle mean %.3f ms, worst %.3f ms",
                 retained ? "scene-retained" : "scene", (unsigned)draws, (unsigned)BENCH_FRAMES,
                 cpu_total / (double)BENCH_FRAMES, cpu_worst, gpu_total / (double)BENCH_FRAMES, gpu_worst);
+        const embi_glyph_stats gs = embi_glyph_get_stats(embi_renderer_glyphs(r));
+        SDL_Log("bench_render: %s: glyph cache: %u cells in a %u px atlas, %llu hits, %llu glyphs left to Slug "
+                "(%llu for a full atlas), %u resets for pressure, %u other drops",
+                retained ? "scene-retained" : "scene", (unsigned)gs.cells, (unsigned)gs.side,
+                (unsigned long long)gs.hits, (unsigned long long)gs.refused, (unsigned long long)gs.full,
+                (unsigned)gs.resets, (unsigned)gs.drops);
     }
     if (retained) {
         SDL_Log("bench_render: scene-retained: %llu prims recorded after the warm-up (must be 0)",
                 (unsigned long long)recorded);
+        const double g50 = bb_quant(gpu_ms, gpu_n, 0.50);
+        const double g95 = bb_quant(gpu_ms, gpu_n, 0.95);
+        const double gmax = bb_quant(gpu_ms, gpu_n, 1.0);
+        printf("scene-retained: GPU p50/p95/max %.3f / %.3f / %.3f ms (not gated)\n", g50, g95, gmax);
         if (recorded > 0 && g_budget_ms > 0.0) {
             printf("BUDGET FAIL scene-retained: %llu prims recorded by frames that repeat the scene\n",
                    (unsigned long long)recorded);
@@ -479,13 +507,47 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r, bool retained)
 
 /* ------------------------------------------------------------------ main */
 
+/* The --only list: a bit per ITEM_ kind. An unknown name is logged and ignored. */
+static uint32_t scene_kinds(const char *list)
+{
+    static const char *const names[] = {"text", "paths", "images", "fills", "borders", "gradients"};
+    uint32_t mask = 0;
+    const char *p = list;
+    while (*p != '\0') {
+        const char *e = SDL_strchr(p, ',');
+        const size_t n = e != nullptr ? (size_t)(e - p) : SDL_strlen(p);
+        bool known = n == 4 && SDL_strncmp(p, "none", 4) == 0;
+        for (uint32_t k = 0; k < sizeof names / sizeof names[0]; k++) {
+            if (SDL_strlen(names[k]) == n && SDL_strncmp(p, names[k], n) == 0) {
+                mask |= 1u << k;
+                known = true;
+            }
+        }
+        if (!known) {
+            SDL_Log("bench_render: unknown kind '%.*s' in --only", (int)n, p);
+        }
+        p += n;
+        if (*p == ',') {
+            p++;
+        }
+    }
+    return mask;
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
         if (SDL_strcmp(argv[i], "--budget") == 0 && i + 1 < argc) {
             g_budget_ms = SDL_atof(argv[++i]);
+        } else if (SDL_strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
+            g_only = scene_kinds(argv[++i]);
+        } else if (SDL_strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
+            g_scale = (float)SDL_atof(argv[++i]);
+            if (!(g_scale > 0.0f)) {
+                g_scale = 1.0f;
+            }
         } else {
-            SDL_Log("usage: %s [--budget MS]", argv[0]);
+            SDL_Log("usage: %s [--budget MS] [--only KINDS] [--scale S]", argv[0]);
             return 0;
         }
     }

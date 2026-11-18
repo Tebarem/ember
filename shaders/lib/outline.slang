@@ -135,3 +135,29 @@ float slugCover(float s, bool evenOdd)
     }
     return min(m, 1.0);
 }
+
+// Slug coverage of the outline whose blob is at byte offset blob of sb, at em point em, with foot the device px per em
+// unit along em x and y. bands is the band word (bits 0..4 horizontal band count, 5..9 vertical, bit 10 even-odd) and
+// box the blob's em box (x0, y0, x1, y1). Returns the coverage in [0, 1]. widthScale narrows the horizontal footprint of
+// the pixel to 1 / widthScale px (the three LCD subpixels use 3). The box ubershader (box.slang) and the glyph coverage
+// cache (glyph.slang) both call it, so a cached glyph holds the coverage the ubershader would compute.
+float outlineCoverageBlob(ByteAddressBuffer sb, uint blob, uint bands, float4 box, float2 em, float2 foot,
+                          float widthScale)
+{
+    const uint nh = bands & 31u;
+    const uint nv = (bands >> 5) & 31u;
+    const bool evenOdd = ((bands >> 10) & 1u) != 0u;
+    const uint curveBase = 16u + 8u * (nh + nv);
+
+    const float2 bmin = box.xy;
+    const float2 ext = max(box.zw - box.xy, float2(1e-9, 1e-9));
+    const uint jh = (uint)clamp(floor((em.y - bmin.y) / ext.y * float(nh)), 0.0, float(nh - 1u));
+    const uint jv = (uint)clamp(floor((em.x - bmin.x) / ext.x * float(nv)), 0.0, float(nv - 1u));
+
+    const SlugRay h = slugCastRay(sb, blob, 16u + 8u * jh, curveBase, em, foot.x * widthScale, true);
+    const SlugRay v = slugCastRay(sb, blob, 16u + 8u * (nh + jv), curveBase, em, foot.y, false);
+    const float ch = slugCover(h.sum, evenOdd);
+    const float cv = slugCover(v.sum, evenOdd);
+    const float wsum = h.weight + v.weight;
+    return clamp((wsum > 1e-4) ? (h.weight * ch + v.weight * cv) / wsum : 0.5 * (ch + cv), 0.0, 1.0);
+}
