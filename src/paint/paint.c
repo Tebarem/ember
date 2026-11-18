@@ -792,7 +792,7 @@ static bool paint_track_bg_per_cell(embi_pst *p, const embi_frag *k, const embi_
     return true;
 }
 
-static void self_paint(embi_pst *p, const embi_frag *k, const float bb[4], uint32_t xf, uint32_t clip)
+static void self_paint_body(embi_pst *p, const embi_frag *k, const float bb[4], uint32_t xf, uint32_t clip)
 {
     if (k->kind != EMBI_FK_BOX || k->box == nullptr || k->box->style == nullptr) {
         return;
@@ -858,6 +858,120 @@ static void self_paint(embi_pst *p, const embi_frag *k, const float bb[4], uint3
         embi_pb_control(p, k, k->box, s, bb, xf, clip);
     }
     embi_pb_outline(p, k, s, bb, xf, clip);
+}
+
+/* ------------------------------------------------------------------ the records of the painter calls */
+
+const embi_element *embi_pb_frag_element(const embi_frag *f)
+{
+    for (const embi_box *bx = f != nullptr ? f->box : nullptr; bx != nullptr; bx = bx->parent) {
+        if (bx->el != nullptr) {
+            return bx->el;
+        }
+    }
+    return nullptr;
+}
+
+/* A call that the list can take back alone: the painters of the parts of a table (its collapsed borders and column
+ * backgrounds are painted by the table for its cells and rows) are not recorded. */
+static bool recordable(const embi_frag *k)
+{
+    if (k->box->tr != EMBI_TR_NONE || (k->flags & EMBI_FF_TABLE) != 0) {
+        return false;
+    }
+    return embi_pb_frag_element(k) != nullptr;
+}
+
+static void rec_push(embi_pst *p, const embi_frag *k, uint8_t kind, uint32_t first, uint32_t xf, uint32_t clip,
+                     const float bb[4], float lx, float ly, float baseline, uint8_t flags)
+{
+    embi_prec r;
+    memset(&r, 0, sizeof r);
+    r.f = k;
+    r.el = embi_pb_frag_element(k);
+    r.first = first;
+    r.count = p->d->items.len - first;
+    r.ctx = p->cur_ctx;
+    r.xf = xf;
+    r.clip = clip;
+    if (bb != nullptr) {
+        memcpy(r.bb, bb, sizeof r.bb);
+    }
+    r.lx = lx;
+    r.ly = ly;
+    r.baseline = baseline;
+    r.kind = kind;
+    r.flags = flags;
+    embi_vec_push(p->prec, r);
+}
+
+static void self_paint(embi_pst *p, const embi_frag *k, const float bb[4], uint32_t xf, uint32_t clip)
+{
+    if (p->prec == nullptr || p->no_rec != 0 || p->in_rec || k->kind != EMBI_FK_BOX || k->box == nullptr ||
+        k->box->style == nullptr || (k->box->flags & EMBI_BF_ANON) != 0 || embi_pb_hidden(k->box->style) || !recordable(k)) {
+        /* also when nested in a recorded call (an inline SVG's shapes, replaced content): such an element is not repainted alone */
+        const embi_element *uel = nullptr;
+        if (p->prec != nullptr && p->unrec != nullptr && k->kind == EMBI_FK_BOX && k->box != nullptr &&
+            (k->box->flags & EMBI_BF_ANON) == 0) {
+            uel = embi_pb_frag_element(k);
+        }
+        const bool track = uel != nullptr && !p->in_rec;
+        if (track) {
+            p->ctl_flags = 0;
+        }
+        self_paint_body(p, k, bb, xf, clip);
+        if (uel != nullptr) {
+            /* a form control painted here has no record to repaint: the flags tell a blink or a value change to build its
+             * context again (a control inside a group, or with an opacity or a filter of its own) */
+            const uint8_t cf = track ? (uint8_t)(p->ctl_flags & (EMBI_PRF_CTL | EMBI_PRF_FOCUSED)) : 0u;
+            bool added = false;
+            uint64_t *v = embi_hashmap_ref(p->unrec, (uint64_t)(uintptr_t)uel, 1, &added);
+            *v = (*v & ~(uint64_t)(EMBI_PRF_CTL | EMBI_PRF_FOCUSED)) | 1u | cf;
+        }
+        if (track) {
+            p->ctl_flags = 0;
+        }
+        return;
+    }
+    uint32_t first = p->d->items.len;
+    bool ctxroot = p->rec_ctxroot;
+    p->rec_ctxroot = false;
+    p->in_rec = true;
+    p->rec_unsafe = false;
+    p->ctl_flags = 0;
+    float raw[4] = {bb[0], bb[1], bb[2], bb[3]};
+    self_paint_body(p, k, bb, xf, clip);
+    p->in_rec = false;
+    uint8_t flags = p->ctl_flags;
+    /* what makes a repeat of the call wrong is decided now as well as when the element is repainted: a record that was risky
+     * (an abspos clip, a ::first-line) is rebuilt by context even when the style no longer says so */
+    if (ctxroot || p->rec_unsafe || embi_pb_has_deco(k->box->style) || embi_paint_frag_risky(p, k)) {
+        flags |= EMBI_PRF_UNSAFE;
+    }
+    rec_push(p, k, EMBI_PR_SELF, first, xf, clip, raw, 0.0f, 0.0f, 0.0f, flags);
+}
+
+bool embi_paint_frag_risky(const embi_pst *p, const embi_frag *f)
+{
+    if (f->kind != EMBI_FK_BOX || f->box == nullptr || f->box->style == nullptr) {
+        return false;
+    }
+    const embi_style *s = f->box->style;
+    if ((f->flags & (EMBI_FF_STACKING)) != 0 || embi_pb_hidden(s) || contains_paint(s) || embi_pb_has_deco(s) ||
+        embi_lay_has_transform(s)) {
+        return true;
+    }
+    if ((f->box->flags & EMBI_BF_ABSPOS) != 0) {
+        const embi_value *v = embi_style_value(s, EMBI_PROP_clip);
+        if (v != nullptr && v->kind == EMBI_V_LIST) {
+            return true;
+        }
+    }
+    if (p->se != nullptr && f->box->kind == EMBI_BK_BLOCK && f->box->el != nullptr &&
+        embi_style_generated(p->se, (embi_element *)(uintptr_t)f->box->el, EMBI_PE_FIRST_LINE) != nullptr) {
+        return true; /* the text of its lines takes the color of its ::first-line */
+    }
+    return false;
 }
 
 static void walk(embi_pst *p, const embi_frag *f, float ox, float oy, uint32_t xf, uint32_t clip, int ph);
@@ -1532,8 +1646,8 @@ static void walk(embi_pst *p, const embi_frag *f, float ox, float oy, uint32_t x
 static void finish_layer(embi_pst *p, uint32_t begin, uint32_t ctx_index, float alpha);
 
 /* The text fragment c of a line (the line's origin lx, ly and baseline). */
-static void paint_text_frag(embi_pst *p, const embi_frag *c, float lx, float ly, float baseline, uint32_t xf,
-                            uint32_t clip)
+static void paint_text_frag_body(embi_pst *p, const embi_frag *c, float lx, float ly, float baseline, uint32_t xf,
+                                 uint32_t clip)
 {
     float rect[4] = {lx + c->x, ly + c->y, c->w, c->h};
     /* Text raised or lowered by vertical-align sits on its own baseline: the top of its fragment plus the
@@ -1545,6 +1659,39 @@ static void paint_text_frag(embi_pst *p, const embi_frag *c, float lx, float ly,
     }
     if (!embi_pb_marker_shape(p, c, c->box, rect, tb, xf, clip)) {
         embi_pb_text(p, c, c->box, rect, tb, baseline, xf, clip);
+    }
+}
+
+static void paint_text_frag(embi_pst *p, const embi_frag *c, float lx, float ly, float baseline, uint32_t xf,
+                            uint32_t clip)
+{
+    if (p->prec == nullptr || p->no_rec != 0 || p->in_rec || c->box == nullptr || embi_pb_frag_element(c) == nullptr) {
+        if (p->prec != nullptr && p->unrec != nullptr && c->box != nullptr) {
+            const embi_element *el = embi_pb_frag_element(c);
+            if (el != nullptr) {
+                bool added = false;
+                (void)embi_hashmap_ref(p->unrec, (uint64_t)(uintptr_t)el, 1, &added); /* keeps the control bits it may have */
+            }
+        }
+        paint_text_frag_body(p, c, lx, ly, baseline, xf, clip);
+        return;
+    }
+    uint32_t first = p->d->items.len;
+    paint_text_frag_body(p, c, lx, ly, baseline, xf, clip);
+    rec_push(p, c, EMBI_PR_TEXT, first, xf, clip, nullptr, lx, ly, baseline, 0);
+}
+
+static void prec_text(embi_pst *p, const embi_prec *r)
+{
+    paint_text_frag_body(p, r->f, r->lx, r->ly, r->baseline, r->xf, r->clip);
+}
+
+void embi_paint_replay(embi_pst *p, const embi_prec *r)
+{
+    if (r->kind == EMBI_PR_SELF) {
+        self_paint_body(p, r->f, r->bb, r->xf, r->clip);
+    } else {
+        prec_text(p, r);
     }
 }
 
@@ -1574,6 +1721,7 @@ static const embi_frag *paint_inline_group(embi_pst *p, const embi_frag *g, floa
         open.kind = EMBI_DI_LAYER_BEGIN;
         open.f[0] = alpha;
         embi_vec_push(&d->items, open);
+        p->no_rec++; /* the group may fold into one item or vanish: what is inside is not recorded */
     }
     float kx, ky;
     child_origin(p, g, lx, ly, &kx, &ky);
@@ -1600,6 +1748,7 @@ static const embi_frag *paint_inline_group(embi_pst *p, const embi_frag *g, floa
         c = c->next;
     }
     if (layer) {
+        p->no_rec--;
         finish_layer(p, begin, p->cur_ctx, alpha);
     }
     return c;
@@ -1805,6 +1954,18 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
     uint32_t ctx_index = d->ctxs.len;
     embi_dctx c = {d->items.len, 0, parent_ctx};
     embi_vec_push(&d->ctxs, c);
+    if (p->in_rec) {
+        p->rec_unsafe = true; /* a context nested in a recorded call (a foreignObject's) */
+    }
+    const uint32_t rmark = p->prec != nullptr ? p->prec->len : 0;
+    if (p->prec != nullptr) {
+        embi_prec mk;
+        memset(&mk, 0, sizeof mk);
+        mk.kind = EMBI_PR_CTX;
+        mk.first = d->items.len;
+        mk.ctx = ctx_index;
+        embi_vec_push(p->prec, mk);
+    }
     if (p->rec != nullptr) {
         embi_pctx_rec r = {f, kx, ky, p->rec_xf_parent, p->rec_clip_parent, parent_ctx, 0};
         embi_vec_push(p->rec, r);
@@ -1823,6 +1984,9 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
     embi_pb_comp_scan(es, &cc);
     bool comp = embi_pb_comp_group(&cc);
     bool layer = alpha < 1.0f || fx_n > 0 || comp;
+    if (layer) {
+        p->no_rec++;
+    }
     const uint32_t nblend0 = p->nblend;
     if (comp) {
         const embi_frag *ef = root_ctx ? p->html : f;
@@ -1855,7 +2019,9 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
         ps.el = f->box->el;
         embi_vec_push(&p->pers, ps);
     }
+    p->rec_ctxroot = true;
     self_paint(p, f, bb, xf, clip_parent);
+    p->rec_ctxroot = false;
     /* The first items of a context that is not a group are its own backdrop-filter items: the isolated group of a blending
      * descendant starts after them. */
     uint32_t iso_at = d->items.len;
@@ -1915,6 +2081,31 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
                    (p->nblend != nblend0 || (cc.backdrop_root && p->nbackdrop != nbackdrop1));
     if (isolate) {
         embi_pb_isolate_from(p, iso_at, ctx_index);
+        if (p->prec != nullptr) {
+            /* the group wraps items the records name: the records of the context's content go, its marker stays */
+            if (p->unrec != nullptr) {
+                /* the elements of the dropped records have no record to repaint: they are repainted by context, and a form
+                 * control among them is known as one (a blink or a value change must reach it) */
+                for (uint32_t k = rmark; k < p->prec->len; k++) {
+                    const embi_prec *dr = &p->prec->data[k];
+                    if (dr->el == nullptr) {
+                        continue;
+                    }
+                    bool added = false;
+                    uint64_t *v = embi_hashmap_ref(p->unrec, (uint64_t)(uintptr_t)dr->el, 1, &added);
+                    *v |= 1u | (uint64_t)(dr->flags & (EMBI_PRF_CTL | EMBI_PRF_FOCUSED));
+                }
+            }
+            p->prec->len = rmark;
+            for (uint32_t k = ctx_index; k < d->ctxs.len; k++) {
+                embi_prec mk;
+                memset(&mk, 0, sizeof mk);
+                mk.kind = EMBI_PR_CTX;
+                mk.first = d->ctxs.data[k].first;
+                mk.ctx = k;
+                embi_vec_push(p->prec, mk);
+            }
+        }
     }
     if (layer || isolate) {
         p->nblend = nblend0; /* the blends inside are absorbed by the group */
@@ -1923,6 +2114,7 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
         }
     }
     if (layer) {
+        p->no_rec--;
         finish_layer(p, begin, ctx_index, alpha);
     } else {
         d->ctxs.data[ctx_index].end = d->items.len;
@@ -2031,6 +2223,27 @@ bool embi_paint_begin(embi_pst *pp, embi_dl *d, const embi_layout_engine *e, con
     embi_pst p;
     memset(&p, 0, sizeof p);
     p.rec = pp->rec;
+    p.prec = pp->prec;
+    p.unrec = pp->unrec;
+    p.ctlc = pp->ctlc;
+    p.sc = pp->sc;
+    if (p.sc != nullptr) {
+        /* the vectors and maps of the walk are the caller's, kept from build to build (embi_paint_end gives them back) */
+        p.pend = p.sc->pend;
+        p.pers = p.sc->pers;
+        p.ord = p.sc->ord;
+        p.oks = p.sc->oks;
+        p.units = p.sc->units;
+        p.keys = p.sc->keys;
+        p.sibs = p.sc->sibs;
+        p.sibs_done = p.sc->sibs_done;
+        p.scr = p.sc->scr;
+        p.pend.len = p.pers.len = p.ord.len = p.oks.len = p.units.len = p.keys.len = 0;
+        embi_hashmap_clear(&p.sibs);
+        embi_hashmap_clear(&p.sibs_done);
+        embi_hashmap_clear(&p.scr);
+    }
+    p.run_epoch = embi_layout_run_epoch((embi_layout_engine *)(uintptr_t)e, doc);
     p.d = d;
     p.cfg = cfg != nullptr ? cfg : &k_default_cfg;
     p.vw = cfg != nullptr && cfg->viewport_w > 0.0f ? cfg->viewport_w : root->w;
@@ -2146,9 +2359,34 @@ void embi_pb_paint_foreign(embi_pst *p, const embi_element *fo, uint32_t xf, uin
     embi_pb_paint_body(p, f, 0.0f, 0.0f, bb, xf, clip, p->cur_ctx, 1.0f);
 }
 
+void embi_pscratch_free(embi_pscratch *s)
+{
+    embi_vec_free(&s->pend);
+    embi_vec_free(&s->pers);
+    embi_vec_free(&s->ord);
+    embi_vec_free(&s->oks);
+    embi_vec_free(&s->units);
+    embi_vec_free(&s->keys);
+    embi_hashmap_free(&s->sibs);
+    embi_hashmap_free(&s->sibs_done);
+    embi_hashmap_free(&s->scr);
+}
+
 void embi_paint_end(embi_pst *pp)
 {
     embi_pst p = *pp;
+    if (p.sc != nullptr) {
+        p.sc->pend = p.pend;
+        p.sc->pers = p.pers;
+        p.sc->ord = p.ord;
+        p.sc->oks = p.oks;
+        p.sc->units = p.units;
+        p.sc->keys = p.keys;
+        p.sc->sibs = p.sibs;
+        p.sc->sibs_done = p.sibs_done;
+        p.sc->scr = p.scr;
+        return;
+    }
     embi_vec_free(&p.pend);
     embi_vec_free(&p.pers);
     embi_vec_free(&p.ord);

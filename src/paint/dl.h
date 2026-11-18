@@ -350,6 +350,11 @@ uint32_t embi_dl_add_path(embi_dl *d, struct embi_path *path, uint64_t hash);
 void embi_dl_copy_paths(embi_dl *dst, const embi_dl *src);
 /* Another table entry for the path at index pi (one more reference); returns the new index. */
 uint32_t embi_dl_share_path(embi_dl *d, uint32_t pi);
+/* dst takes a reference to the entries of src's table that it does not have yet (those from dst->paths.len on); the
+ * incremental paint cache hands its master's new paths to the list on screen. */
+void embi_dl_take_paths(embi_dl *dst, const embi_dl *src);
+/* Drops the entries of the table from n on (their references). */
+void embi_dl_trim_paths(embi_dl *d, uint32_t n);
 
 void embi_dl_init(embi_dl *d);
 /* Empties the list and keeps its arrays. */

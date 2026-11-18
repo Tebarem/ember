@@ -142,3 +142,26 @@ bool embi_paint_cache_last_incremental(const embi_paint_cache *c);
 uint64_t embi_paint_cache_count(const embi_paint_cache *c, bool incremental);
 /* Whether two lists draw the same: the items, the contexts and the clips and transforms they name, compared by content. */
 bool embi_dl_equal(const embi_dl *a, const embi_dl *b);
+
+/* ---- Patches below the context grain ---- */
+
+/* What the caller knows changed without the layout saying so (embi_paint_cache_touch): the next incremental paint repaints
+ * the focused control (a caret blink, a selection) or every form control (a value or a state changed). */
+enum {
+    EMBI_TOUCH_NONE = 0,
+    EMBI_TOUCH_FOCUSED = 1,
+    EMBI_TOUCH_CONTROLS = 2,
+};
+void embi_paint_cache_touch(embi_paint_cache *c, int mode);
+/* Updates the list that was handed out by the last embi_paint_document_incr call in place, when the change since is a patch
+ * of single elements (hover, a caret, a control's state): *content_len is the length of the page part of the list (what
+ * follows is the caller's scrollbars; the items after content_len are kept and move with the edits, so the caller
+ * cuts and re-emits them as it does after a scroll). Returns 1 when the list was patched, with the page-px rectangles
+ * to repaint in *rects (valid until the next call; the bounds of the replaced items and of the new ones, not yet in device
+ * pixels), 0 when it cannot (nothing was changed: call embi_paint_document_incr). */
+int embi_paint_document_patch(embi_paint_cache *c, embi_dl *list, uint32_t *content_len, embi_layout_engine *e,
+                              const embi_document *doc, const embi_paint_cfg *cfg, const float (**rects)[4], uint32_t *nrects);
+/* Of the last call: whether it changed the list by patches of single elements only, and the items they replaced. */
+bool embi_paint_cache_last_patch(const embi_paint_cache *c, uint32_t *items);
+/* The form controls whose text the cache keeps shaped. */
+uint32_t embi_paint_cache_controls(const embi_paint_cache *c);

@@ -95,6 +95,12 @@ struct emb_view {
     bool paint_dirty, force_full, need_present, closed;
     bool scroll_dirty;         /* scroll60: a scroll offset changed since the last paint (no other reason is implied) */
     bool sbar_dirty;           /* the hover of a styled scrollbar's thumb changed: its bars are made again */
+    bool paint_other;          /* a paint reason that is neither a restyle nor a layout nor a form tick (a canvas, a frame, the state the
+                                * rules first read): the display list is built in full, not patched */
+    bool forms_touch;          /* a form control changed or the caret blinked (the paint cache repaints those controls) */
+    void *sbs_buf;             /* scratch of the frame, kept (the scrollbars to draw, the scrollbar items on screen) */
+    uint32_t sbs_cap, tail_cap;
+    void *tail_buf;
     bool style_paint;          /* W6b: the last update changed only paint properties (no other reason to repaint) */
     bool failed;               /* windowed: the loop stopped on an error (the GPU kept failing) */
     bool shown;                /* windowed: the window was shown (it stays hidden until the first frame is presented) */

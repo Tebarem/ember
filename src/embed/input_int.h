@@ -30,6 +30,8 @@ bool embi_input_control_state(void *user, const struct embi_element *el, void *o
 /* Whether the form state or the caret blink changed since the last frame, so the display list needs a rebuild (the damage then
  * covers only what differs). Called by the view's update. */
 bool embi_input_forms_tick(emb_view *v);
+/* Like embi_input_forms_tick: 0 nothing changed, 1 only the caret blinked, 2 a control's value or state changed. */
+int embi_input_forms_tick_ex(emb_view *v);
 /* A form submission (W5e): true when the form-aware hook took it. */
 bool embi_input_navigate_form(emb_view *v, embi_str method, embi_str url, embi_str body, embi_str ctype);
 /* Windowed views: the SDL text input is on while a text control has the focus, with the caret rectangle (view CSS px)
