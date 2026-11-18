@@ -75,6 +75,7 @@ struct embi_doc {
     bool no_script;       /* scripts are off for this document (the view's script flag) */
     embi_script *script;  /* W5c: the event loop, timers and scripts of the document (script.c) */
     embi_animator *anim;  /* W6c: the animations of the document (frame.c) */
+    uint32_t comp_patches; /* frames whose animations updated the list on screen in place */
     embi_css_sheet **author;  /* W7d: the document's own sheets (<style>, <link>), in tree order: references held */
     uint32_t nauthor;
     embi_css_sheet **adopted; /* W7d: document.adoptedStyleSheets, in order: references held */
@@ -1537,6 +1538,45 @@ int embi_doc_paint_patch(embi_doc *d, embi_dl *list, uint32_t *content_len, floa
     }
     *ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
     return r;
+}
+
+bool embi_doc_comp_pending(const embi_doc *d)
+{
+    return d->dom != nullptr && d->pcache != nullptr && embi_animator_comp_pending(d->anim);
+}
+
+int embi_doc_paint_anim(embi_doc *d, embi_dl *list, uint32_t *content_len, float vw, float vh, uint32_t focus_rgba,
+                        const float (**rects)[4], uint32_t *nrects, double *ms)
+{
+    uint64_t t0 = SDL_GetPerformanceCounter();
+    int r = 0;
+    if (d->dom != nullptr && d->pcache != nullptr) {
+        embi_paint_cfg cfg;
+        paint_cfg(d, &cfg, vw, vh, focus_rgba);
+        uint32_t n = 0;
+        const embi_style_live *upd = embi_animator_updates(d->anim, &n);
+        r = embi_paint_document_anim(d->pcache, list, content_len, d->eng, d->dom, &cfg, upd, n, rects, nrects);
+        if (r != 0) {
+            d->comp_patches++;
+        }
+    }
+    *ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+    return r;
+}
+
+void embi_doc_updates_done(embi_doc *d)
+{
+    embi_animator_updates_done(d->anim);
+}
+
+void embi_doc_flush_anim(embi_doc *d)
+{
+    embi_animator_flush(d->anim);
+}
+
+uint32_t embi_doc_comp_patches(const embi_doc *d)
+{
+    return d->comp_patches;
 }
 
 int embi_doc_paint_scroll(embi_doc *d, embi_dl *list, uint32_t content_len, float vw, float vh, uint32_t focus_rgba, embi_scroll_damage *dmg, double *ms)

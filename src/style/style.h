@@ -306,9 +306,26 @@ typedef struct embi_style_anim_hooks {
     /* Optional: true when el has no animation state (no animation or transition of its own, nothing held for it), so its
      * slot holds the base style the cascade gave it (embi_style_enter_custom_only). */
     bool (*idle)(void *user, const embi_element *el);
+    /* Optional: called at the start of every embi_style_resolve_document. The animation layer samples transform and opacity
+     * without restyling (compositor animations); the style slots of those elements then lag behind their animated values, and
+     * the flush marks them for the restyle that follows. */
+    void (*flush)(void *user);
+    /* Optional: the animated value of prop (transform or opacity) of el that is newer than its style slot, or nullptr when
+     * the slot is current. The painter and the hit test read it instead of the slot. */
+    const embi_value *(*live)(void *user, const embi_element *el, embi_prop_id prop);
 } embi_style_anim_hooks;
 /* Installs (or, with nullptr, removes) the hooks of the engine. The engine restyles everything on the next resolve. */
 void embi_style_set_anim_hooks(embi_style_engine *e, const embi_style_anim_hooks *h);
+/* The animated value of prop (transform or opacity) of el when it is newer than the element's style slot, else nullptr (read
+ * the style). Cheap when nothing lags. */
+const embi_value *embi_style_live_value(const embi_style_engine *e, const embi_element *el, embi_prop_id prop);
+/* One element whose compositor values moved since its style slot was written: the values it holds now (nullptr: that
+ * property did not move). The pointers stay valid until the element is sampled again. */
+typedef struct embi_style_live {
+    const embi_element *el;
+    const embi_value *transform;
+    const embi_value *opacity;
+} embi_style_live;
 /* Marks el for a restyle of its own style at the next resolve (an animation moved), and the document dirty. */
 void embi_style_mark_element(embi_style_engine *e, embi_element *el);
 /* W8b (state_mark.c): the checkedness of a checkbox or radio or the selectedness of an option el changed without a DOM

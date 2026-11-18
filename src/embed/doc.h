@@ -184,6 +184,15 @@ void embi_doc_paint_touch(embi_doc *d, int mode);
  * *rects (valid until the next paint) and *content_len the new length of the page; 0 when it cannot (nothing changed). */
 int embi_doc_paint_patch(embi_doc *d, embi_dl *list, uint32_t *content_len, float vw, float vh, uint32_t focus_rgba,
                          const float (**rects)[4], uint32_t *nrects, double *ms);
+/* Compositor animations (see embi_paint_document_anim): whether the animator holds transform or opacity samples that no
+ * restyle has taken, and the in-place update of the list on screen with them (0 cannot, 1 patched). After a successful update call
+ * embi_doc_updates_done; when it is not possible, embi_doc_flush_anim makes the elements restyle at the next layout. embi_doc_comp_patches counts the frames that were updated in place. */
+bool embi_doc_comp_pending(const embi_doc *d);
+int embi_doc_paint_anim(embi_doc *d, embi_dl *list, uint32_t *content_len, float vw, float vh, uint32_t focus_rgba,
+                        const float (**rects)[4], uint32_t *nrects, double *ms);
+void embi_doc_updates_done(embi_doc *d);
+void embi_doc_flush_anim(embi_doc *d);
+uint32_t embi_doc_comp_patches(const embi_doc *d);
 /* Whether the last cached paint changed the list by patches of single elements only, and the items they replaced. */
 bool embi_doc_last_paint_patch(const embi_doc *d, uint32_t *items);
 /* scroll60: a paint after a change of scroll offsets only: the list on screen (its first content_len items are the page) is

@@ -84,7 +84,27 @@ struct el_state {
     bool imp_flags[EMBI_IMP_MAX];
     uint32_t nimp;
     bool animating;             /* the last sample was time-varying */
+    /* The compositor path: an element whose animations and transitions animate only transform and opacity is sampled each
+     * frame without a restyle (comp_try). comp_ok is set by the restyle that last gave its style the animated values, with
+     * the effects that restyle sampled (ceffs); anything that changes them (ver, base_gen) or ends a phase restyles. */
+    bool comp_ok;
+    uint8_t comp_mask;          /* EMBI_COMP_XF, EMBI_COMP_OP: the properties the effects and transitions animate */
+    bool comp_xf_on;            /* the slot's style has a transform, translate, rotate or scale (not none) */
+    bool comp_op_tr;            /* the slot's opacity is below 1 */
+    uint32_t comp_ver;          /* ver and base_gen when comp_ok was set */
+    uint64_t comp_gen;
+    EMBI_VEC(embi_anim_effect) ceffs;
+    bool stale;                 /* cv_* are newer than the style slot (the element is in an->stale) */
+    uint8_t cv_mask;            /* the properties cv_* holds */
+    embi_value cv_xf, cv_op;    /* the sampled transform (deep copy in cvar) and opacity (a number) */
+    embi_arena cvar;
+    uint64_t tick_no;           /* the frame step that put the element in an->tick */
+    uint8_t tick_flags;
 };
+#define EMBI_COMP_XF 1u
+#define EMBI_COMP_OP 2u
+#define EMBI_TICK_MOVE 1u       /* an animation or transition of the element moves */
+#define EMBI_TICK_RESTYLE 2u    /* something changed that the restyle must see (a phase, an event, an end) */
 
 typedef struct an_event {
     int kind;                   /* EMBI_CEV_*, or -1 for an animation event of a (EMBI_ANN_EV_*) */
@@ -140,6 +160,12 @@ struct embi_animator {
     bool want;
     uint32_t marked;
     bool in_frame;
+    /* The compositor path. tick: the elements whose animations moved in this frame step; stale: those whose live values are
+     * newer than their style slot; upd: what the painter applies after a frame step that sampled. */
+    EMBI_VEC(el_state *) tick;
+    EMBI_VEC(el_state *) stale;
+    EMBI_VEC(embi_style_live) upd;
+    uint64_t comp_samples;      /* elements sampled without a restyle, in all */
     /* The scratch of one sample (reset once the overlay is built). The values an overlay puts in a style are deep copies in a
      * value block of the style engine, which lives as long as a style group points into it (style.h, value blocks). */
     embi_arena scratch;

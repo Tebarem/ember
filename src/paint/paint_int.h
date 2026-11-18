@@ -49,7 +49,17 @@ typedef struct embi_pctx_rec {
     const embi_frag *f;
     float kx, ky;
     uint32_t xf_parent, clip_parent, parent_ctx, sub_end;
+    /* What the context made in the tables of the list, so that an animation of its transform or opacity can move it in place:
+     * the transform entries [xf_lo, xf_hi) and clip entries [clip_lo, clip_hi) made while it was painted (its own and those of
+     * what it nests), its own transform entry (0: it has none), and EMBI_PCF_* flags. */
+    uint32_t xf_lo, xf_hi, clip_lo, clip_hi, xf_own;
+    uint8_t flags;
 } embi_pctx_rec;
+enum {
+    EMBI_PCF_PLAIN = 1u, /* painted by paint_ctx as a plain 2D context (no 3D plane, no foreignObject, not the root's) */
+    EMBI_PCF_LAYER = 2u, /* the context's first item is its own LAYER_BEGIN (an opacity below 1 that was not folded) */
+    EMBI_PCF_GRPIN = 4u, /* painted inside a plain opacity group of an enclosing context: its records are EMBI_PRF_GROUPED */
+};
 typedef EMBI_VEC(embi_pctx_rec) embi_pctx_vec;
 
 /* what one element emitted as itself, to repaint it alone. A record is one call of the painter of a box (self_paint:
@@ -61,6 +71,7 @@ enum {
     EMBI_PRF_UNSAFE = 1u,  /* the call cannot be repeated alone: a stacking context root, a clip container, decorations, nested contexts */
     EMBI_PRF_CTL = 2u,     /* the box is a form control */
     EMBI_PRF_FOCUSED = 4u, /* ... and it was focused (it shows a caret or a selection) */
+    EMBI_PRF_GROUPED = 8u, /* the call is inside an opacity group: only the compositor path repeats it, in place */
 };
 typedef struct embi_prec {
     const embi_frag *f;
@@ -147,6 +158,8 @@ typedef struct embi_pst {
                                    * html form one stacking context (CSS 2.1 9.9.1: the root element's context) */
     embi_pctx_vec *rec;           /* W6b: records the stacking contexts (nullptr: not recorded) */
     uint32_t rec_xf_parent, rec_clip_parent; /* W6b: the parent state paint_ctx gave the context being recorded */
+    uint32_t rec_xf_lo, rec_xf_own;          /* the transform table length before paint_ctx made the context's transform, and that entry */
+    bool rec_plain;                          /* the context being recorded was painted by paint_ctx's plain path */
     /* The root context's box origin and transform before its scroll offset (set when its body is painted): a fixed box of
      * the viewport is placed with them, so the viewport's scroll does not move it (embi_lay_frag_vp_fixed). */
     float vp_x, vp_y;
@@ -164,6 +177,7 @@ typedef struct embi_pst {
     bool mask_svg;                /* R4e: the mask layer just painted is an SVG mask (url(#id)): its items hold the mask value as alpha */
     /* the records of the painter calls */
     embi_prec_vec *prec;          /* records the painter calls of the elements (nullptr: not recorded) */
+    uint32_t grp;                 /* inside a plain opacity group whose items are recorded (EMBI_PRF_GROUPED) */
     uint32_t no_rec;              /* inside an opacity or effect group: its items move when the group closes, so nothing is recorded */
     bool in_rec;                  /* inside a recorded call (what it paints nested is part of it) */
     bool rec_unsafe;              /* the recorded call painted something that cannot be repeated alone (a nested context) */
@@ -184,6 +198,12 @@ bool embi_paint_begin(embi_pst *p, embi_dl *d, const embi_layout_engine *e, cons
 void embi_paint_end(embi_pst *p);
 void embi_paint_reenter(embi_pst *p, const embi_frag *f, float kx, float ky, uint32_t xf_parent, uint32_t clip_parent,
                         uint32_t parent_ctx);
+/* The transform that paint_ctx gives the stacking context f (its border box at kx, ky) under the transform entry xf_parent: the
+ * 2D matrix of the entry it would make, with live (nullptr: none) in place of the style's transform. Returns 0 when the context
+ * has no transform of its own (its content is under xf_parent), 1 with m set, and -1 when it cannot be moved by editing a
+ * table entry (a 3D plane, a perspective, a singular matrix): the caller builds it again. */
+int embi_paint_ctx_matrix(embi_pst *p, const embi_frag *f, float kx, float ky, uint32_t xf_parent, const embi_value *live,
+                          float m[6]);
 /* makes the call of record r again (into p's list, which must share the tables of the list r was made in). */
 void embi_paint_replay(embi_pst *p, const embi_prec *r);
 /* The element a fragment paints for: the nearest element of its box and the boxes above it (nullptr for none). */

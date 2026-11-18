@@ -40,6 +40,15 @@ bool embi_lay_has_transform(const embi_style *s);
  * transform, about transform-origin (with its z). vw and vh are the viewport for vw/vh units and rem the root font size (rem units; 16 when not above 0). Returns false (out is
  * the identity) when the style has no transform. */
 bool embi_lay_box_matrix(const embi_style *s, const float bb[4], float vw, float vh, float rem, embi_m4 *out);
+/* As embi_lay_box_matrix, with live (not nullptr) in place of the style's transform: the animated value of a box whose
+ * style slot lags behind its animation. The style must have a transform (any of the four properties) or live must. */
+bool embi_lay_box_matrix_live(const embi_style *s, const embi_value *live, const float bb[4], float vw, float vh, float rem,
+                              embi_m4 *out);
+/* As embi_lay_box_matrix for the box b of an element: the transform it has now, which is the live value of a running
+ * compositor animation (embi_style_live_value in se) when the style slot lags behind it. The one way for a reader of
+ * geometry to see the transform of a box that may be animated. */
+bool embi_lay_box_matrix_box(const embi_style_engine *se, const embi_box *b, const float bb[4], float vw, float vh, float rem,
+                             embi_m4 *out);
 /* The matrix that the perspective of a box gives to its children: T(po) * P * T(-po) with the box's perspective-origin
  * (perspective: none gives false and the identity). */
 bool embi_lay_perspective_matrix(const embi_style *s, const float bb[4], float vw, float vh, float rem, embi_m4 *out);

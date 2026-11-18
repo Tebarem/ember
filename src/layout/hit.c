@@ -1251,7 +1251,7 @@ static const embi_element *hit_ctx(hit_st *h, const embi_frag *f, float kx, floa
     }
     float bb[4] = {kx, ky, f->w, f->h};
     embi_m4 om, rel;
-    embi_lay_box_matrix(s, bb, h->vw, h->vh, h->rem, &om);
+    embi_lay_box_matrix_box(embi_layout_style_engine(h->eng), f->box, bb, h->vw, h->vh, h->rem, &om);
     if (!embi_m4_invertible(&om)) {
         return nullptr;
     }

@@ -380,10 +380,11 @@ static void about_origin(embi_m4 *m, double ox, double oy, double oz)
     embi_m4_mul(m, &tb, m);
 }
 
-bool embi_lay_box_matrix(const embi_style *s, const float bb[4], float vw, float vh, float rem, embi_m4 *out)
+bool embi_lay_box_matrix_live(const embi_style *s, const embi_value *live, const float bb[4], float vw, float vh, float rem,
+                              embi_m4 *out)
 {
     embi_m4_identity(out);
-    if (!embi_lay_has_transform(s)) {
+    if (!embi_lay_has_transform(s) && !xform_active(live)) {
         return false;
     }
     lenenv e = {vw, vh, font_size_px(s), rem > 0.0f ? rem : 16.0f};
@@ -391,7 +392,7 @@ bool embi_lay_box_matrix(const embi_style *s, const float bb[4], float vw, float
     apply_list(&e, embi_style_value(s, EMBI_PROP_translate), bb, out);
     apply_list(&e, embi_style_value(s, EMBI_PROP_rotate), bb, out);
     apply_list(&e, embi_style_value(s, EMBI_PROP_scale), bb, out);
-    apply_list(&e, embi_style_value(s, EMBI_PROP_transform), bb, out);
+    apply_list(&e, live != nullptr ? live : embi_style_value(s, EMBI_PROP_transform), bb, out);
 
     double ox = bb[0] + bb[2] * 0.5, oy = bb[1] + bb[3] * 0.5, oz = 0.0;
     const embi_value *o = embi_style_value(s, EMBI_PROP_transform_origin);
@@ -408,6 +409,20 @@ bool embi_lay_box_matrix(const embi_style *s, const float bb[4], float vw, float
     }
     about_origin(out, ox, oy, oz);
     return true;
+}
+
+bool embi_lay_box_matrix(const embi_style *s, const float bb[4], float vw, float vh, float rem, embi_m4 *out)
+{
+    return embi_lay_box_matrix_live(s, nullptr, bb, vw, vh, rem, out);
+}
+
+bool embi_lay_box_matrix_box(const embi_style_engine *se, const embi_box *b, const float bb[4], float vw, float vh, float rem,
+                             embi_m4 *out)
+{
+    const embi_value *live = se != nullptr && b->el != nullptr && b->pe == 0
+                                 ? embi_style_live_value(se, b->el, EMBI_PROP_transform)
+                                 : nullptr;
+    return embi_lay_box_matrix_live(b->style, live, bb, vw, vh, rem, out);
 }
 
 bool embi_lay_perspective_matrix(const embi_style *s, const float bb[4], float vw, float vh, float rem, embi_m4 *out)

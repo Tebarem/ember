@@ -36,6 +36,11 @@ const embi_style *embi_style_anim_cascade_under(embi_style_engine *e, embi_eleme
     return embi_style_cascade_finish(e, sc);
 }
 
+const embi_value *embi_style_live_value(const embi_style_engine *e, const embi_element *el, embi_prop_id prop)
+{
+    return e != nullptr && e->anim.live != nullptr ? e->anim.live(e->anim.user, el, prop) : nullptr;
+}
+
 void embi_style_mark_element(embi_style_engine *e, embi_element *el)
 {
     embi_docstate *ds = el->base.doc != nullptr ? embi_style_ds_find(e, el->base.doc) : nullptr;

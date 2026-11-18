@@ -521,6 +521,9 @@ void embi_style_resolve_document(embi_style_engine *e, embi_document *doc)
     if (ds == nullptr) {
         return;
     }
+    if (e->anim.flush != nullptr) {
+        e->anim.flush(e->anim.user); /* the elements the animation layer sampled without a restyle are restyled now */
+    }
     if (!ds->dirty && ds->resolved) {
         return;
     }

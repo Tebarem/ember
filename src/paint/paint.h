@@ -161,6 +161,16 @@ void embi_paint_cache_touch(embi_paint_cache *c, int mode);
  * pixels), 0 when it cannot (nothing was changed: call embi_paint_document_incr). */
 int embi_paint_document_patch(embi_paint_cache *c, embi_dl *list, uint32_t *content_len, embi_layout_engine *e,
                               const embi_document *doc, const embi_paint_cfg *cfg, const float (**rects)[4], uint32_t *nrects);
+/* Compositor animations: the elements in upd have transform and opacity values newer than the style their boxes were built
+ * from (embi_style_live). When each of them is a stacking context of the list on screen that stays one (a plain 2D transform
+ * that stays a transform, an opacity group that stays below 1), the list is updated in place: the transform entries are
+ * recomputed, the boxes that snap to the device grid under a translation are painted again, and the opacity of the groups is
+ * set. Nothing else is touched. Returns 0 when it cannot (nothing was changed: the elements are restyled and painted as
+ * usual), 1 when it patched, with the page-px rectangles to repaint in *rects (the union of each moved context before and
+ * after; one rectangle around them all when there are many). */
+int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *content_len, embi_layout_engine *e,
+                             const embi_document *doc, const embi_paint_cfg *cfg, const embi_style_live *upd, uint32_t nupd,
+                             const float (**rects)[4], uint32_t *nrects);
 /* Of the last call: whether it changed the list by patches of single elements only, and the items they replaced. */
 bool embi_paint_cache_last_patch(const embi_paint_cache *c, uint32_t *items);
 /* The form controls whose text the cache keeps shaped. */
