@@ -41,6 +41,9 @@ void embi_renderer_destroy(embi_renderer *r);
  * thread, so the call may be made at any time after create; without a thread it works inline. */
 void embi_renderer_warm(embi_renderer *r);
 
+/* Before embi_renderer_warm: the warm-up also makes the retained scene (embi_renderer_scene) and its GPU buffers. */
+void embi_renderer_warm_scene(embi_renderer *r);
+
 /* True when a region frame (embi_frame_begin_region) can be drawn: its clear needs a pipeline that may fail to be made.
  * A caller that gets false must draw a full frame instead; embi_frame_end drops a region frame in that case. It waits
  * for the warm-up thread. */
@@ -51,6 +54,9 @@ void embi_renderer_fault_clear_pipeline(embi_renderer *r);
 
 /* Waits for the thread embi_renderer_warm started (no-op when none runs). */
 void embi_renderer_warm_wait(embi_renderer *r);
+/* Waits for every thread of the renderer (the warm-up and the region clear pipeline): the caller then submits and waits on
+ * command buffers of its own (the retained verification) with no pipeline being made at the same time. */
+void embi_renderer_settle(embi_renderer *r);
 
 /* Number of GPU buffers (storage and transfer) the renderer itself has created so far, the warm-up's
  * included. A frame that fits the warmed buffers does not raise it. */
@@ -283,6 +289,46 @@ typedef enum embi_blend {
     EMBI_BLEND_DSTIN = 1,
 } embi_blend;
 void embi_frame_set_blend(embi_frame *f, embi_blend blend);
+
+/* Retained scene (gpu/scene.h). A scene frame records into chunks of the renderer's scene instead of its own arrays, and
+ * draws the chunks it lists, in order, as one instanced draw per batch: the vertex shader finds each instance's prim
+ * through the batch's run table.
+ *
+ *     embi_scene_begin_frame(embi_renderer_scene(r));
+ *     embi_frame *f = embi_frame_begin_scene(r, w, h, scale, false, none);
+ *     if (!embi_frame_chunk_use(f, key, check)) {          // a hit lists the chunk and records nothing
+ *         embi_frame_chunk_begin(f);
+ *         ... embi_frame_* calls ...                       // indices are relative to the chunk: map them again
+ *         embi_frame_chunk_end(f, key, check, bounds);
+ *     }
+ *     ... calls outside a chunk become a volatile chunk, drawn in their place this frame only ...
+ *     embi_frame_end(f, cmd, target, true, 0);
+ *     embi_scene_end_frame(embi_renderer_scene(r));        // after the last frame that draws the scene's chunks
+ *
+ * Every chunk call (use, begin, end) closes the capture in progress, so a transform or clip index obtained before it must
+ * not be used after it. Prims are never culled against the damage of a region scene frame (a chunk must be complete): the
+ * caller leaves out the chunks that miss it. Keys must cover everything the recorded prims depend on, the frame's size,
+ * scale, text antialiasing and backdrop included; check covers the rest (a different check drops the chunk). */
+typedef struct embi_scene embi_scene;
+[[nodiscard]] embi_scene *embi_renderer_scene(embi_renderer *r);
+[[nodiscard]] embi_frame *embi_frame_begin_scene(embi_renderer *r, uint32_t width_px, uint32_t height_px,
+                                                 float device_scale, bool region, embi_dev_rect damage);
+/* Lists the chunk of key when the scene has it with this check, and returns true. False: record it. */
+bool embi_frame_chunk_use(embi_frame *f, uint64_t key, uint64_t check);
+void embi_frame_chunk_begin(embi_frame *f);
+/* bounds: the chunk's device px bounds (x0, y0, x1, y1), kept for diagnostics; may be nullptr. */
+void embi_frame_chunk_end(embi_frame *f, uint64_t key, uint64_t check, const int32_t bounds[4]);
+/* Marks the chunk of key used this frame without drawing it (a chunk the damage leaves out stays in the scene). */
+void embi_frame_chunk_touch(embi_frame *f, uint64_t key);
+/* A recorder outside the renderer (a glyph sink) left a prim out: the chunk being recorded is drawn this frame only. The
+ * renderer's own recorders note it themselves (a full outline cache, a cap). */
+void embi_frame_note_dropped(embi_frame *f);
+/* Whether the last scene frame failed (the scene was full, or its outlines did not upload): it drew nothing, not even its
+ * clear, and the caller should draw it again without the scene. */
+[[nodiscard]] bool embi_renderer_scene_failed(const embi_renderer *r);
+/* The renderer's outline cache (gpu/slug.h). */
+typedef struct embi_slug embi_slug;
+[[nodiscard]] embi_slug *embi_renderer_slug(embi_renderer *r);
 
 /* Number of draw calls recorded by the last embi_frame_end. */
 uint32_t embi_renderer_last_draw_calls(const embi_renderer *r);

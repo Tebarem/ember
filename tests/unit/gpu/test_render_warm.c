@@ -202,6 +202,38 @@ EMB_TEST(warm_larger_frame_grows_and_renders)
     rig_close(&rg);
 }
 
+/* With embi_renderer_warm_scene the warm-up also makes the retained scene and its buffers: the first scene frame then
+ * creates no GPU buffer either, and draws the same pixels. */
+EMB_TEST(warm_scene_first_scene_frame_creates_no_buffers)
+{
+    rig rg;
+    if (!rig_open(&rg, 16, 16)) {
+        rig_close(&rg);
+        EMB_SKIP("no GPU device");
+    }
+    embi_renderer_warm_scene(rg.r);
+    embi_renderer_warm(rg.r);
+    EMB_REQUIRE(embi_renderer_scene(rg.r) != nullptr); /* waits for the warm-up */
+    const uint32_t warmed = embi_renderer_buffer_creates(rg.r);
+    for (int i = 0; i < 2; i++) {
+        SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(rg.dev);
+        embi_frame *f = embi_frame_begin_scene(rg.r, rg.w, rg.h, 1.0f, false, (embi_dev_rect){0, 0, 0, 0});
+        EMB_REQUIRE(f != nullptr);
+        const float rect[4] = {0, 0, 16, 16};
+        const float radii[4] = {0, 0, 0, 0};
+        embi_frame_fill(f, rect, radii, i == 0 ? RGBA(255, 0, 0, 255) : RGBA(0, 0, 255, 255), 0, 0);
+        embi_frame_end(f, cmd, rg.tex, true, 0);
+        SDL_SubmitGPUCommandBuffer(cmd);
+        SDL_WaitForGPUIdle(rg.dev);
+        EMB_CHECK(embi_renderer_buffer_creates(rg.r) == warmed);
+    }
+    uint8_t *px = rig_read(&rg);
+    EMB_REQUIRE(px != nullptr);
+    EMB_CHECK_PIXEL(px, 16, 4, 4, 0, 0, 255, 255);
+    SDL_free(px);
+    rig_close(&rg);
+}
+
 /* Without the region clear pipeline the renderer says so (the caller then draws a full frame), the failure is
  * remembered, and a region frame that is recorded anyway is dropped without touching the target. */
 EMB_TEST(warm_missing_clear_pipeline_is_reported_and_remembered)

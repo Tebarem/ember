@@ -125,6 +125,9 @@ typedef struct embi_gfx_stats {
     uint32_t items_recorded; /* drawable items replayed into a frame (the culled ones are not counted) */
     uint32_t items_culled;   /* drawable items skipped because their bounds miss the region the frame draws */
     uint32_t batches;     /* instanced batches of the frames */
+    uint32_t items_reused;    /* drawable items drawn from chunks the retained scene kept (not recorded) */
+    uint32_t chunks_reused;   /* chunks of the retained scene drawn as they were kept */
+    uint32_t chunks_recorded; /* chunks recorded into the retained scene */
     double record_ms;     /* time spent recording and ending frames, uploads included */
     double upload_ms;     /* the part of record_ms spent uploading decoded images to the atlas */
     bool effects;         /* a layer, filter, mask, backdrop, plane, or a canvas or iframe texture was composited */
@@ -139,6 +142,21 @@ typedef int (*embi_gfx_group_fn)(const embi_dl *d, uint32_t begin, uint32_t end)
  * dm->any is false. Records into cmd; the caller submits it. Returns false when a frame could not be started. */
 bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, const embi_dl *d,
                    const embi_damage *dm, embi_gfx_group_fn group, embi_gfx_stats *st);
+
+/* The retained scene on or off, and with on its verification (EMBER_NO_RETAINED=1 and EMBER_VERIFY_RETAINED=1 set the
+ * defaults; the tests compare the paths). */
+void embi_gfx_set_retained(embi_gfx *gx, bool on, bool verify);
+
+/* EMBER_VERIFY_RETAINED=1: each draw is also recorded in full into a copy of the target, and the two are compared (at the
+ * next draw, or here, after waiting for the GPU). Returns the draws that differed; draws (may be nullptr) gets the draws
+ * compared. Both are 0 without the variable. */
+uint64_t embi_gfx_verify_failures(embi_gfx *gx, uint64_t *draws);
+/* Tests: with fail, every upload of a bitmap glyph fails (the glyph is drawn from its outline until one succeeds). */
+void embi_gfx_test_fail_bitmaps(embi_gfx *gx, bool fail);
+/* Tests: caps the outline cache at bytes (0: the default); the scene of the renderer. */
+void embi_gfx_test_slug_limit(embi_gfx *gx, uint32_t bytes);
+struct embi_scene;
+struct embi_scene *embi_gfx_test_scene(embi_gfx *gx);
 
 /* What the cache of opacity-group layers holds. used: the entries the last draw used; max_w, max_h: the largest content
  * of those, max_tex_*: the largest texture; hits and misses count the layers found in the cache and the ones rendered; moving:

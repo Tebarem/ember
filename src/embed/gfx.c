@@ -20,6 +20,8 @@
 #include "gpu/path.h"
 #include "gpu/stroke.h"
 #include "gpu/render.h"
+#include "gpu/scene.h"
+#include "gpu/slug.h"
 #include "image/image.h"
 #include "embed/gfx.h"
 #include "embed/svgcache.h"
@@ -47,6 +49,12 @@
 #define EMBI_GFX_MAX_DASHES 4096u   /* dashes or dots of one decoration line; more are drawn as a solid line */
 #define EMBI_GFX_CULL_MARGIN 32.0f  /* CSS px an item may reach beyond its rect (glyph overhang, outlines) */
 #define EMBI_GFX_UNMAPPED 0xFFFFFFFFu
+/* The retained scene: a damage under 1/EMBI_GFX_SCENE_MIN_DAMAGE of the target is recorded directly; two scene draws in a
+ * row that each recorded EMBI_GFX_SCENE_MISS_ITEMS items or more, three times what they reused, send the next
+ * EMBI_GFX_SCENE_SKIP_DRAWS draws the direct way. */
+#define EMBI_GFX_SCENE_MIN_DAMAGE 4u
+#define EMBI_GFX_SCENE_MISS_ITEMS 256u
+#define EMBI_GFX_SCENE_SKIP_DRAWS 7u
 /* The cached layers of opacity groups: the bytes of textures they may hold, the frames a layer nobody drew stays, and how
  * long a page that stopped drawing keeps them. */
 #define EMBI_GFX_GROUP_CACHE_BYTES ((size_t)32 << 20)
@@ -110,6 +118,15 @@ typedef struct gmotion {
     float x, y;
 } gmotion;
 
+/* A chunk of the retained scene that a draw listed: its key, its items [first, end) of the list and its device px bounds. */
+typedef struct gchunk {
+    uint64_t key;
+    uint32_t first, end;
+    int32_t b[4];
+} gchunk;
+
+struct gverify;
+
 struct embi_gfx {
     embi_svgcache *svgs;               /* R4c: parsed SVG images by URL */
     struct embi_style_engine *svg_se;  /* R4c: the engine they are styled with */
@@ -153,6 +170,20 @@ struct embi_gfx {
     bool group_layers;       /* false: every target group is drawn through render_group (the tests compare both) */
     uint64_t last_draw_ms;   /* SDL_GetTicks of the last draw, for the idle trim */
     uint32_t gc_hits, gc_misses; /* group layers found in the cache / rendered, since the renderer was made */
+    /* The retained scene (gpu/scene.h): the root frames of a draw are cut into chunks that the renderer keeps between draws.
+     * EMBER_NO_RETAINED=1 records every item into every frame instead; EMBER_VERIFY_RETAINED=1 draws both ways and compares. */
+    bool retained;
+    uint32_t scene_skip;           /* draws left that record directly (the last scene draws recorded most of their items) */
+    uint32_t scene_misses;         /* scene draws in a row that recorded most of their items */
+    bool scene_redo;               /* a scene frame of the draw failed: the draw is recorded again without the scene */
+    uint32_t bitmap_gen;           /* changes when the bitmap glyph regions are released (chunks that drew them are stale) */
+    EMBI_VEC(uint32_t) xtouch, ctouch; /* the root frame's mapped transforms and clips, unmapped when a chunk call closes */
+    EMBI_VEC(uint32_t) ck_idx;     /* the chunk being cut: its items and their hashes */
+    EMBI_VEC(uint64_t) ck_hash;
+    EMBI_VEC(gchunk) chunks, chunks_prev; /* the chunks the last draw / the one before listed (damage, diagnostics) */
+    bool verify_on;
+    bool fail_bitmaps;             /* tests: the bitmap glyph uploads fail (embi_gfx_test_fail_bitmaps) */
+    struct gverify *verify;        /* EMBER_VERIFY_RETAINED: the comparison in flight */
 };
 
 /* One frame stream: a target and the frame being recorded into it, with the index maps of that frame. */
@@ -182,6 +213,8 @@ typedef struct seg {
     uint32_t base_clip;       /* an atlas layer: the frame clip of its rect, which cuts every item (0: none) */
     uint32_t clip_base;       /* a filter layer: the list clip that the layer's composite applies, so the items inside
                                * are not clipped by it (nor by its parents) before the filter runs (R3a) */
+    bool retained;            /* the root of a draw records its frames into the scene (seg_retained) */
+    uint64_t seed;            /* retained: what every chunk key of the frame mixes in (size, scale, text antialiasing) */
 } seg;
 
 /* ------------------------------------------------------------------ images */
@@ -235,6 +268,7 @@ static void bitmaps_release(embi_gfx *gx)
     }
     embi_hashmap_clear(&gx->bitmaps);
     gx->nbitmaps = 0;
+    gx->bitmap_gen++;
 }
 
 static bool text_bitmap_sink(void *user, embi_frame *f, const embi_pixels *px, uint64_t key, const float rect[4],
@@ -242,12 +276,14 @@ static bool text_bitmap_sink(void *user, embi_frame *f, const embi_pixels *px, u
 {
     embi_gfx *gx = user;
     if (gx->cmd == nullptr || px == nullptr || px->px == nullptr) {
+        embi_frame_note_dropped(f); /* the outline is drawn instead, this frame only */
         return false;
     }
     uint64_t h = 0;
     if (!embi_hashmap_get(&gx->bitmaps, key, &h)) {
-        h = gpu_upload(gx, px->px, px->w, px->h, gx->cmd);
+        h = gx->fail_bitmaps ? 0 : gpu_upload(gx, px->px, px->w, px->h, gx->cmd);
         if (h == 0) {
+            embi_frame_note_dropped(f); /* the outline is drawn instead, this frame only: a later frame uploads it again */
             return false;
         }
         embi_hashmap_put(&gx->bitmaps, key, h);
@@ -431,6 +467,9 @@ static uint32_t frame_xform(seg *s, uint32_t dl_index)
             m[5] -= ((float)s->oy + s->foy) / s->scale;
         }
         s->xmap[dl_index] = embi_frame_xform(s->f, m);
+        if (s->retained && s->depth == 0) {
+            embi_vec_push(&s->gx->xtouch, dl_index);
+        }
         /* The shift of a layer is a whole number of device px (or the layer is rendered at its own origin: a moving layer is
          * composited at the fractional position, so its content is fitted to its own pixels): it does not move text off its
          * fit. */
@@ -455,6 +494,9 @@ static uint32_t frame_clip(seg *s, uint32_t dl_index)
     uint32_t xf = frame_xform(s, c->xform);
     uint32_t idx = embi_frame_clip(s->f, c->rect, c->radii, xf, parent);
     s->cmap[dl_index] = idx;
+    if (s->retained && s->depth == 0) {
+        embi_vec_push(&s->gx->ctouch, dl_index);
+    }
     return idx;
 }
 
@@ -462,7 +504,10 @@ static uint32_t frame_clip(seg *s, uint32_t dl_index)
 
 static void seg_begin(seg *s)
 {
-    if (s->region) {
+    const bool retained = s->retained && s->depth == 0;
+    if (retained) {
+        s->f = embi_frame_begin_scene(s->gx->r, s->tw, s->th, s->scale, s->region, s->rect);
+    } else if (s->region) {
         s->f = embi_frame_begin_region(s->gx->r, s->tw, s->th, s->scale, s->rect);
     } else {
         s->f = embi_frame_begin(s->gx->r, s->tw, s->th, s->scale);
@@ -476,6 +521,21 @@ static void seg_begin(seg *s)
         memset(s->cmap, 0xFF, s->nc * sizeof *s->cmap);
         if (s->xmap != nullptr && s->nx > 0 && s->ox == 0 && s->oy == 0 && s->fox == 0.0f && s->foy == 0.0f) {
             s->xmap[0] = 0;
+        }
+        if (retained) {
+            embi_gfx *gx = s->gx;
+            gx->xtouch.len = 0;
+            gx->ctouch.len = 0;
+            /* Everything a chunk's prims depend on besides its items: the frame, the text antialiasing (and whether the
+             * backdrop is opaque, which LCD text needs) and the bitmap glyphs' regions. */
+            float sc = s->scale;
+            uint32_t scb;
+            memcpy(&scb, &sc, sizeof scb);
+            uint64_t k = (uint64_t)s->tw | (uint64_t)s->th << 32;
+            k = embi_hash64(k ^ ((uint64_t)scb << 7));
+            k = embi_hash64(k ^ ((uint64_t)(uint32_t)gx->text_aa | (uint64_t)gx->animating << 8 |
+                                 (uint64_t)((s->clear_rgba >> 24) == 0xFFu) << 9 | (uint64_t)gx->bitmap_gen << 16));
+            s->seed = k;
         }
     }
 }
@@ -494,6 +554,9 @@ static void seg_end(seg *s)
 {
     if (s->f != nullptr) {
         embi_frame_end(s->f, s->cmd, s->target, s->clear_pending, s->clear_rgba);
+        if (s->retained && s->depth == 0 && embi_renderer_scene_failed(s->gx->r)) {
+            s->gx->scene_redo = true;
+        }
         s->st->draw_calls += embi_renderer_last_draw_calls(s->gx->r);
         s->st->batches += embi_renderer_last_batches(s->gx->r);
         s->clear_pending = false;
@@ -735,11 +798,10 @@ static void draw_check(seg *s, const embi_ditem *it, uint32_t rgba, uint32_t xf,
 /* Whether an item lies wholly outside the region the frame draws: its rect, mapped by its transform when it has one, grown
  * by the margin. Only the items the clip chain cannot hide are tested by their own bounds (the clip chain is not intersected:
  * a bound test per item is all the scan costs). */
-static bool culled(const seg *s, const embi_ditem *it)
+/* The device px box (x0, y0, x1, y1) an item may paint, grown by EMBI_GFX_CULL_MARGIN. False: unbounded (a transformed item
+ * of a layer segment, or a transform that is not finite). */
+static bool item_dev_bounds(const seg *s, const embi_ditem *it, float out[4])
 {
-    if (!s->cull) {
-        return false;
-    }
     float m = EMBI_GFX_CULL_MARGIN * s->scale;
     float x0, y0, x1, y1;
     if (it->xform == 0) {
@@ -774,8 +836,24 @@ static bool culled(const seg *s, const embi_ditem *it)
         x1 = x1 * s->scale + m;
         y1 = y1 * s->scale + m;
     }
-    return x1 <= (float)s->cull_rect[0] || y1 <= (float)s->cull_rect[1] || x0 >= (float)s->cull_rect[2] ||
-           y0 >= (float)s->cull_rect[3];
+    out[0] = x0;
+    out[1] = y0;
+    out[2] = x1;
+    out[3] = y1;
+    return true;
+}
+
+static bool culled(const seg *s, const embi_ditem *it)
+{
+    if (!s->cull) {
+        return false;
+    }
+    float b[4];
+    if (!item_dev_bounds(s, it, b)) {
+        return false;
+    }
+    return b[2] <= (float)s->cull_rect[0] || b[3] <= (float)s->cull_rect[1] || b[0] >= (float)s->cull_rect[2] ||
+           b[1] >= (float)s->cull_rect[3];
 }
 
 /* Draws one drawable item with its alpha multiplied by alpha. */
@@ -2388,6 +2466,166 @@ static void composite_group(seg *s, const gprep *g, float opacity)
     embi_frame_layer(s->f, &g->L, src, dst, radii, opacity, frame_xform(s, 0), g->clip != 0 ? frame_clip(s, g->clip) : 0);
 }
 
+/* ------------------------------------------------------------------ retained scene */
+
+/* paint/layer.h (its style headers clash with the renderer's names, so the one function is declared here). */
+uint64_t embi_layer_item_hash(const embi_dl *d, uint32_t i, float ox, float oy);
+
+/* Unmaps the transforms and clips the root frame mapped: a chunk call closes the capture they were recorded into. */
+static void maps_reset(seg *s)
+{
+    embi_gfx *gx = s->gx;
+    for (uint32_t k = 0; k < gx->xtouch.len; k++) {
+        s->xmap[gx->xtouch.data[k]] = EMBI_GFX_UNMAPPED;
+    }
+    for (uint32_t k = 0; k < gx->ctouch.len; k++) {
+        s->cmap[gx->ctouch.data[k]] = EMBI_GFX_UNMAPPED;
+    }
+    gx->xtouch.len = 0;
+    gx->ctouch.len = 0;
+}
+
+/* An item drawn from a texture that changes without the item changing (a canvas, an iframe's document): it is recorded into
+ * every frame, never kept in a chunk. */
+static bool item_volatile(const embi_dl *d, const embi_ditem *it)
+{
+    if (it->kind != EMBI_DI_IMAGE) {
+        return false;
+    }
+    embi_str u = embi_dl_url(d, it->aux);
+    return (u.len > 13 && memcmp(u.ptr, "ember-canvas:", 13) == 0) || (u.len > 12 && memcmp(u.ptr, "ember-frame:", 12) == 0);
+}
+
+/* What an item's prims depend on: its hash (layer.h), and for a transformed item whether the transform is a still scroll
+ * offset (text is fitted to it). */
+static uint64_t scene_item_hash(const seg *s, uint32_t i)
+{
+    const embi_dl *d = s->d;
+    uint64_t h = embi_layer_item_hash(d, i, 0.0f, 0.0f);
+    const embi_ditem *it = &d->items.data[i];
+    if (it->xform != 0 && it->kind == EMBI_DI_TEXT && scroll_still(d, it->xform)) {
+        h = embi_hash64(h ^ 0x5C4011ull);
+    }
+    return h;
+}
+
+/* Draws the chunk of the n items idx (hashes h, device px bounds b) from the scene, recording it when the scene does not
+ * hold it. The images it draws are checked: a region that moved in the atlas (or an image that became ready) records it
+ * again. */
+static void scene_chunk(seg *s, const uint32_t *idx, const uint64_t *h, uint32_t n, float alpha, const int32_t b[4])
+{
+    embi_gfx *gx = s->gx;
+    const embi_dl *d = s->d;
+    uint32_t ab;
+    memcpy(&ab, &alpha, sizeof ab);
+    const uint64_t key = embi_scene_chunk_key(h, n, embi_hash64(s->seed ^ ab));
+    if (s->cull && (b[2] <= s->cull_rect[0] || b[3] <= s->cull_rect[1] || b[0] >= s->cull_rect[2] ||
+                    b[1] >= s->cull_rect[3])) {
+        embi_frame_chunk_touch(s->f, key); /* still on screen: kept for the next draw that shows it */
+        s->st->items_culled += n;
+        return;
+    }
+    uint64_t check = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        const embi_ditem *it = &d->items.data[idx[k]];
+        if (it->kind != EMBI_DI_IMAGE) {
+            continue;
+        }
+        embi_atlas_region reg;
+        uint64_t v = 1;
+        if (image_region(s, embi_dl_url(d, it->aux), &reg)) {
+            const uint64_t w[4] = {(uint64_t)(uintptr_t)reg.tex, (uint64_t)(uintptr_t)reg.atlas,
+                                   (uint64_t)reg.page | (uint64_t)reg.layer << 32,
+                                   (uint64_t)reg.x | (uint64_t)reg.y << 16 | (uint64_t)reg.w << 32 | (uint64_t)reg.h << 48};
+            v = embi_hash_bytes(w, sizeof w, (uint64_t)reg.page_w | (uint64_t)reg.page_h << 16);
+        }
+        check = embi_hash64(check ^ v) + k;
+    }
+    gchunk c = {key, idx[0], idx[n - 1] + 1, {b[0], b[1], b[2], b[3]}};
+    embi_vec_push(&gx->chunks, c);
+    if (embi_frame_chunk_use(s->f, key, check)) {
+        maps_reset(s);
+        s->st->items_reused += n;
+        s->st->chunks_reused++;
+        return;
+    }
+    maps_reset(s);
+    embi_frame_chunk_begin(s->f);
+    for (uint32_t k = 0; k < n; k++) {
+        draw_item(s, &d->items.data[idx[k]], alpha);
+    }
+    embi_frame_chunk_end(s->f, key, check, b);
+    maps_reset(s);
+    s->st->items_recorded += n;
+    s->st->chunks_recorded++;
+}
+
+static void scene_flush(seg *s, float alpha, int32_t b[4])
+{
+    embi_gfx *gx = s->gx;
+    if (gx->ck_idx.len > 0) {
+        scene_chunk(s, gx->ck_idx.data, gx->ck_hash.data, gx->ck_idx.len, alpha, b);
+    }
+    gx->ck_idx.len = 0;
+    gx->ck_hash.len = 0;
+    b[0] = b[1] = INT32_MAX;
+    b[2] = b[3] = INT32_MIN;
+}
+
+/* The drawable items in [begin, end) (no layer marker, no backdrop) of a retained root frame: the ones on screen are cut
+ * into chunks where an item's hash says so (gpu/scene.h embi_scene_cut), so a change re-records the chunks around it and
+ * every other chunk keeps its key. The chunks are cut over what the target shows, whatever the damage, and those that miss
+ * the damage are left out. */
+static void scene_run(seg *s, uint32_t begin, uint32_t end, float alpha)
+{
+    embi_gfx *gx = s->gx;
+    const embi_dl *d = s->d;
+    const uint64_t mask = ((uint64_t)1 << EMBI_SCENE_CUT_BITS) - 1u;
+    int32_t b[4] = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
+    gx->ck_idx.len = 0;
+    gx->ck_hash.len = 0;
+    for (uint32_t i = begin; i < end; i++) {
+        const embi_ditem *it = &d->items.data[i];
+        if (it->kind == EMBI_DI_LAYER_END) {
+            continue;
+        }
+        float ib[4];
+        const bool bounded = item_dev_bounds(s, it, ib);
+        if (bounded && (ib[2] <= 0.0f || ib[3] <= 0.0f || ib[0] >= (float)s->tw || ib[1] >= (float)s->th)) {
+            s->st->items_culled++;
+            continue;
+        }
+        if (item_volatile(d, it)) {
+            scene_flush(s, alpha, b);
+            if (culled(s, it)) {
+                s->st->items_culled++;
+            } else {
+                s->st->items_recorded++;
+                draw_item(s, it, alpha);
+            }
+            continue;
+        }
+        embi_vec_push(&gx->ck_idx, i);
+        const uint64_t h = scene_item_hash(s, i);
+        embi_vec_push(&gx->ck_hash, h);
+        if (bounded) {
+            const int32_t q[4] = {(int32_t)floorf(fmaxf(ib[0], -1e9f)), (int32_t)floorf(fmaxf(ib[1], -1e9f)),
+                                  (int32_t)ceilf(fminf(ib[2], 1e9f)), (int32_t)ceilf(fminf(ib[3], 1e9f))};
+            b[0] = q[0] < b[0] ? q[0] : b[0];
+            b[1] = q[1] < b[1] ? q[1] : b[1];
+            b[2] = q[2] > b[2] ? q[2] : b[2];
+            b[3] = q[3] > b[3] ? q[3] : b[3];
+        } else {
+            b[0] = b[1] = INT32_MIN / 2;
+            b[2] = b[3] = INT32_MAX / 2;
+        }
+        if ((h & mask) == 0 || gx->ck_idx.len >= EMBI_SCENE_CHUNK_MAX) {
+            scene_flush(s, alpha, b);
+        }
+    }
+    scene_flush(s, alpha, b);
+}
+
 static void replay_range(seg *s, uint32_t begin, uint32_t end, float alpha)
 {
     const embi_dl *d = s->d;
@@ -2486,6 +2724,15 @@ static void replay_range(seg *s, uint32_t begin, uint32_t end, float alpha)
             i = j + 1;
             continue;
         }
+        if (s->retained && s->depth == 0 && s->f != nullptr && it->kind != EMBI_DI_BACKDROP) {
+            uint32_t k = i + 1;
+            while (k < end && d->items.data[k].kind != EMBI_DI_LAYER_BEGIN && d->items.data[k].kind != EMBI_DI_BACKDROP) {
+                k++;
+            }
+            scene_run(s, i, k, alpha);
+            i = k;
+            continue;
+        }
         if (it->kind == EMBI_DI_BACKDROP) {
             if (s->f != nullptr && s->depth < EMBI_GFX_MAX_LAYER_DEPTH && !culled(s, it)) {
                 render_backdrop(s, it, alpha, s->target, s->ox, s->oy, s->cw, s->ch);
@@ -2550,39 +2797,251 @@ static void canvas_under(seg *s, uint32_t canvas_rgba)
     seg_end(s);
 }
 
-/* Draws the list into the target (see gfx.h). */
-bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, const embi_dl *d,
-                   const embi_damage *dm, embi_gfx_group_fn group, embi_gfx_stats *st)
+/* ------------------------------------------------------------------ retained verification */
+
+/* EMBER_VERIFY_RETAINED=1: a scene draw is first drawn twice into two copies of the target, before anything else of the draw:
+ * retained into one, recorded in full into the other. Both are drawn before the groups' layers are decided (every group goes
+ * through render_group, the path the cached group layers are tested against), so no state the draw into the target uses is
+ * changed, and nothing another pass released is composited. Each copy is drawn on a command buffer of its own, read back into
+ * a transfer buffer of its own (offset 0), submitted and waited for; the pair is then compared before the draw goes on. A
+ * second full draw recorded into the command buffer of another one is not done: some drivers fail writing its descriptors. */
+typedef struct gvpair {
+    SDL_GPUTransferBuffer *tb[2];
+    uint32_t w, h;
+    EMBI_VEC(gchunk) chunks; /* the chunks the retained copy listed, for the log */
+} gvpair;
+
+typedef struct gverify {
+    SDL_GPUTexture *scratch[2];
+    uint32_t sw, sh;
+    uint64_t draws, failures;
+} gverify;
+
+static bool verify_format_ok(SDL_GPUTextureFormat f)
 {
-    uint64_t t0 = SDL_GetPerformanceCounter();
-    if (!dm->any || t->w == 0 || t->h == 0) {
-        return true;
+    return f == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM || f == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM ||
+           f == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB || f == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+/* Makes the two copies for a w x h target. */
+static bool verify_prepare(embi_gfx *gx, uint32_t w, uint32_t h)
+{
+    if ((uint64_t)w * h * 4u > UINT32_MAX) {
+        return false;
     }
-    gx->text_aa = t->text_aa;
-    gx->animating = t->animating;
+    if (gx->verify == nullptr) {
+        gx->verify = embi_alloc(sizeof *gx->verify);
+        memset(gx->verify, 0, sizeof *gx->verify);
+    }
+    gverify *v = gx->verify;
+    if (v->sw != w || v->sh != h) {
+        for (int k = 0; k < 2; k++) {
+            if (v->scratch[k] != nullptr) {
+                SDL_ReleaseGPUTexture(gx->dev, v->scratch[k]);
+                v->scratch[k] = nullptr;
+            }
+        }
+    }
+    for (int k = 0; k < 2; k++) {
+        if (v->scratch[k] == nullptr) {
+            v->scratch[k] = embi_gfx_texture_create_on(gx->dev, gx->fmt, w, h, false);
+        }
+    }
+    v->sw = w;
+    v->sh = h;
+    return v->scratch[0] != nullptr && v->scratch[1] != nullptr;
+}
+
+static void verify_release(embi_gfx *gx, gvpair *p)
+{
+    for (int k = 0; k < 2; k++) {
+        if (p->tb[k] != nullptr) {
+            SDL_ReleaseGPUTransferBuffer(gx->dev, p->tb[k]);
+        }
+    }
+    embi_vec_free(&p->chunks);
+}
+
+/* Compares a readback pair (its command buffer has completed), logging the first differences and the chunks over them. */
+static void verify_compare(embi_gfx *gx, const gvpair *p)
+{
+    gverify *v = gx->verify;
+    const uint32_t w = p->w, h = p->h;
+    const uint8_t *a = SDL_MapGPUTransferBuffer(gx->dev, p->tb[0], false);
+    const uint8_t *b = a != nullptr ? SDL_MapGPUTransferBuffer(gx->dev, p->tb[1], false) : nullptr;
+    if (a == nullptr || b == nullptr) {
+        if (a != nullptr) {
+            SDL_UnmapGPUTransferBuffer(gx->dev, p->tb[0]);
+        }
+        return;
+    }
+    uint64_t bad = 0;
+    int32_t bx0 = INT32_MAX, by0 = INT32_MAX, bx1 = INT32_MIN, by1 = INT32_MIN;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *ra = a + (size_t)y * w * 4u, *rb = b + (size_t)y * w * 4u;
+        if (memcmp(ra, rb, (size_t)w * 4u) == 0) {
+            continue;
+        }
+        for (uint32_t x = 0; x < w; x++) {
+            if (memcmp(ra + x * 4u, rb + x * 4u, 4) != 0) {
+                bad++;
+                bx0 = (int32_t)x < bx0 ? (int32_t)x : bx0;
+                bx1 = (int32_t)x > bx1 ? (int32_t)x : bx1;
+                by0 = (int32_t)y < by0 ? (int32_t)y : by0;
+                by1 = (int32_t)y > by1 ? (int32_t)y : by1;
+            }
+        }
+    }
+    SDL_UnmapGPUTransferBuffer(gx->dev, p->tb[1]);
+    SDL_UnmapGPUTransferBuffer(gx->dev, p->tb[0]);
+    v->draws++;
+    if (bad == 0) {
+        return;
+    }
+    v->failures++;
+    if (v->failures > 20) {
+        return;
+    }
+    SDL_Log("retained verify: draw %" PRIu64 " differs from the full recording in %" PRIu64 " px, box %d,%d .. %d,%d",
+            v->draws, bad, bx0, by0, bx1, by1);
+    uint32_t shown = 0;
+    for (uint32_t k = 0; k < p->chunks.len && shown < 8; k++) {
+        const gchunk *c = &p->chunks.data[k];
+        if (c->b[2] <= bx0 || c->b[3] <= by0 || c->b[0] > bx1 || c->b[1] > by1) {
+            continue;
+        }
+        SDL_Log("retained verify:   chunk %016" PRIx64 " items [%u, %u) bounds %d,%d .. %d,%d", c->key, c->first, c->end,
+                c->b[0], c->b[1], c->b[2], c->b[3]);
+        shown++;
+    }
+}
+
+static bool draw_pass(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, SDL_GPUTexture *target,
+                      const embi_dl *d, const embi_damage *dm, embi_gfx_group_fn group, embi_gfx_stats *st, bool retained,
+                      bool prep);
+
+/* One copy: on a command buffer of its own (a draw's frames, and their descriptors, in one command buffer as without the
+ * verification), the target copied into the copy k, the draw recorded into it, its readback, then submitted and waited for.
+ * Both copies start from the target's pixels of the work submitted so far. */
+static bool verify_copy(embi_gfx *gx, gvpair *p, int k, const embi_gfx_target *t, const embi_dl *d, const embi_damage *dm,
+                        embi_gfx_group_fn group, bool retained)
+{
+    gverify *v = gx->verify;
+    SDL_GPUCommandBuffer *vc = SDL_AcquireGPUCommandBuffer(gx->dev);
+    if (vc == nullptr) {
+        return false;
+    }
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(vc);
+    if (cp != nullptr) {
+        const SDL_GPUTextureLocation from = {.texture = t->tex};
+        const SDL_GPUTextureLocation to = {.texture = v->scratch[k]};
+        SDL_CopyGPUTextureToTexture(cp, &from, &to, t->w, t->h, 1, false);
+        SDL_EndGPUCopyPass(cp);
+    }
+    embi_gfx_stats vst;
+    memset(&vst, 0, sizeof vst);
+    gx->cmd = vc;
+    gx->scene_redo = false;
+    bool ok = cp != nullptr && draw_pass(gx, vc, t, v->scratch[k], d, dm, group, &vst, retained, false) && !gx->scene_redo;
+    cp = ok ? embi_gpu_begin_copy_pass(vc) : nullptr;
+    if (cp != nullptr) {
+        const SDL_GPUTextureRegion rg = {.texture = v->scratch[k], .w = t->w, .h = t->h, .d = 1};
+        const SDL_GPUTextureTransferInfo ti = {.transfer_buffer = p->tb[k], .offset = 0, .pixels_per_row = t->w,
+                                               .rows_per_layer = t->h};
+        SDL_DownloadFromGPUTexture(cp, &rg, &ti);
+        SDL_EndGPUCopyPass(cp);
+    }
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(vc);
+    if (fence != nullptr) {
+        SDL_WaitForGPUFences(gx->dev, true, &fence, 1);
+        SDL_ReleaseGPUFence(gx->dev, fence);
+    }
+    return fence != nullptr && cp != nullptr;
+}
+
+static void verify_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, const embi_dl *d,
+                        const embi_damage *dm, embi_gfx_group_fn group)
+{
+    if (!verify_format_ok(gx->fmt) || !verify_prepare(gx, t->w, t->h)) {
+        return;
+    }
+    embi_renderer_settle(gx->r); /* no pipeline is made on another thread while this submits and waits */
+    gvpair p;
+    memset(&p, 0, sizeof p);
+    const SDL_GPUTransferBufferCreateInfo ci = {.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, .size = t->w * t->h * 4u};
+    for (int k = 0; k < 2; k++) {
+        p.tb[k] = SDL_CreateGPUTransferBuffer(gx->dev, &ci);
+    }
+    bool ok = p.tb[0] != nullptr && p.tb[1] != nullptr && verify_copy(gx, &p, 0, t, d, dm, group, true);
+    for (uint32_t k = 0; ok && k < gx->chunks.len; k++) {
+        embi_vec_push(&p.chunks, gx->chunks.data[k]);
+    }
+    gx->chunks.len = 0;
+    ok = ok && verify_copy(gx, &p, 1, t, d, dm, group, false);
     gx->cmd = cmd;
-    gx->last_draw_ms = SDL_GetTicks();
-    embi_layer_cache_begin(&gx->lcache);
-    /* The moving layers composited last time: the pixels there are not exact, so they are repainted now (below) unless this
-     * draw composites them moving again. */
-    {
-        typeof(gx->mprev) swap = gx->mprev;
-        gx->mprev = gx->mrects;
-        gx->mrects = swap;
-        gx->mrects.len = 0;
+    if (ok) {
+        p.w = t->w;
+        p.h = t->h;
+        verify_compare(gx, &p);
     }
-    if (gx->canvas != nullptr) {
-        embi_canvas_gpu_flush(gx->canvas, cmd); /* the canvases' recorded drawing, before any frame of the view */
+    verify_release(gx, &p);
+}
+
+static void verify_destroy(embi_gfx *gx)
+{
+    gverify *v = gx->verify;
+    if (v == nullptr) {
+        return;
     }
-    if (gx->nbitmaps > EMBI_GFX_MAX_BITMAPS) {
-        bitmaps_release(gx); /* between frames: the regions of the last frame are not in use any more */
+    SDL_Log("retained verify: %" PRIu64 " draws compared, %" PRIu64 " differed", v->draws, v->failures);
+    for (int k = 0; k < 2; k++) {
+        if (v->scratch[k] != nullptr) {
+            SDL_ReleaseGPUTexture(gx->dev, v->scratch[k]);
+        }
     }
+    embi_free(v, sizeof *v);
+    gx->verify = nullptr;
+}
+
+void embi_gfx_test_fail_bitmaps(embi_gfx *gx, bool fail)
+{
+    gx->fail_bitmaps = fail;
+    if (fail) {
+        bitmaps_release(gx); /* the glyphs already uploaded must be uploaded again */
+    }
+}
+
+void embi_gfx_test_slug_limit(embi_gfx *gx, uint32_t bytes)
+{
+    embi_slug_set_limit(embi_renderer_slug(gx->r), bytes);
+}
+
+embi_scene *embi_gfx_test_scene(embi_gfx *gx)
+{
+    return embi_renderer_scene(gx->r);
+}
+
+uint64_t embi_gfx_verify_failures(embi_gfx *gx, uint64_t *draws)
+{
+    if (draws != nullptr) {
+        *draws = gx->verify != nullptr ? gx->verify->draws : 0;
+    }
+    return gx->verify != nullptr ? gx->verify->failures : 0;
+}
+
+/* One pass of a draw into target (the view's texture, or the verification's copy of it): retained records the root frames
+ * into the scene; prep decides the groups' layers first (a second pass of the same draw reuses the first one's). */
+static bool draw_pass(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, SDL_GPUTexture *target,
+                      const embi_dl *d, const embi_damage *dm, embi_gfx_group_fn group, embi_gfx_stats *st, bool retained,
+                      bool prep)
+{
     seg s;
     memset(&s, 0, sizeof s);
+    s.retained = retained;
     s.gx = gx;
     s.d = d;
     s.cmd = cmd;
-    s.target = t->tex;
+    s.target = target;
     s.tw = t->w;
     s.th = t->h;
     s.cw = t->w;
@@ -2616,7 +3075,9 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
         s.cull_rect[1] = 0;
         s.cull_rect[2] = (int32_t)t->w;
         s.cull_rect[3] = (int32_t)t->h;
-        prep_groups(&s, s.cull_rect, true);
+        if (prep) {
+            prep_groups(&s, s.cull_rect, true);
+        }
         seg_begin(&s);
         if (s.f != nullptr) {
             replay_range(&s, 0, d->items.len, 1.0f);
@@ -2679,7 +3140,9 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
             s.cull_rect[2] = u[2];
             s.cull_rect[3] = u[3];
             s.clear_pending = true;
+            if (prep) {
             prep_groups(&s, s.cull_rect, true);
+        }
             seg_begin(&s);
             if (s.f == nullptr) {
                 ok = false;
@@ -2693,6 +3156,87 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
     SDL_free(s.xmap);
     SDL_free(s.cmap);
     embi_vec_free(&s.pending);
+    return ok;
+}
+
+/* Draws the list into the target (see gfx.h). */
+bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, const embi_dl *d,
+                   const embi_damage *dm, embi_gfx_group_fn group, embi_gfx_stats *st)
+{
+    uint64_t t0 = SDL_GetPerformanceCounter();
+    if (!dm->any || t->w == 0 || t->h == 0) {
+        return true;
+    }
+    gx->text_aa = t->text_aa;
+    gx->animating = t->animating;
+    gx->cmd = cmd;
+    gx->last_draw_ms = SDL_GetTicks();
+    embi_layer_cache_begin(&gx->lcache);
+    /* The moving layers composited last time: the pixels there are not exact, so they are repainted now (below) unless this
+     * draw composites them moving again. */
+    {
+        typeof(gx->mprev) swap = gx->mprev;
+        gx->mprev = gx->mrects;
+        gx->mrects = swap;
+        gx->mrects.len = 0;
+    }
+    if (gx->canvas != nullptr) {
+        embi_canvas_gpu_flush(gx->canvas, cmd); /* the canvases' recorded drawing, before any frame of the view */
+    }
+    if (gx->nbitmaps > EMBI_GFX_MAX_BITMAPS) {
+        bitmaps_release(gx); /* between frames: the regions of the last frame are not in use any more */
+    }
+    {
+        typeof(gx->chunks_prev) swap = gx->chunks_prev;
+        gx->chunks_prev = gx->chunks;
+        gx->chunks = swap;
+        gx->chunks.len = 0;
+    }
+    /* The scene pays when most of what a draw shows was drawn before: a full draw, or a large damage. A small damage is
+     * cheaper recorded item by item (only what it covers), and after a draw that recorded most of its items again (a scroll,
+     * a moving page) the next draws record directly, then try the scene again. */
+    bool use_scene = gx->retained;
+    if (use_scene && !dm->full && embi_renderer_region_ok(gx->r)) {
+        uint64_t area = 0;
+        for (uint32_t k = 0; k < dm->rects.len; k++) {
+            const embi_drect *q = &dm->rects.data[k];
+            if (q->x1 > q->x0 && q->y1 > q->y0) {
+                area += (uint64_t)(q->x1 - q->x0) * (uint64_t)(q->y1 - q->y0);
+            }
+        }
+        use_scene = area * EMBI_GFX_SCENE_MIN_DAMAGE >= (uint64_t)t->w * t->h;
+    }
+    if (use_scene && gx->scene_skip > 0) {
+        gx->scene_skip--;
+        use_scene = false;
+    }
+    embi_scene *scene = use_scene ? embi_renderer_scene(gx->r) : nullptr;
+    if (scene != nullptr) {
+        embi_scene_begin_frame(scene);
+    }
+    const uint32_t reused0 = st->items_reused, recorded0 = st->items_recorded;
+    if (scene != nullptr && gx->verify_on) {
+        verify_draw(gx, cmd, t, d, dm, group);
+    }
+    gx->scene_redo = false;
+    bool ok = draw_pass(gx, cmd, t, t->tex, d, dm, group, st, scene != nullptr, true);
+    if (gx->scene_redo) {
+        /* A scene frame could not be drawn (the scene was full): the draw is recorded again without it, over the same
+         * damage (each frame repaints what it covers), and the scene rebuilds before its next draw. */
+        gx->scene_redo = false;
+        ok = draw_pass(gx, cmd, t, t->tex, d, dm, group, st, false, false) && ok;
+    }
+    if (scene != nullptr) {
+        embi_scene_end_frame(scene);
+        const uint32_t reused = st->items_reused - reused0, recorded = st->items_recorded - recorded0;
+        if (recorded >= EMBI_GFX_SCENE_MISS_ITEMS && reused * 3u < recorded) {
+            if (++gx->scene_misses >= 2) { /* the first draw of a page records everything */
+                gx->scene_skip = EMBI_GFX_SCENE_SKIP_DRAWS;
+            }
+        } else {
+            gx->scene_misses = 0;
+        }
+    }
     gx->gp.len = 0;
     embi_layer_cache_end(&gx->lcache); /* the textures of the layers it drops were composited by the frames above */
     st->record_ms += (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
@@ -2759,6 +3303,14 @@ bool embi_gfx_set_atlas(embi_gfx *gx, uint32_t page_w, uint32_t page_h, uint32_t
     return true;
 }
 
+void embi_gfx_set_retained(embi_gfx *gx, bool on, bool verify)
+{
+    gx->retained = on;
+    gx->verify_on = on && verify;
+    gx->scene_skip = 0;
+    gx->scene_misses = 0;
+}
+
 void embi_gfx_set_group_layers(embi_gfx *gx, bool on)
 {
     if (gx != nullptr) {
@@ -2815,6 +3367,10 @@ embi_gfx *embi_gfx_create(const embi_gfx_cfg *cfg)
     gx->r = embi_renderer_create(cfg->gpu, cfg->format);
     gx->atlas = embi_atlas_create(gx->dev);
     size_t layer_bytes = cfg->layer_bytes != 0 ? cfg->layer_bytes : EMBI_GFX_DEFAULT_BUDGET;
+    gx->retained = SDL_getenv("EMBER_NO_RETAINED") == nullptr;
+    if (gx->retained) {
+        embi_renderer_warm_scene(gx->r);
+    }
     embi_renderer_warm(gx->r); /* the first frame's buffers are made while the page loads */
     gx->pool = embi_layer_pool_create(cfg->gpu, cfg->format, layer_bytes);
     embi_layer_cache_init(&gx->lcache, layer_bytes < EMBI_GFX_GROUP_CACHE_BYTES ? layer_bytes : EMBI_GFX_GROUP_CACHE_BYTES);
@@ -2823,6 +3379,7 @@ embi_gfx *embi_gfx_create(const embi_gfx_cfg *cfg)
     embi_layer_cache_set_drop(&gx->lcache, group_layer_drop, gx);
     gx->latlas = embi_layer_atlas_create(gx->pool, EMBI_GFX_ATLAS_W, EMBI_GFX_ATLAS_H, EMBI_GFX_ATLAS_PAGES);
     gx->group_layers = SDL_getenv("EMBER_NO_GROUP_LAYERS") == nullptr; /* the switch lets the benches compare the two paths */
+    gx->verify_on = gx->retained && SDL_getenv("EMBER_VERIFY_RETAINED") != nullptr;
     size_t image_bytes = cfg->image_bytes != 0 ? cfg->image_bytes : EMBI_GFX_DEFAULT_BUDGET;
     gx->image_bytes = image_bytes;
     gx->svgs = embi_svgcache_create();
@@ -2859,6 +3416,7 @@ void embi_gfx_destroy(embi_gfx *gx)
         return;
     }
     anim_clear(gx);
+    verify_destroy(gx);
     embi_vec_free(&gx->changed);
     if (gx->text != nullptr) {
         embi_fonts_set_bitmap_sink(gx->text, nullptr, nullptr);
@@ -2888,6 +3446,12 @@ void embi_gfx_destroy(embi_gfx *gx)
     embi_vec_free(&gx->gjobs);
     embi_vec_free(&gx->mrects);
     embi_vec_free(&gx->mprev);
+    embi_vec_free(&gx->xtouch);
+    embi_vec_free(&gx->ctouch);
+    embi_vec_free(&gx->ck_idx);
+    embi_vec_free(&gx->ck_hash);
+    embi_vec_free(&gx->chunks);
+    embi_vec_free(&gx->chunks_prev);
     if (gx->pool != nullptr) {
         embi_layer_pool_destroy(gx->pool);
     }

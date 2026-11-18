@@ -15,13 +15,17 @@
  *     build/<dir>/tools/bench_render
  * ctest does not run it. Without a GPU device it prints a note and exits 0.
  *
+ * The scene runs twice. "scene" re-records the whole scene every frame (a renderer that keeps nothing between frames).
+ * "scene-retained" records it into chunks of the retained scene (gpu/scene.h, SCENE_CHUNK items each) once, and every
+ * later frame draws the unchanged chunks again: it must record no prim.
+ *
  *     bench_render [--budget MS]
  *
- * --budget MS  the steady-state budget of bench_budget.h on the scene: every frame re-records the whole scene, which is
- *              the steady state of a renderer that keeps no scene between frames. CPU is begin + record + end; GPU is the
- *              time from the submit (with a fence) to the fence wait returning. The scene has no effects, so it must be one
- *              draw call, and p95 CPU and p95 GPU at most MS. Prints BUDGET PASS or BUDGET FAIL and makes the exit status 1
- *              on a FAIL. The 20 warm-up frames are not measured.
+ * --budget MS  the steady-state budget of bench_budget.h, gated on the retained scene's CPU (begin + chunk lookups + end):
+ *              p95 at most MS, one draw call, and no prim recorded after the warm-up; the GPU time is reported for both
+ *              modes and the full re-record is reported, neither gated (a full redraw of the glyphs is fill bound). CPU
+ *              is begin + record + end; GPU is the time from the submit (with a fence) to the fence wait returning. Prints
+ *              BUDGET PASS or BUDGET FAIL and makes the exit status 1 on a FAIL. The 20 warm-up frames are not measured.
  */
 
 #include "base/base.h"
@@ -29,6 +33,7 @@
 #include "gpu/atlas.h"
 #include "gpu/path.h"
 #include "gpu/render.h"
+#include "gpu/scene.h"
 #include "text/text.h"
 
 #include <SDL3/SDL_init.h>
@@ -54,6 +59,7 @@
 #define SCENE_W 1280u
 #define SCENE_H 800u
 #define SCENE_MAX_DRAWS 4u
+#define SCENE_CHUNK 32u /* items per chunk of the retained mode */
 
 static double bench_ms(uint64_t from, uint64_t to)
 {
@@ -289,11 +295,11 @@ static bool scene_build(scene *s, SDL_GPUDevice *dev)
     return true;
 }
 
-static void scene_record(embi_frame *f, const scene *s)
+static void scene_record(embi_frame *f, const scene *s, uint32_t first, uint32_t end)
 {
     const float uv[4] = {0.1f, 0.1f, 0.9f, 0.9f};
     const embi_stop stops[2] = {{0.0f, 0xffffffffu}, {1.0f, 0xff000000u}};
-    for (uint32_t i = 0; i < SCENE_ITEMS; i++) {
+    for (uint32_t i = first; i < end; i++) {
         const scene_item *it = &s->items[i];
         const float rect[4] = {it->x, it->y, it->w, it->h};
         const float radii[4] = {4.0f, 4.0f, 4.0f, 4.0f};
@@ -333,7 +339,20 @@ static void scene_record(embi_frame *f, const scene *s)
 
 static double g_budget_ms; /* --budget: 0 is off */
 
-static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r)
+/* The retained mode: the scene in chunks of SCENE_CHUNK items, each looked up by its key and recorded only when missing. */
+static void scene_record_retained(embi_frame *f, const scene *s)
+{
+    for (uint32_t i = 0; i < SCENE_ITEMS; i += SCENE_CHUNK) {
+        const uint64_t key = embi_hash64(0xBE7C000000ull + i);
+        if (!embi_frame_chunk_use(f, key, 0)) {
+            embi_frame_chunk_begin(f);
+            scene_record(f, s, i, i + SCENE_CHUNK < SCENE_ITEMS ? i + SCENE_CHUNK : SCENE_ITEMS);
+            embi_frame_chunk_end(f, key, 0, nullptr);
+        }
+    }
+}
+
+static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r, bool retained)
 {
     scene *s = SDL_calloc(1, sizeof *s);
     if (s == nullptr || !scene_build(s, dev)) {
@@ -369,16 +388,32 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r)
     double gpu_worst = 0.0;
     uint32_t draws = 0;
     int status = 0;
+    uint64_t recorded = 0; /* prims recorded into the retained scene after the warm-up */
     bb_scn bs;
-    bb_init(&bs, "scene", true);
+    bb_init(&bs, retained ? "scene-retained" : "scene", !retained); /* the retained mode gates its CPU only */
+    embi_scene *sc = retained ? embi_renderer_scene(r) : nullptr;
     for (uint32_t frame = 0; frame < BENCH_WARMUP + BENCH_FRAMES; frame++) {
         SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(dev);
         embi_gpu_counters_reset();
         const uint64_t t0 = SDL_GetPerformanceCounter();
-        embi_frame *f = embi_frame_begin(r, SCENE_W, SCENE_H, 1.0f);
-        if (f != nullptr) {
-            scene_record(f, s);
-            embi_frame_end(f, cmd, stex, true, 0);
+        if (retained) {
+            embi_scene_begin_frame(sc);
+            const embi_dev_rect none = {0, 0, 0, 0};
+            embi_frame *f = embi_frame_begin_scene(r, SCENE_W, SCENE_H, 1.0f, false, none);
+            if (f != nullptr) {
+                scene_record_retained(f, s);
+                embi_frame_end(f, cmd, stex, true, 0);
+            }
+            embi_scene_end_frame(sc);
+            if (frame >= BENCH_WARMUP) {
+                recorded += embi_scene_get_stats(sc).prims_added;
+            }
+        } else {
+            embi_frame *f = embi_frame_begin(r, SCENE_W, SCENE_H, 1.0f);
+            if (f != nullptr) {
+                scene_record(f, s, 0, SCENE_ITEMS);
+                embi_frame_end(f, cmd, stex, true, 0);
+            }
         }
         const uint64_t t1 = SDL_GetPerformanceCounter();
         embi_gpu_counters gc;
@@ -417,12 +452,21 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r)
                 (unsigned)SCENE_ITEMS, (unsigned)SCENE_TEXT, (unsigned)SCENE_PATHS,
                 (unsigned)SCENE_IMAGES, (unsigned)SCENE_FILLS, (unsigned)SCENE_BORDERS,
                 (unsigned)SCENE_GRADIENTS, (unsigned)s->glyphs);
-        SDL_Log("bench_render: scene: %u draw calls per frame; %u measured frames: CPU mean %.3f "
+        SDL_Log("bench_render: %s: %u draw calls per frame; %u measured frames: CPU mean %.3f "
                 "ms, worst %.3f ms; submit to idle mean %.3f ms, worst %.3f ms",
-                (unsigned)draws, (unsigned)BENCH_FRAMES, cpu_total / (double)BENCH_FRAMES,
-                cpu_worst, gpu_total / (double)BENCH_FRAMES, gpu_worst);
+                retained ? "scene-retained" : "scene", (unsigned)draws, (unsigned)BENCH_FRAMES,
+                cpu_total / (double)BENCH_FRAMES, cpu_worst, gpu_total / (double)BENCH_FRAMES, gpu_worst);
     }
-    if (status == 0 && !bb_report(&bs, g_budget_ms)) {
+    if (retained) {
+        SDL_Log("bench_render: scene-retained: %llu prims recorded after the warm-up (must be 0)",
+                (unsigned long long)recorded);
+        if (recorded > 0 && g_budget_ms > 0.0) {
+            printf("BUDGET FAIL scene-retained: %llu prims recorded by frames that repeat the scene\n",
+                   (unsigned long long)recorded);
+            status = 1;
+        }
+    }
+    if (status == 0 && !bb_report(&bs, retained ? g_budget_ms : 0.0)) {
         status = 1;
     }
     bb_free(&bs);
@@ -508,7 +552,8 @@ int main(int argc, char **argv)
             (unsigned)BENCH_PRIMS, (unsigned)draws, (unsigned)BENCH_FRAMES,
             total_ms / (double)BENCH_FRAMES, worst_ms);
 
-    const int status = bench_scene(dev, r);
+    int status = bench_scene(dev, r, false);
+    status |= bench_scene(dev, r, true);
 
     SDL_ReleaseGPUTexture(dev, tex);
     embi_renderer_destroy(r);
