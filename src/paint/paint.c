@@ -703,7 +703,9 @@ static bool in_collapsed_cell(const embi_frag *k)
 
 /* The rect snapped to device pixels (Blink's pixel snapping: each edge rounds, the size is the difference), so a
  * fractional edge is not blended with what lies under it; not under a transform, whose origin is not on the grid.
- * Returns r or out. */
+ * Inside a context whose transform animates (p->unsnap) the rect snaps to the grid of its own space whatever the
+ * translation, so that what the context paints does not depend on the frame of the animation while the matrix stays a
+ * translation. Returns r or out. */
 static const float *snap_rect(const embi_pst *p, uint32_t xf, const float r[4], float out[4])
 {
     if (p->cfg == nullptr) {
@@ -719,8 +721,8 @@ static const float *snap_rect(const embi_pst *p, uint32_t xf, const float r[4], 
         if (fabsf(m[0] - 1.0f) > 1e-5f || fabsf(m[1]) > 1e-5f || fabsf(m[2]) > 1e-5f || fabsf(m[3] - 1.0f) > 1e-5f) {
             return r;
         }
-        tx = m[4];
-        ty = m[5];
+        tx = p->unsnap == 0 ? m[4] : 0.0f;
+        ty = p->unsnap == 0 ? m[5] : 0.0f;
     }
     float x0 = roundf((r[0] + tx) * sc) / sc - tx, y0 = roundf((r[1] + ty) * sc) / sc - ty;
     out[0] = x0;
@@ -912,6 +914,9 @@ static void rec_push(embi_pst *p, const embi_frag *k, uint8_t kind, uint32_t fir
     r.el = embi_pb_frag_element(k);
     if (p->grp != 0) {
         flags |= EMBI_PRF_GROUPED;
+    }
+    if (p->unsnap != 0) {
+        flags |= EMBI_PRF_UNSNAPPED;
     }
     r.first = first;
     r.count = p->d->items.len - first;
@@ -1813,11 +1818,14 @@ static void prec_text(embi_pst *p, const embi_prec *r)
 
 void embi_paint_replay(embi_pst *p, const embi_prec *r)
 {
+    const uint32_t unsnap0 = p->unsnap;
+    p->unsnap = (r->flags & EMBI_PRF_UNSNAPPED) != 0 ? 1u : 0u;
     if (r->kind == EMBI_PR_SELF) {
         self_paint_body(p, r->f, r->bb, r->xf, r->clip);
     } else {
         prec_text(p, r);
     }
+    p->unsnap = unsnap0;
 }
 
 /* Whether box d is inside box a. */
@@ -2080,6 +2088,11 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
     p->rec_plain = false;
     const uint32_t clip_lo = d->clips.len;
     const uint32_t st_lo = d->stops.len, rn_lo = d->runs.len, sh_lo = d->shadows.len, sc_lo = d->scrolls.len;
+    /* a context whose transform animates is snapped in its own space, with all it nests (embi_pst.unsnap) */
+    const uint32_t unsnap0 = p->unsnap;
+    if (embi_style_transform_anim(s) || (f == p->root && p->html != nullptr && embi_style_transform_anim(fstyle(p->html)))) {
+        p->unsnap++;
+    }
     clip_parent = abs_clip(p, f, kx, ky, xf, clip_parent);
     uint32_t ctx_index = d->ctxs.len;
     embi_dctx c = {d->items.len, 0, parent_ctx};
@@ -2099,7 +2112,8 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
     if (p->rec != nullptr) {
         embi_pctx_rec r = {f, kx, ky, p->rec_xf_parent, p->rec_clip_parent, parent_ctx, 0, xf_lo, 0, clip_lo, 0, xf_own,
                            st_lo, 0, rn_lo, 0, sh_lo, 0, sc_lo, 0,
-                           (uint8_t)((plain ? EMBI_PCF_PLAIN : 0u) | (p->grp != 0 ? EMBI_PCF_GRPIN : 0u))};
+                           (uint8_t)((plain ? EMBI_PCF_PLAIN : 0u) | (p->grp != 0 ? EMBI_PCF_GRPIN : 0u) |
+                                     (unsnap0 != 0 ? EMBI_PCF_UNSNAPIN : 0u) | (p->unsnap != 0 ? EMBI_PCF_UNSNAPPED : 0u))};
         embi_vec_push(p->rec, r);
     }
     uint32_t begin = d->items.len;
@@ -2285,6 +2299,7 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
     } else {
         d->ctxs.data[ctx_index].end = d->items.len;
     }
+    p->unsnap = unsnap0;
 }
 
 /* The own transform of the stacking context f under xf_parent: 0 when it has none, 1 with the matrix in m, -1 when it is a

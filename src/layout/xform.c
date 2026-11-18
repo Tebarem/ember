@@ -358,7 +358,8 @@ bool embi_lay_has_transform(const embi_style *s)
     if (s == nullptr) {
         return false;
     }
-    return xform_active(embi_style_value(s, EMBI_PROP_transform)) ||
+    /* a running transform animation keeps the element transformed whatever the value (EMBI_OVERLAY_TRANSFORM_ANIM) */
+    return embi_style_transform_anim(s) || xform_active(embi_style_value(s, EMBI_PROP_transform)) ||
            xform_active(embi_style_value(s, EMBI_PROP_translate)) ||
            xform_active(embi_style_value(s, EMBI_PROP_rotate)) ||
            xform_active(embi_style_value(s, EMBI_PROP_scale));

@@ -424,6 +424,64 @@ EMB_TEST(the_damage_of_a_context_rebuild_covers_the_difference_of_the_lists)
     ph_free(&h);
 }
 
+/* Rows that are stacking contexts (a transform) get an opacity group and move, all at once: each would be spliced in at another
+ * size, so the list is built whole, and the damage is still what the rows covered before and cover after. A transform written
+ * otherwise with the same matrix builds the rows again as they were: no damage at all. */
+EMB_TEST(rows_built_with_the_whole_list_keep_the_damage_of_their_contexts)
+{
+    ph h = ph_make("<style>body{margin:0;font:14px sans-serif} ul{margin:0;padding:0;list-style:none}"
+                   "ul{width:150px} li{height:20px;background:#eef;transform:translateX(0)} .m li{opacity:.5;transform:translateY(100px)}"
+                   ".q li{transform:translate(0px,0px)}</style><ul id=u><li>a</li><li>b</li><li>c</li><li>d</li><li>e</li>"
+                   "<li>f</li><li>g</li><li>h</li><li>i</li><li>j</li><li>k</li><li>l</li></ul><p>after</p>",
+                   "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_dl lists[2], before;
+    embi_dl_init(&lists[0]);
+    embi_dl_init(&lists[1]);
+    embi_paint_cfg cfg = cfg800();
+    uint32_t cur = 0;
+    embi_paint_document_incr(c, &lists[cur], h.eng, h.doc, &cfg, false);
+    const char *steps[] = {"m", "", "q"};
+    const uint32_t modes[] = {EMBI_PM_FULL, EMBI_PM_FULL, EMBI_PM_REBUILD};
+    for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+        copy_list(&before, &lists[cur], lists[cur].items.len);
+        set_class(&h, "u", steps[i]);
+        (void)embi_layout_document(h.eng, h.doc);
+        const uint32_t next = cur ^ 1u;
+        embi_paint_document_incr(c, &lists[next], h.eng, h.doc, &cfg, true);
+        embi_paint_info info;
+        memset(&info, 0, sizeof info);
+        embi_paint_cache_info_take(c, &info);
+        EMB_CHECK_EQ_INT((int)info.mode, (int)modes[i]);
+        const float (*rects)[4] = nullptr;
+        uint32_t n = 0;
+        EMB_CHECK(embi_paint_cache_damage(c, &lists[cur], &rects, &n));
+        embi_damage full, mine;
+        embi_damage_init(&full);
+        embi_damage_init(&mine);
+        embi_damage_compute(&full, &before, &lists[next], 1.0f, 800, 600, false);
+        embi_damage_set_page_rects(&mine, rects, n, 1.0f, 800, 600);
+        EMB_CHECK(full.any == (i < 2));
+        EMB_CHECK(!mine.full);
+        if (i == 2) {
+            EMB_CHECK_EQ_INT((int)n, 0); /* rebuilt as they were: nothing to draw again */
+        } else {
+            EMB_CHECK(n > 0);
+        }
+        for (uint32_t k = 0; k < full.rects.len && !mine.full; k++) {
+            EMB_CHECK(embi_drect_covered(&full.rects.data[k], mine.rects.data, mine.rects.len));
+        }
+        embi_damage_free(&full);
+        embi_damage_free(&mine);
+        embi_dl_free(&before);
+        cur = next;
+    }
+    embi_dl_free(&lists[0]);
+    embi_dl_free(&lists[1]);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
 typedef struct mstep {
     const char *id, *cls;
     int want; /* P_PATCH, P_CTX or P_FULL */
@@ -461,11 +519,13 @@ EMB_TEST(an_element_inside_an_opacity_group_is_built_by_context)
 
 EMB_TEST(a_context_rebuilt_inside_an_opacity_group_keeps_its_records_grouped)
 {
-    /* the descendant is recorded inside the group of #o, so its change is built by the nearest context (#c, a context of its
-     * own below the group): the records it makes must carry the same flags as a full build gives them (verified by the engine) */
+    /* the descendant is recorded inside the group of #o and gets a decoration that can spread to its child, so its change is
+     * built by the nearest context (#c, a context of its own below the group): the records it makes must carry the same flags
+     * as a full build gives them (verified by the engine) */
     embi_incr_set_verify(1);
-    const char *page = "<style>body{margin:0} .r{color:#f00;background-color:#fcc}</style><div id=o style='opacity:.5'>"
-                       "<div id=c style='position:relative;z-index:0;top:3px'><p id=d>hover me</p><p>other</p></div><p>sibling</p></div>";
+    const char *page = "<style>body{margin:0} .r{color:#f00;text-decoration:underline}</style><div id=o style='opacity:.5'>"
+                       "<div id=c style='position:relative;z-index:0;top:3px'><p id=d>hover <b>me</b></p><p>other</p></div><p>sibling</p>"
+                       "</div>";
     rig r;
     rig_open(&r, page);
     set_class(&r.h, "d", "r");
@@ -671,33 +731,35 @@ EMB_TEST(a_focused_control_that_is_patched_follows_its_caret_and_its_value)
     rig_close(&r);
 }
 
-/* A control with no record to repaint (inside an opacity group, or with an opacity of its own) is built again by its context
- * when the caller says it changed: a patch with no edit would leave its caret and text as they were. */
-static void unrecorded_control(const char *html, const char *id, bool typed_patches)
+/* A control with no record to repaint (with an opacity of its own) is built again by its context when the caller says it
+ * changed: a patch with no edit would leave its caret and text as they were. Inside an opacity group that keeps two items or
+ * more (grouped) its record is repeated in place, also when the caret or the focus ring comes or goes. */
+static void unrecorded_control(const char *html, const char *id, bool grouped)
 {
+    const int path = grouped ? P_PATCH : P_CTX;
     rig r;
     ctl_open(&r, html, id, "ab");
     ctl_set(&r, id, "ab", true, false);
     embi_paint_cache_touch(r.c, EMBI_TOUCH_FOCUSED);
-    EMB_CHECK(expect_path(&r, P_CTX, "caret off"));
+    EMB_CHECK(expect_path(&r, path, "caret off"));
     ctl_set(&r, id, "ab", true, true);
     embi_paint_cache_touch(r.c, EMBI_TOUCH_FOCUSED);
-    EMB_CHECK(expect_path(&r, P_CTX, "caret on"));
+    EMB_CHECK(expect_path(&r, path, "caret on"));
     ctl_set(&r, id, "abcd", true, true);
     embi_paint_cache_touch(r.c, EMBI_TOUCH_CONTROLS);
-    EMB_CHECK(expect_path(&r, typed_patches ? P_PATCH : P_CTX, "typed text"));
+    EMB_CHECK(expect_path(&r, path, "typed text"));
     ctl_set(&r, id, "abcd", false, false);
     embi_paint_cache_touch(r.c, EMBI_TOUCH_CONTROLS);
-    EMB_CHECK(expect_path(&r, P_CTX, "focus lost"));
+    EMB_CHECK(expect_path(&r, path, "focus lost"));
     rig_close(&r);
 }
 
-EMB_TEST(a_control_inside_an_opacity_group_is_built_by_context_on_a_tick)
+EMB_TEST(a_control_inside_an_opacity_group_is_patched_on_a_tick)
 {
     embi_incr_set_verify(1); /* every update is compared with a full build by the engine itself */
     unrecorded_control("<style>body{margin:0} input{display:block;width:200px}</style><div style='opacity:.9'><input id=u value=ab></div>"
                        "<input id=v value=cd>",
-                       "u", true); /* the group is recorded: a text that keeps the items' number and kinds is repeated in place */
+                       "u", true); /* the group is recorded and keeps the field and #v's items around the edit */
 }
 
 EMB_TEST(a_control_with_an_opacity_of_its_own_is_built_by_context_on_a_tick)

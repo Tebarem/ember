@@ -381,11 +381,17 @@ embi_style *embi_style_overlay(embi_style_engine *e, const embi_style *base, con
  * value (CSS Positioned Layout: the element of a running opacity animation creates a stacking context), so the group does
  * not appear or go when the sampled opacity crosses 1. */
 #define EMBI_OVERLAY_OPACITY_ANIM 1u
+/* EMBI_OVERLAY_TRANSFORM_ANIM: an animation or transition of transform runs on the element. The element is then transformed
+ * whatever the value (a stacking context and a containing block, with a transform of its own, the identity for none, as for
+ * will-change: transform), so its stacking does not change when the sampled value crosses none. */
+#define EMBI_OVERLAY_TRANSFORM_ANIM 2u
 embi_style *embi_style_overlay_flags(embi_style_engine *e, const embi_style *base, const embi_prop_id *props,
                                      const embi_value *const *vals, uint32_t n, uint32_t flags);
 /* Whether s carries EMBI_OVERLAY_OPACITY_ANIM. */
 void embi_style_install(embi_style_engine *e, embi_element *el, const embi_style *owned);
 bool embi_style_opacity_anim(const embi_style *s);
+/* Whether s carries EMBI_OVERLAY_TRANSFORM_ANIM. */
+bool embi_style_transform_anim(const embi_style *s);
 /* Whether the cascade of s took the value of a property that does not inherit from the parent style (`inherit`): a change of
  * such a property in the parent's style changes this one's. */
 bool embi_style_inherits_reset(const embi_style *s);
