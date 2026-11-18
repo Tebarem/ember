@@ -1528,6 +1528,19 @@ bool embi_doc_last_paint_patch(const embi_doc *d, uint32_t *items)
     return d->pcache != nullptr && embi_paint_cache_last_patch(d->pcache, items);
 }
 
+void embi_doc_paint_info_take(embi_doc *d, uint32_t *mode, uint32_t *why, uint32_t *rebuilt, uint32_t *items)
+{
+    embi_paint_info pi;
+    memset(&pi, 0, sizeof pi);
+    if (d->pcache != nullptr) {
+        embi_paint_cache_info_take(d->pcache, &pi);
+    }
+    *mode = pi.mode;
+    *why = pi.why;
+    *rebuilt = pi.rebuilt;
+    *items = pi.patch_items;
+}
+
 void embi_doc_paint_touch(embi_doc *d, int mode)
 {
     if (d->pcache != nullptr) {

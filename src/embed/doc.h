@@ -198,6 +198,8 @@ uint32_t embi_doc_comp_patches(const embi_doc *d);
 bool embi_doc_paint_damage(const embi_doc *d, const embi_dl *prev, const float (**rects)[4], uint32_t *n);
 /* Whether the last cached paint changed the list by patches of single elements only, and the items they replaced. */
 bool embi_doc_last_paint_patch(const embi_doc *d, uint32_t *items);
+/* Diagnostics of the paint cache since the last call (see embi_paint_info). */
+void embi_doc_paint_info_take(embi_doc *d, uint32_t *mode, uint32_t *why, uint32_t *rebuilt, uint32_t *items);
 /* scroll60: a paint after a change of scroll offsets only: the list on screen (its first content_len items are the page) is
  * moved to the new offsets in place and cut back to the page; nothing is built. Returns 0 when it cannot (paint as usual),
  * 1 when no offset changed, 2 when the list was moved. */

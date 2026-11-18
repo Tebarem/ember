@@ -289,6 +289,9 @@ typedef struct embi_transitions {
  * change back to the running transition's reversing-adjusted start value reverses it: the duration
  * and a negative delay are scaled by the reversing shortening factor. Any other change replaces it.
  * Events go to ev. Allocations go to a. */
+/* Whether a change of property p can have any effect in embi_trans_update: a transition of p is running, or the specs give it a
+ * duration or delay above zero. A caller may leave the other changes out (and skip copying their values). */
+bool embi_trans_relevant(const embi_trans_input *in, const embi_transitions *tr, embi_prop_id p);
 void embi_trans_update(embi_arena *a, embi_transitions *tr, const embi_trans_input *in, double now,
                        embi_trans_events *ev);
 /* Sends the start and end events of transitions whose times have come, and removes the ended

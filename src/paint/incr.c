@@ -95,6 +95,10 @@ struct embi_paint_cache {
     bool last_patch;      /* the last call changed the master by patches only */
     uint32_t last_patch_items; /* the items the last call's patches replaced */
     uint64_t n_full, n_incr, n_patch;
+    uint32_t info_mode;   /* embi_paint_info: how the list was made, and why the cheaper ways were refused (kept until taken) */
+    uint32_t info_why;
+    uint32_t info_rebuilt, info_items;
+    uint64_t n_color_skips; /* box records a change of color alone did not repeat */
     embi_hashmap ctxmap;  /* fragment -> context index */
     embi_hashmap dirty;   /* element -> 1 */
     embi_hashmap seen;    /* element -> 1: the targets of a patch */
@@ -171,6 +175,34 @@ void embi_paint_cache_free(embi_paint_cache *c)
     embi_vec_free(&c->crec);
     embi_hashmap_free(&c->cmap);
     embi_free(c, sizeof *c);
+}
+
+#define WHY(c, w) ((c)->info_why |= 1u << (w))
+
+void embi_paint_cache_info_take(embi_paint_cache *c, embi_paint_info *out)
+{
+    out->mode = c->info_mode;
+    out->why = c->info_why;
+    out->rebuilt = c->info_rebuilt;
+    out->patch_items = c->info_items;
+    c->info_mode = EMBI_PM_NONE;
+    c->info_why = 0;
+    c->info_rebuilt = 0;
+    c->info_items = 0;
+}
+
+const char *embi_paint_why_name(uint32_t index)
+{
+    static const char *const names[EMBI_PW_COUNT] = {
+        "not-allowed", "no-dirty-list", "stale", "master", "nothing-dirty", "root-dirty", "plan-open", "unrecorded",
+        "no-record", "unsafe", "own", "risky", "edit", "rebuild", "anim-state", "anim-ctx", "anim-matrix", "anim-items", "anim-opacity", "anim-dirty",
+    };
+    return index < EMBI_PW_COUNT ? names[index] : "?";
+}
+
+uint64_t embi_paint_cache_color_skips(const embi_paint_cache *c)
+{
+    return c->n_color_skips;
 }
 
 uint32_t embi_paint_cache_rebuilt(const embi_paint_cache *c)
@@ -598,7 +630,7 @@ static bool in_place_ok(const embi_dl *s, const tlens *sv, const embi_pctx_rec *
     const uint32_t nhi[T_COUNT] = {nw->xf_hi, nw->clip_hi, nw->st_hi, nw->rn_hi, nw->sh_hi, nw->sc_hi};
     for (int t = 0; t < T_COUNT; t++) {
         if (nlo[t] != cur[t] || nhi[t] != end[t] || olo[t] > ohi[t] || ohi[t] > cur[t] || ohi[t] - olo[t] != end[t] - cur[t] ||
-            (olo[t] == 0 && ohi[t] != 0)) {
+            (t <= T_CLIP && olo[t] == 0 && ohi[t] != 0)) {
             return false;
         }
         sh[t] = (tshift){cur[t], end[t], olo[t]};
@@ -1076,6 +1108,7 @@ static bool plan_record(embi_paint_cache *c, plan *pl, uint32_t ri)
     s->items.len = 0;
     s->ctxs.len = 0;
     if (pl->color_only && r->kind == EMBI_PR_SELF && (r->flags & EMBI_PRF_CTL) == 0 && embi_pb_self_color_free(r->f)) {
+        c->n_color_skips++;
         return true; /* its color changed and nothing this call paints reads it: its items are as they were */
     }
     pl->p.cur_ctx = r->ctx;
@@ -1247,6 +1280,7 @@ static bool plan_element(embi_paint_cache *c, plan *pl, const embi_element *el)
     const bool lite = embi_hashmap_len(&c->lite) > 0 && embi_hashmap_get(&c->lite, (uint64_t)(uintptr_t)el, &lv);
     pl->color_only = lite && (lv & 2u) != 0;
     if (embi_hashmap_get(&c->unrec, (uint64_t)(uintptr_t)el, &head)) {
+        WHY(c, EMBI_PW_UNREC);
         return false; /* it has a part that is not recorded (inside a group, a table part, hidden) */
     }
     if (!embi_hashmap_get(&c->emap, (uint64_t)(uintptr_t)el, &head) || head == 0) {
@@ -1254,17 +1288,30 @@ static bool plan_element(embi_paint_cache *c, plan *pl, const embi_element *el)
          * the layout did not change. An element that has a box but no record has a part the walk did not report (a call that
          * is made some other way): its paint is not known, so its context is built again. */
         embi_rectf bx;
-        return !embi_layout_border_box(pl->e, el, &bx);
+        if (embi_layout_border_box(pl->e, el, &bx)) {
+            WHY(c, EMBI_PW_NORECORD);
+            return false;
+        }
+        return true;
     }
     for (uint32_t i = (uint32_t)head; i != 0; i = c->prec.data[i - 1].next) {
         const embi_prec *r = &c->prec.data[i - 1];
-        if ((r->flags & EMBI_PRF_UNSAFE) != 0 || ((r->flags & EMBI_PRF_OWN) != 0 && !lite) ||
-            (r->kind == EMBI_PR_SELF && embi_paint_frag_risky(&pl->p, r->f, lite))) {
+        if ((r->flags & EMBI_PRF_UNSAFE) != 0) {
+            WHY(c, EMBI_PW_UNSAFE);
+            return false;
+        }
+        if ((r->flags & EMBI_PRF_OWN) != 0 && !lite) {
+            WHY(c, EMBI_PW_OWN);
+            return false;
+        }
+        if (r->kind == EMBI_PR_SELF && embi_paint_frag_risky(&pl->p, r->f, lite)) {
+            WHY(c, EMBI_PW_RISKY);
             return false;
         }
     }
     for (uint32_t i = (uint32_t)head; i != 0; i = c->prec.data[i - 1].next) {
         if (!plan_record(c, pl, i - 1)) {
+            WHY(c, EMBI_PW_EDIT);
             return false;
         }
     }
@@ -1304,6 +1351,7 @@ static bool plan_targets(embi_paint_cache *c, const embi_layout_engine *e, const
     for (uint32_t i = 0; i < nels; i++) {
         const embi_element *el = els[i];
         if (embi_pb_named(el, "html") || embi_pb_named(el, "body")) {
+            WHY(c, EMBI_PW_ROOT);
             return false; /* the canvas background may come from them */
         }
         add_target(c, el, lite != nullptr ? lite[i] : 0u);
@@ -1334,6 +1382,7 @@ static bool plan_targets(embi_paint_cache *c, const embi_layout_engine *e, const
         return true;
     }
     if (!plan_open(c, e, doc, cfg, pl)) {
+        WHY(c, EMBI_PW_PLAN_OPEN);
         return false;
     }
     *opened = true;
@@ -1567,6 +1616,7 @@ static bool incremental(embi_paint_cache *c, const embi_layout_engine *e, const 
                         embi_element *const *els, uint32_t nels)
 {
     if (!master_ok(c)) {
+        WHY(c, EMBI_PW_MASTER);
         return false;
     }
     c->rebuilt = 0;
@@ -1574,6 +1624,7 @@ static bool incremental(embi_paint_cache *c, const embi_layout_engine *e, const 
     c->last_patch_items = 0;
     embi_ctlc_begin(c->ctlc, c->run_epoch, false);
     if (nels == 0 && c->touch == 0) {
+        WHY(c, EMBI_PW_NOTHING_DIRTY);
         /* a paint was asked for and the layout says nothing is dirty: something changed that it does not track (an animated
          * value read when the list is built): the list is built in full */
         return false;
@@ -1596,6 +1647,9 @@ static bool incremental(embi_paint_cache *c, const embi_layout_engine *e, const 
         return true;
     }
     bool rb = rebuild_dirty(c, e, doc, cfg);
+    if (!rb) {
+        WHY(c, EMBI_PW_REBUILD);
+    }
     return rb;
 }
 
@@ -1766,9 +1820,11 @@ int embi_paint_document_patch(embi_paint_cache *c, embi_dl *list, uint32_t *cont
     if (!lay_ok || !c->painted || !c->valid || c->doc != doc || c->serial != serial || !cfg_same(c, cfg) ||
         c->run_epoch != embi_layout_run_epoch((embi_layout_engine *)(uintptr_t)e, doc) || list != c->sync_list || c->sync_gen != c->gen ||
         *content_len != c->master.items.len || list->items.len < *content_len || !master_ok(c)) {
+        WHY(c, EMBI_PW_STALE);
         return 0;
     }
     if (nels == 0 && c->touch == 0) {
+        WHY(c, EMBI_PW_NOTHING_DIRTY);
         return 0; /* see incremental() */
     }
     c->rebuilt = 0;
@@ -1787,6 +1843,9 @@ int embi_paint_document_patch(embi_paint_cache *c, embi_dl *list, uint32_t *cont
         embi_hashmap_clear(&c->dirty);
     }
     if (!ok || embi_hashmap_len(&c->dirty) != 0 || !list_tables_ok(list, &c->master)) {
+        if (ok && embi_hashmap_len(&c->dirty) == 0) {
+            WHY(c, EMBI_PW_MASTER);
+        }
         /* the ops are dropped; the entries they made in the tables are not named by any item, and stay until the next build */
         embi_vec_clear(&c->ops);
         embi_vec_clear(&c->pitems);
@@ -1818,6 +1877,8 @@ int embi_paint_document_patch(embi_paint_cache *c, embi_dl *list, uint32_t *cont
     c->last_incr = true;
     c->last_patch = true;
     c->painted = true;
+    c->info_mode = EMBI_PM_PATCH;
+    c->info_items = c->ops.len > 0 ? c->last_patch_items : 0;
     *content_len = c->master.items.len;
     *rects = (const float (*)[4])c->pdmg.data;
     *nrects = c->pdmg.len;
@@ -1896,6 +1957,7 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
         !cfg_same(c, cfg) || c->run_epoch != embi_layout_run_epoch((embi_layout_engine *)(uintptr_t)e, doc) ||
         list != c->sync_list || c->sync_gen != c->gen || *content_len != c->master.items.len ||
         list->items.len < *content_len || !master_ok(c)) {
+        WHY(c, EMBI_PW_ANIM_STATE);
         return 0;
     }
     index_build(c);
@@ -1905,11 +1967,13 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
     for (uint32_t i = 0; i < nupd; i++) {
         uint64_t v = 0;
         if (!embi_hashmap_get(&c->cmap, (uint64_t)(uintptr_t)upd[i].el, &v) || v == 0 || v == UINT32_MAX) {
+            WHY(c, EMBI_PW_ANIM_CTX);
             return 0; /* a box that makes no stacking context of its own (or several): its paint is built by the context */
         }
         const uint32_t k = (uint32_t)v - 1u;
         if (k == 0 || (c->rec.data[k].flags & EMBI_PCF_PLAIN) == 0 || embi_pb_named(upd[i].el, "html") ||
             embi_pb_named(upd[i].el, "body") || c->crec.data[k] == UINT32_MAX) {
+            WHY(c, EMBI_PW_ANIM_CTX);
             return 0;
         }
         embi_vec_push(&c->a_set, k);
@@ -1946,6 +2010,7 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
     }
     plan pl = {0};
     if (!plan_open(c, e, doc, cfg, &pl)) {
+        WHY(c, EMBI_PW_PLAN_OPEN);
         if (verify) {
             embi_dl_free(&before);
         }
@@ -1961,6 +2026,7 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
         for (uint32_t j = top; j < tr->sub_end && ok; j++) {
             const embi_pctx_rec *rj = &c->rec.data[j];
             if ((rj->flags & EMBI_PCF_PLAIN) == 0) {
+                WHY(c, EMBI_PW_ANIM_CTX);
                 ok = false;
                 break;
             }
@@ -1971,6 +2037,7 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
             float mx[6];
             const int rc = embi_paint_ctx_matrix(&pl.p, rj->f, rj->kx, rj->ky, rj->xf_parent, live, mx);
             if (rc < 0 || (rc == 1) != (rj->xf_own != 0) || (rc == 1 && rj->xf_own >= m->xforms.len)) {
+                WHY(c, EMBI_PW_ANIM_MATRIX);
                 ok = false;
                 break;
             }
@@ -1994,6 +2061,7 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
         }
         /* every entry the context made is the own entry of a context of its subtree, and what it paints is all in records */
         if (nown != tr->xf_hi - tr->xf_lo || tr->clip_hi != tr->clip_lo) {
+            WHY(c, EMBI_PW_ANIM_ITEMS);
             ok = false;
             break;
         }
@@ -2007,6 +2075,7 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
             }
         }
         if (m->ctxs.data[top].end - m->ctxs.data[top].first != counted + 2u * nlayer) {
+            WHY(c, EMBI_PW_ANIM_ITEMS);
             ok = false;
             break;
         }
@@ -2044,6 +2113,7 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
         /* the group stays at an opacity of 1 only for a running opacity animation (the style's flag), as a full build makes it */
         if ((r->flags & EMBI_PCF_LAYER) == 0 ||
             (!(anim_opacity(upd[i].opacity) < 1.0f) && !embi_style_opacity_anim(r->f->box->style))) {
+            WHY(c, EMBI_PW_ANIM_OPACITY);
             ok = false;
         }
     }
@@ -2065,6 +2135,9 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
         patched = true;
     }
     if (!ok) {
+        if (patched) {
+            WHY(c, EMBI_PW_ANIM_DIRTY);
+        }
         anim_undo_all(c);
         embi_vec_clear(&c->pdmg);
         embi_hashmap_clear(&c->dirty);
@@ -2123,6 +2196,8 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
         embi_ctlc_commit(c->ctlc);
     }
     c->last_patch_items = replayed;
+    c->info_mode = EMBI_PM_ANIM;
+    c->info_items = replayed;
     c->n_incr++;
     c->n_patch++;
     c->last_incr = true;
@@ -2166,6 +2241,8 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
     if (allow && lay_ok && c->valid && c->doc == doc && c->serial == serial && cfg_same(c, cfg) &&
         c->run_epoch == embi_layout_run_epoch((embi_layout_engine *)(uintptr_t)e, doc)) {
         used = incremental(c, e, doc, cfg, els, nels);
+    } else {
+        WHY(c, !allow ? EMBI_PW_NOT_ALLOWED : (!lay_ok ? EMBI_PW_NO_DIRTY_LIST : EMBI_PW_STALE));
     }
     c->touch = 0;
     if (!used) {
@@ -2180,11 +2257,15 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
             return;
         }
         c->n_full++;
+        c->info_mode = EMBI_PM_FULL;
     } else {
         c->n_incr++;
         if (c->last_patch) {
             c->n_patch++;
         }
+        c->info_mode = c->last_patch ? EMBI_PM_PATCH : EMBI_PM_REBUILD;
+        c->info_rebuilt = c->rebuilt;
+        c->info_items = c->last_patch_items;
     }
     embi_ctlc_commit(c->ctlc);
     c->last_incr = used;

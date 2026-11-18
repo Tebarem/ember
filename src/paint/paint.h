@@ -179,3 +179,47 @@ bool embi_paint_cache_damage(const embi_paint_cache *c, const embi_dl *prev, con
 bool embi_paint_cache_last_patch(const embi_paint_cache *c, uint32_t *items);
 /* The form controls whose text the cache keeps shaped. */
 uint32_t embi_paint_cache_controls(const embi_paint_cache *c);
+
+/* What the cache did since the last embi_paint_cache_info_take, for diagnostics (the benches): how the list was made, and the
+ * reasons the cheaper ways were refused (a bit of EMBI_PW_* each). */
+enum {
+    EMBI_PM_NONE = 0,    /* no paint call */
+    EMBI_PM_FULL,        /* the whole list was built */
+    EMBI_PM_PATCH,       /* single elements were patched */
+    EMBI_PM_REBUILD,     /* stacking contexts were built again */
+    EMBI_PM_ANIM,        /* a compositor update of moved contexts */
+    EMBI_PM_SCROLL,      /* the list was moved in place for a scroll */
+};
+enum {
+    EMBI_PW_NOT_ALLOWED = 0, /* the caller asked for a full build */
+    EMBI_PW_NO_DIRTY_LIST,   /* the layout did not report the dirty elements */
+    EMBI_PW_STALE,           /* no cache, another document, layout, config or run epoch */
+    EMBI_PW_MASTER,          /* the cached list cannot be edited (tables grown, planes, effects, scroll offsets) */
+    EMBI_PW_NOTHING_DIRTY,   /* a paint was asked for and nothing was reported dirty */
+    EMBI_PW_ROOT,            /* the html or body element is dirty */
+    EMBI_PW_PLAN_OPEN,       /* the painter could not be opened */
+    EMBI_PW_UNREC,           /* a dirty element has a part that is not recorded */
+    EMBI_PW_NORECORD,        /* a dirty element has a box and no record */
+    EMBI_PW_UNSAFE,          /* a record of a dirty element is unsafe to repeat */
+    EMBI_PW_OWN,             /* a record reads more than a color of its element */
+    EMBI_PW_RISKY,           /* a box of a dirty element is risky to repeat alone */
+    EMBI_PW_EDIT,            /* the repeat made a context, a layer or a scroll container, or changed a group */
+    EMBI_PW_REBUILD,         /* a context could not be built again */
+    EMBI_PW_ANIM_STATE,      /* the compositor update has no valid cache state */
+    EMBI_PW_ANIM_CTX,        /* a moved element is not a plain stacking context of its own */
+    EMBI_PW_ANIM_MATRIX,     /* a moved context's matrix entry appeared, went, or cannot be computed */
+    EMBI_PW_ANIM_ITEMS,      /* a moved context's items are not all records of its subtree */
+    EMBI_PW_ANIM_OPACITY,    /* a moved opacity has no group in the list, or crosses 1 without one */
+    EMBI_PW_ANIM_DIRTY,      /* the repaint of the dirty elements left some to rebuild */
+    EMBI_PW_COUNT
+};
+typedef struct embi_paint_info {
+    uint32_t mode;        /* EMBI_PM_* of the last call that made the list */
+    uint32_t why;         /* bits (1u << EMBI_PW_*) of the refusals since the last take */
+    uint32_t rebuilt;     /* contexts built again */
+    uint32_t patch_items; /* items replaced by patches */
+} embi_paint_info;
+void embi_paint_cache_info_take(embi_paint_cache *c, embi_paint_info *out);
+/* The box records so far that a change of the element's color alone did not repeat, because nothing the box paints reads the color. */
+uint64_t embi_paint_cache_color_skips(const embi_paint_cache *c);
+const char *embi_paint_why_name(uint32_t index);
