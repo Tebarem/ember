@@ -5,6 +5,7 @@
 
 #include "gpu/glyph.h"
 #include "gpu/scene.h"
+#include "gpu/slug.h"
 
 #include <SDL3/SDL_stdinc.h>
 
@@ -671,6 +672,236 @@ EMB_TEST(glyph_cache_failed_flush_draws_no_stale_cells)
     EMB_CHECK(compare(good, slug, W, H, 2).max <= 4);
     SDL_free(slug);
     SDL_free(good);
+    slug_rig_close(&rg);
+}
+
+/* Glyphs drawn under keys of their own (so their blobs are new to the slug cache, and its next upload has work), like
+ * scene_many otherwise. */
+typedef struct keyed_case {
+    uint64_t key;
+    uint32_t first, count;
+} keyed_case;
+
+static void scene_keyed(embi_frame *f, void *user)
+{
+    const keyed_case *kc = user;
+    for (uint32_t i = 0; i < kc->count; i++) {
+        const uint32_t k = kc->first + i;
+        const int g = (int)(k % 3u);
+        embi_qcurve q[32];
+        const uint32_t n = glyph_curves(g, q);
+        const float s = (10.0f + 0.25f * (float)k) / UPEM;
+        const float m[6] = {s, 0.0f, 0.0f, -s, 4.0f + (float)(i % 12u) * 26.0f, 30.0f + (float)(i / 12u % 3u) * 30.0f};
+        embi_frame_fill_text(f, kc->key + (uint64_t)g, q, n, m, RGBA(0, 0, 0, 255), 0.0f, false, 0, 0);
+    }
+}
+
+/* One scene frame: the chunk key holds the glyphs of mc (recorded when the scene does not have it), and the chunk key2
+ * those of extra (when not null). Returns the pixels (SDL_free them), the prims the frame recorded, and whether the
+ * renderer asked for the frame to be drawn again without the scene. */
+static uint8_t *chunk_frame(slug_rig *rg, uint64_t key, many_case *mc, uint64_t key2, many_case *extra,
+                            uint32_t *recorded, bool *failed)
+{
+    embi_scene *sc = embi_renderer_scene(rg->r);
+    embi_scene_begin_frame(sc);
+    embi_scene_reset_frame_stats(sc);
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(rg->dev);
+    const embi_dev_rect none = {0, 0, 0, 0};
+    embi_frame *f = embi_frame_begin_scene(rg->r, W, H, 1.0f, false, none);
+    if (f == nullptr) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        return nullptr;
+    }
+    if (!embi_frame_chunk_use(f, key, 0)) {
+        embi_frame_chunk_begin(f);
+        scene_many(f, mc);
+        embi_frame_chunk_end(f, key, 0, nullptr);
+    }
+    if (extra != nullptr && !embi_frame_chunk_use(f, key2, 0)) {
+        embi_frame_chunk_begin(f);
+        scene_many(f, extra);
+        embi_frame_chunk_end(f, key2, 0, nullptr);
+    }
+    embi_frame_end(f, cmd, rg->tex, true, RGBA(255, 255, 255, 255));
+    embi_scene_end_frame(sc);
+    SDL_SubmitGPUCommandBuffer(cmd);
+    SDL_WaitForGPUIdle(rg->dev);
+    *recorded = embi_scene_get_stats(sc).prims_added;
+    *failed = embi_renderer_scene_failed(rg->r);
+    return slug_rig_read(rg);
+}
+
+/* A plain frame of the glyphs of a and of b (when not null). */
+typedef struct pair_case {
+    many_case *a, *b;
+} pair_case;
+
+static void scene_pair(embi_frame *f, void *user)
+{
+    const pair_case *pc = user;
+    scene_many(f, pc->a);
+    if (pc->b != nullptr) {
+        scene_many(f, pc->b);
+    }
+}
+
+/* The cells are dropped at the end of a frame drawn without the scene (a failed cell render, a failed blob upload),
+ * while the scene keeps a chunk recorded with them, and new cells take their texels. The scene's next frame records
+ * the chunk again (it may not draw the texels it named) and draws what it drew at first. */
+EMB_TEST(glyph_cache_drop_outside_the_scene_drops_its_chunks)
+{
+    slug_rig rg;
+    if (!slug_rig_open(&rg, W, H)) {
+        slug_rig_close(&rg);
+        EMB_SKIP("no GPU device");
+    }
+    embi_glyph_cache *gc = embi_renderer_glyphs(rg.r);
+    many_case chunk = {2, 3};
+    many_case other = {50, 3}; /* larger glyphs, packed from the atlas origin like the chunk's once the cells are gone */
+    for (int how = 0; how < 2; how++) {
+        embi_glyph_reset(gc);
+        embi_scene_clear(embi_renderer_scene(rg.r));
+        uint32_t recorded = 0;
+        bool failed = false;
+        uint8_t *first = chunk_frame(&rg, 0x99u, &chunk, 0, nullptr, &recorded, &failed);
+        EMB_REQUIRE(first != nullptr);
+        EMB_CHECK_EQ_INT((int)recorded, 3);
+        EMB_CHECK(!failed);
+        const uint64_t gen = embi_glyph_generation(gc);
+        const uint32_t drops = embi_glyph_get_stats(gc).drops;
+        /* A plain frame with new cells whose render (how 0) or whose blobs' upload (how 1) fails: every cell goes. */
+        keyed_case fresh = {0x7100u + 16u * (uint64_t)how, 50, 3};
+        if (how == 0) {
+            embi_glyph_fault_next_flush(gc, 3);
+        } else {
+            embi_slug_fault_next_upload(embi_renderer_slug(rg.r), 3);
+        }
+        (void)slug_rig_frame(&rg, 1.0f, scene_keyed, &fresh, true, RGBA(255, 255, 255, 255));
+        const embi_glyph_stats st = embi_glyph_get_stats(gc);
+        EMB_CHECK_EQ_INT((int)st.cells, 0);
+        EMB_CHECK_EQ_INT((int)(st.drops - drops), 1);
+        EMB_CHECK(embi_glyph_generation(gc) != gen);
+        /* New cells over the chunk's texels. */
+        (void)slug_rig_frame(&rg, 1.0f, scene_many, &other, true, RGBA(255, 255, 255, 255));
+        EMB_CHECK_EQ_INT((int)embi_glyph_get_stats(gc).cells, 3);
+        uint8_t *again = chunk_frame(&rg, 0x99u, &chunk, 0, nullptr, &recorded, &failed);
+        EMB_REQUIRE(again != nullptr);
+        EMB_CHECK_EQ_INT((int)recorded, 3); /* recorded again */
+        EMB_CHECK(!failed);
+        EMB_CHECK_EQ_INT(compare(first, again, W, H, 0).max, 0);
+        SDL_free(again);
+        /* And kept from there on. */
+        again = chunk_frame(&rg, 0x99u, &chunk, 0, nullptr, &recorded, &failed);
+        EMB_REQUIRE(again != nullptr);
+        EMB_CHECK_EQ_INT((int)recorded, 0);
+        EMB_CHECK_EQ_INT(compare(first, again, W, H, 0).max, 0);
+        SDL_free(again);
+        SDL_free(first);
+    }
+    slug_rig_close(&rg);
+}
+
+/* A cell render that fails in a scene frame: the frame asks to be drawn again without the scene, the redo draws what a
+ * good frame draws, and the scene's next frame records its chunks again and draws the same. */
+EMB_TEST(glyph_cache_failed_flush_in_a_scene_frame_is_drawn_again)
+{
+    slug_rig rg;
+    if (!slug_rig_open(&rg, W, H)) {
+        slug_rig_close(&rg);
+        EMB_SKIP("no GPU device");
+    }
+    embi_glyph_cache *gc = embi_renderer_glyphs(rg.r);
+    many_case chunk = {2, 3};
+    many_case extra = {50, 3};
+    pair_case both = {&chunk, &extra};
+    /* The glyphs drawn from cells rendered without a failure. */
+    (void)slug_rig_frame(&rg, 1.0f, scene_pair, &both, true, RGBA(255, 255, 255, 255));
+    uint8_t *good = slug_rig_read(&rg);
+    EMB_REQUIRE(good != nullptr);
+    embi_glyph_reset(gc);
+    uint32_t recorded = 0;
+    bool failed = false;
+    uint8_t *px = chunk_frame(&rg, 0x99u, &chunk, 0, nullptr, &recorded, &failed);
+    EMB_REQUIRE(px != nullptr);
+    EMB_CHECK_EQ_INT((int)recorded, 3);
+    SDL_free(px);
+    /* The kept chunk plus a new one with new cells, whose render fails. */
+    embi_glyph_fault_next_flush(gc, 3);
+    px = chunk_frame(&rg, 0x99u, &chunk, 0x9Au, &extra, &recorded, &failed);
+    EMB_REQUIRE(px != nullptr);
+    SDL_free(px);
+    EMB_CHECK(failed);
+    EMB_CHECK_EQ_INT((int)embi_glyph_get_stats(gc).cells, 0);
+    /* The redo, without the scene. */
+    (void)slug_rig_frame(&rg, 1.0f, scene_pair, &both, true, RGBA(255, 255, 255, 255));
+    EMB_CHECK_EQ_INT((int)embi_glyph_get_stats(gc).cells, 6);
+    px = slug_rig_read(&rg);
+    EMB_REQUIRE(px != nullptr);
+    EMB_CHECK_EQ_INT(compare(good, px, W, H, 0).max, 0);
+    SDL_free(px);
+    /* The scene's next frame: both chunks recorded again, the same pixels; and kept from there on. */
+    for (int pass = 0; pass < 2; pass++) {
+        px = chunk_frame(&rg, 0x99u, &chunk, 0x9Au, &extra, &recorded, &failed);
+        EMB_REQUIRE(px != nullptr);
+        EMB_CHECK(!failed);
+        EMB_CHECK_EQ_INT((int)recorded, pass == 0 ? 6 : 0);
+        EMB_CHECK_EQ_INT(compare(good, px, W, H, 0).max, 0);
+        SDL_free(px);
+    }
+    SDL_free(good);
+    slug_rig_close(&rg);
+}
+
+/* A frame that ends before its cells are rendered (here: no command buffer) leaves them pending. The next frame drops
+ * every cell (the blobs they name were current in that frame only), and the scene's chunks with them, and renders the
+ * cells it draws again. */
+EMB_TEST(glyph_cache_cells_left_pending_are_dropped)
+{
+    slug_rig rg;
+    if (!slug_rig_open(&rg, W, H)) {
+        slug_rig_close(&rg);
+        EMB_SKIP("no GPU device");
+    }
+    embi_glyph_cache *gc = embi_renderer_glyphs(rg.r);
+    many_case chunk = {2, 3};
+    many_case other = {50, 3};
+    (void)slug_rig_frame(&rg, 1.0f, scene_many, &other, true, RGBA(255, 255, 255, 255));
+    uint8_t *other_px = slug_rig_read(&rg);
+    EMB_REQUIRE(other_px != nullptr);
+    embi_glyph_reset(gc);
+    uint32_t recorded = 0;
+    bool failed = false;
+    uint8_t *first = chunk_frame(&rg, 0x99u, &chunk, 0, nullptr, &recorded, &failed);
+    EMB_REQUIRE(first != nullptr);
+    EMB_CHECK_EQ_INT((int)recorded, 3);
+    /* A frame that ends without a command buffer. */
+    embi_frame *f = embi_frame_begin(rg.r, W, H, 1.0f);
+    EMB_REQUIRE(f != nullptr);
+    scene_many(f, &other);
+    embi_frame_end(f, nullptr, rg.tex, true, RGBA(255, 255, 255, 255));
+    embi_glyph_stats st = embi_glyph_get_stats(gc);
+    EMB_CHECK_EQ_INT((int)st.pending, 3);
+    const uint32_t drops = st.drops;
+    const uint64_t adds = st.adds;
+    /* The next frame drops them and renders its cells again (over the chunk's texels). */
+    (void)slug_rig_frame(&rg, 1.0f, scene_many, &other, true, RGBA(255, 255, 255, 255));
+    st = embi_glyph_get_stats(gc);
+    EMB_CHECK_EQ_INT((int)(st.drops - drops), 1);
+    EMB_CHECK_EQ_INT((int)(st.adds - adds), 3);
+    EMB_CHECK_EQ_INT((int)st.cells, 3);
+    EMB_CHECK_EQ_INT((int)st.pending, 0);
+    uint8_t *px = slug_rig_read(&rg);
+    EMB_REQUIRE(px != nullptr);
+    EMB_CHECK_EQ_INT(compare(other_px, px, W, H, 0).max, 0);
+    SDL_free(px);
+    /* The chunk is recorded again and draws what it drew. */
+    px = chunk_frame(&rg, 0x99u, &chunk, 0, nullptr, &recorded, &failed);
+    EMB_REQUIRE(px != nullptr);
+    EMB_CHECK_EQ_INT((int)recorded, 3);
+    EMB_CHECK_EQ_INT(compare(first, px, W, H, 0).max, 0);
+    SDL_free(px);
+    SDL_free(other_px);
+    SDL_free(first);
     slug_rig_close(&rg);
 }
 

@@ -173,6 +173,7 @@ struct embi_renderer {
     SDL_GPUGraphicsPipeline *clear_pipeline; /* the same shader, replacing blend (region clear) */
     embi_slug *slug;
     embi_glyph_cache *glyphs; /* coverage of untransformed text (gpu/glyph.h), bound at sampler slot 12 */
+    uint64_t scene_glyph_gen; /* the glyph cache generation the retained scene's chunks were recorded in */
     SDL_Thread *clear_thread; /* making the region clear pipeline; never joined by a full frame */
     SDL_Thread *warm_thread;  /* embi_renderer_warm: creating the first frame's buffers */
     SDL_AtomicInt buffer_creates; /* GPU buffers created by this renderer */
@@ -971,10 +972,14 @@ static embi_frame *embi_frame_open(embi_renderer *r, uint32_t width_px, uint32_t
     }
 
     embi_slug_begin_frame(r->slug);
-    if (embi_glyph_begin_frame(r->glyphs) && r->scene != nullptr) {
-        /* The glyph cache dropped its cells for pressure: no chunk may draw the cells it recorded. */
+    (void)embi_glyph_begin_frame(r->glyphs);
+    /* Chunks keep the places of the cells they were recorded with. When the cache dropped its cells since (here, or at
+     * the end of any frame of this renderer, scene or not), new cells reuse those texels: no chunk may draw them. */
+    const uint64_t glyph_gen = embi_glyph_generation(r->glyphs);
+    if (r->scene != nullptr && glyph_gen != r->scene_glyph_gen) {
         embi_scene_clear(r->scene);
     }
+    r->scene_glyph_gen = glyph_gen;
     r->frame_open = true;
     return f;
 }

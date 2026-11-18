@@ -20,13 +20,19 @@
  * cell keeps its texel position for as long as it lives.
  *
  * Pressure. A glyph whose cell does not fit an atlas at the side limit stays on Slug, and the cache asks for a reset. The
- * next embi_glyph_begin_frame drops every cell (it returns true: the caller must drop whatever names a cell, such as the
- * retained scene's chunks), unless the last reset is less than EMBI_GLYPH_RESET_FRAMES frames old: a working set that
- * does not fit then keeps its overflow on Slug instead of thrashing the atlas.
+ * next embi_glyph_begin_frame drops every cell, unless the last reset is less than EMBI_GLYPH_RESET_FRAMES frames old: a
+ * working set that does not fit then keeps its overflow on Slug instead of thrashing the atlas.
+ *
+ * Generations. Whatever drops the cells (a reset for pressure, a failed flush, embi_glyph_reset, turning the cache off)
+ * starts a new generation (embi_glyph_generation). The cells packed after it reuse the texels of the dropped ones, so
+ * whatever kept a cell's place (the retained scene's chunks) must be dropped when the generation it recorded with is
+ * gone, whichever frame the drop happened in.
  *
  * Per frame: embi_glyph_begin_frame, then embi_glyph_find (and embi_glyph_add on a miss) for each glyph, then
  * embi_glyph_flush in the frame's command buffer after the slug upload and before the draw that samples the atlas. A cell
- * added is rendered by the next flush, so a cell is never drawn before it holds its coverage.
+ * added is rendered by the same frame's flush, so a cell is never drawn before it holds its coverage. A frame that ends
+ * without its flush leaves its cells pending; the next embi_glyph_begin_frame drops every cell then (their blobs may not
+ * outlive the frame they were current in).
  */
 
 #include <stdbool.h>
@@ -80,6 +86,7 @@ typedef struct embi_glyph_stats {
     uint64_t refused;  /* glyphs embi_glyph_find or embi_glyph_add turned away (the caller drew them with Slug) */
     uint64_t full;     /* of those, glyphs that did not fit the atlas at its side limit */
     uint32_t resets;   /* resets for pressure */
+    uint32_t drops;    /* other drops of every cell: a failed flush, cells left pending by a frame, embi_glyph_reset */
     uint32_t growths;  /* atlas growths */
 } embi_glyph_stats;
 
@@ -100,8 +107,11 @@ void embi_glyph_set_enabled(embi_glyph_cache *c, bool on);
  * and the frames between resets (0: the default). Takes effect at the next reset. */
 void embi_glyph_set_limits(embi_glyph_cache *c, uint32_t max_side, uint32_t reset_frames);
 
-/* Starts a frame: does a reset that pressure asked for when it is due. Returns true when every cell was dropped. */
+/* Starts a frame: drops the cells a frame left pending, and does a reset that pressure asked for when it is due.
+ * Returns true when every cell was dropped (the generation changed). */
 [[nodiscard]] bool embi_glyph_begin_frame(embi_glyph_cache *c);
+/* The generation of the cells (see Generations above): it changes whenever the cells are dropped. */
+[[nodiscard]] uint64_t embi_glyph_generation(const embi_glyph_cache *c);
 /* Looks the glyph up. */
 [[nodiscard]] embi_glyph_found embi_glyph_find(embi_glyph_cache *c, const embi_glyph_req *q, embi_glyph_place *place);
 /* Adds the glyph after a miss, given its blob (ent, from embi_slug_get, built and current in this frame). False when it
@@ -113,7 +123,7 @@ void embi_glyph_set_limits(embi_glyph_cache *c, uint32_t max_side, uint32_t rese
  * read uploaded. Call outside any pass. With nothing pending it records nothing and returns true. False on a GPU failure:
  * the cache then dropped every cell, so the caller must not draw a cached glyph of this frame, nor keep one. */
 [[nodiscard]] bool embi_glyph_flush(embi_glyph_cache *c, SDL_GPUCommandBuffer *cmd, SDL_GPUBuffer *slug_buf);
-/* Drops every cell now (the blobs of the pending cells never reached the GPU, say). The caller drops what names one. */
+/* Drops every cell now (the blobs of the pending cells never reached the GPU, say), starting a new generation. */
 void embi_glyph_reset(embi_glyph_cache *c);
 
 /* The atlas, a one-layer 2D array texture; nullptr before the first flush that rendered a cell. */

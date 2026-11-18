@@ -65,6 +65,7 @@ struct embi_glyph_cache {
     uint32_t tb_cap; /* records */
 
     uint64_t frame;
+    uint64_t generation;
     uint64_t last_reset;
     bool reset_once; /* a reset for pressure happened (last_reset is its frame) */
     bool want_reset;
@@ -166,10 +167,11 @@ void embi_glyph_destroy(embi_glyph_cache *c)
 
 /* ------------------------------------------------------------------ cells */
 
-void embi_glyph_reset(embi_glyph_cache *c)
+/* Drops every cell. A new generation starts when there was one to drop (with none, nothing can name a cell). */
+static void embi_glyph_drop(embi_glyph_cache *c)
 {
-    if (c == nullptr) {
-        return;
+    if (c->cells.len > 0) {
+        c->generation++;
     }
     embi_vec_clear(&c->cells);
     embi_hashmap_clear(&c->index);
@@ -181,6 +183,22 @@ void embi_glyph_reset(embi_glyph_cache *c)
     uint32_t side = c->tex_side != 0 ? c->tex_side : EMBI_GLYPH_MIN_SIDE;
     c->side = side < c->max_side ? side : c->max_side;
     c->want_reset = false;
+}
+
+void embi_glyph_reset(embi_glyph_cache *c)
+{
+    if (c == nullptr) {
+        return;
+    }
+    if (c->cells.len > 0) {
+        c->st.drops++;
+    }
+    embi_glyph_drop(c);
+}
+
+uint64_t embi_glyph_generation(const embi_glyph_cache *c)
+{
+    return c != nullptr ? c->generation : 0;
 }
 
 void embi_glyph_set_enabled(embi_glyph_cache *c, bool on)
@@ -208,14 +226,21 @@ bool embi_glyph_begin_frame(embi_glyph_cache *c)
         return false;
     }
     c->frame++;
+    if (c->pending.len > 0) {
+        /* A frame ended without its flush: the blobs its cells name were current in that frame only (the slug cache may
+         * evict them and reuse their bytes from now on), so the cells cannot be rendered later. */
+        embi_glyph_reset(c);
+        return true;
+    }
     if (!c->want_reset || (c->reset_once && c->frame - c->last_reset < c->reset_frames)) {
         return false;
     }
-    embi_glyph_reset(c);
+    const uint64_t gen = c->generation;
+    embi_glyph_drop(c);
     c->reset_once = true;
     c->last_reset = c->frame;
     c->st.resets++;
-    return true;
+    return c->generation != gen;
 }
 
 static uint32_t embi_f32_bits(float x)
@@ -262,7 +287,9 @@ static void embi_glyph_place_of(const embi_glyph_cell *cl, const embi_glyph_at *
     place->rect[3] = (float)cl->h;
     place->texel[0] = (float)cl->ax;
     place->texel[1] = (float)cl->ay;
-    place->offset = (float)at->fx;
+    /* Below 1 as a float too (the draw reads the cell at the offset, and the cell ends a sample past offset 1). */
+    const float off = (float)at->fx;
+    place->offset = off < 1.0f ? off : 0x1.fffffep-1f;
     place->span[0] = cl->span[0];
     place->span[1] = cl->span[1];
 }

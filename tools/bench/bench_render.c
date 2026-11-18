@@ -475,10 +475,11 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r, bool retained)
                 retained ? "scene-retained" : "scene", (unsigned)draws, (unsigned)BENCH_FRAMES,
                 cpu_total / (double)BENCH_FRAMES, cpu_worst, gpu_total / (double)BENCH_FRAMES, gpu_worst);
         const embi_glyph_stats gs = embi_glyph_get_stats(embi_renderer_glyphs(r));
-        SDL_Log("bench_render: %s: glyph cache: %u cells in a %u px atlas, %llu hits, %llu glyphs left to Slug, "
-                "%u resets",
+        SDL_Log("bench_render: %s: glyph cache: %u cells in a %u px atlas, %llu hits, %llu glyphs left to Slug "
+                "(%llu for a full atlas), %u resets for pressure, %u other drops",
                 retained ? "scene-retained" : "scene", (unsigned)gs.cells, (unsigned)gs.side,
-                (unsigned long long)gs.hits, (unsigned long long)gs.refused, (unsigned)gs.resets);
+                (unsigned long long)gs.hits, (unsigned long long)gs.refused, (unsigned long long)gs.full,
+                (unsigned)gs.resets, (unsigned)gs.drops);
     }
     if (retained) {
         SDL_Log("bench_render: scene-retained: %llu prims recorded after the warm-up (must be 0)",
