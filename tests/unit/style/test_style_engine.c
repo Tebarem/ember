@@ -552,6 +552,232 @@ EMB_TEST(matched_declarations_share_only_what_the_cascade_gives_alike)
     embi_style_engine_destroy(eng);
 }
 
+/* The presentational hints of the HTML attributes (<font color>, the width, align and cellpadding of tables and cells) are among the
+ * declarations the cache compares: elements whose hints differ do not share a style, and those whose hints are the same do. */
+EMB_TEST(matched_declarations_tell_presentational_hints_apart)
+{
+    embi_style_engine *eng = embi_style_engine_create(nullptr, nullptr, nullptr);
+    EMB_REQUIRE(eng != nullptr);
+    embi_document *doc = parse_doc(
+        "<div id=w><font id=a color=red>1</font><font id=b color=red>2</font><font id=c color=blue>3</font><font id=n>4</font>"
+        "<table cellpadding=3><tr><td id=d width=10 align=center>x</td><td id=e width=10 align=center>y</td>"
+        "<td id=f width=20 align=right>z</td></tr></table>"
+        "<table cellpadding=9><tr><td id=g width=10 align=center>w</td></tr></table></div>");
+    embi_css_sheet *sheet = parse_css("td { border: 1px solid; }");
+    embi_css_sheet *sheets[1] = {sheet};
+    embi_document_set_author_sheets(eng, doc, sheets, 1);
+    embi_style_stats s0 = {0};
+    embi_style_engine_stats(eng, &s0);
+    embi_style_resolve_document(eng, doc);
+    embi_style_stats s1 = {0};
+    embi_style_engine_stats(eng, &s1);
+    char text[64], other[64];
+    EMB_CHECK(value_of(eng, by_id(doc, "a"), "color", text, sizeof text));
+    EMB_CHECK(value_of(eng, by_id(doc, "b"), "color", other, sizeof other));
+    EMB_CHECK(strcmp(text, other) == 0);
+    EMB_CHECK(value_of(eng, by_id(doc, "c"), "color", other, sizeof other));
+    EMB_CHECK(strcmp(text, other) != 0);
+    EMB_CHECK(value_of(eng, by_id(doc, "n"), "color", other, sizeof other));
+    EMB_CHECK(strcmp(text, other) != 0);
+    EMB_CHECK(value_of(eng, by_id(doc, "d"), "width", text, sizeof text));
+    EMB_CHECK(strcmp(text, "10px") == 0);
+    EMB_CHECK(value_of(eng, by_id(doc, "e"), "width", text, sizeof text));
+    EMB_CHECK(strcmp(text, "10px") == 0);
+    EMB_CHECK(value_of(eng, by_id(doc, "f"), "width", text, sizeof text));
+    EMB_CHECK(strcmp(text, "20px") == 0);
+    EMB_CHECK(value_of(eng, by_id(doc, "g"), "width", text, sizeof text));
+    EMB_CHECK(strcmp(text, "10px") == 0);
+    EMB_CHECK(value_of(eng, by_id(doc, "d"), "text-align", text, sizeof text));
+    EMB_CHECK(value_of(eng, by_id(doc, "f"), "text-align", other, sizeof other));
+    EMB_CHECK(strcmp(text, other) != 0);
+    /* the cellpadding is the table's: the cells of the two tables have the same attributes and different paddings */
+    EMB_CHECK(value_of(eng, by_id(doc, "d"), "padding-left", text, sizeof text));
+    EMB_CHECK(strcmp(text, "3px") == 0);
+    EMB_CHECK(value_of(eng, by_id(doc, "e"), "padding-left", text, sizeof text));
+    EMB_CHECK(strcmp(text, "3px") == 0);
+    EMB_CHECK(value_of(eng, by_id(doc, "g"), "padding-left", text, sizeof text));
+    EMB_CHECK(strcmp(text, "9px") == 0);
+    /* the cache served elements that are alike (the second <font color=red>, the second cell) */
+    EMB_CHECK(s1.match_hits - s0.match_hits >= 2);
+    embi_style_forget_document(eng, doc);
+    embi_document_free(doc);
+    embi_css_sheet_unref(sheet);
+    embi_style_engine_destroy(eng);
+}
+
+/* The computed value of a rem length reads the root element's font size, which the candidates and the parent style do not say: a
+ * style taken from the cache for another root font size would be wrong. Two documents of one engine share the cache and the
+ * styles, and have the same candidates and parent styles; they differ only in the font size of their root. */
+EMB_TEST(matched_declarations_follow_the_root_font_size)
+{
+    static const char *const html =
+        "<div id=w style=\"font-size:16px\"><p id=a class=k>1</p><p id=b class=k>2</p></div>";
+    /* (the same rule block matches both pages; the class names differ so that the cache of whole styles by element does not answer) */
+    static const char *const html_home =
+        "<div id=w style=\"font-size:16px\"><p id=a class=k2>1</p><p id=b class=k2>2</p></div>";
+    embi_style_engine *eng = embi_style_engine_create(nullptr, nullptr, nullptr);
+    EMB_REQUIRE(eng != nullptr);
+    embi_document *home = parse_doc(html_home), *doc = parse_doc(html);
+    embi_css_sheet *sheet = parse_css(".k, .k2 { width: 2rem; height: 3rem; }");
+    embi_css_sheet *sheets[1] = {sheet};
+    embi_document_set_author_sheets(eng, home, sheets, 1);
+    embi_document_set_author_sheets(eng, doc, sheets, 1);
+    embi_style_resolve_document(eng, home);
+    char text[64];
+    EMB_CHECK(value_of(eng, by_id(home, "a"), "width", text, sizeof text));
+    EMB_CHECK(strcmp(text, "32px") == 0);
+    embi_element *root = embi_document_element(doc);
+    EMB_REQUIRE(root != nullptr);
+    static const char *const sizes[] = {"font-size:10px", "font-size:20px", "font-size:10px", "font-size:16px"};
+    static const char *const want_w[] = {"20px", "40px", "20px", "32px"};
+    static const char *const want_h[] = {"30px", "60px", "30px", "48px"};
+    static const char *const ids[2] = {"a", "b"};
+    for (int i = 0; i < 4; i++) {
+        EMB_REQUIRE(embi_el_set_attribute(root, EMBI_STR("style"),
+                                          embi_dstr_from_utf8(doc->slab, (embi_str){sizes[i], (uint32_t)strlen(sizes[i])})) == EMBI_DOM_OK);
+        embi_style_resolve_document(eng, doc);
+        for (int k = 0; k < 2; k++) {
+            EMB_CHECK(value_of(eng, by_id(doc, ids[k]), "width", text, sizeof text));
+            EMB_CHECK(strcmp(text, want_w[i]) == 0);
+            EMB_CHECK(value_of(eng, by_id(doc, ids[k]), "height", text, sizeof text));
+            EMB_CHECK(strcmp(text, want_h[i]) == 0);
+        }
+        /* the other document, resolved again (its sheets are set again): the entries the document above left in the cache are for
+         * another root font size */
+        embi_document_set_author_sheets(eng, home, sheets, 1);
+        embi_style_resolve_document(eng, home);
+        EMB_CHECK(value_of(eng, by_id(home, "b"), "width", text, sizeof text));
+        EMB_CHECK(strcmp(text, "32px") == 0);
+    }
+    embi_style_forget_document(eng, doc);
+    embi_style_forget_document(eng, home);
+    embi_document_free(doc);
+    embi_document_free(home);
+    embi_css_sheet_unref(sheet);
+    embi_style_engine_destroy(eng);
+}
+
+/* More distinct sets of declarations than the cache has slots: slots are taken over by newer sets, and every element has the style
+ * its own declarations give, in the first pass and in a second pass after a second sheet changed some of them. */
+EMB_TEST(matched_declarations_stay_right_when_slots_are_taken_over)
+{
+    enum { N = 200 };
+    embi_style_engine *eng = embi_style_engine_create(nullptr, nullptr, nullptr);
+    EMB_REQUIRE(eng != nullptr);
+    char *html = SDL_malloc((size_t)N * 160u), *css = SDL_malloc((size_t)N * 80u);
+    size_t ho = 0, co = 0;
+    html[0] = css[0] = '\0';
+    for (int i = 0; i < N; i++) {
+        /* three elements per class, so that the second and the third can be served from the cache */
+        for (int k = 0; k < 3; k++) {
+            ho += (size_t)snprintf(html + ho, 160, "<p id=p%d_%d class=c%d>t</p>", i, k, i);
+        }
+        co += (size_t)snprintf(css + co, 80, ".c%d { margin-left: %dpx; padding-top: %dpx; } ", i, i + 1, 2 * i + 1);
+    }
+    embi_document *doc = parse_doc(html);
+    embi_css_sheet *sheet = parse_css(css);
+    embi_css_sheet *sheets[1] = {sheet};
+    embi_document_set_author_sheets(eng, doc, sheets, 1);
+    embi_style_stats s0 = {0};
+    embi_style_engine_stats(eng, &s0);
+    embi_style_resolve_document(eng, doc);
+    embi_style_stats s1 = {0};
+    embi_style_engine_stats(eng, &s1);
+    EMB_CHECK(s1.match_hits - s0.match_hits >= (uint64_t)N); /* the later elements of most classes took a cached style */
+    char text[64], want[32], id[24];
+    embi_css_sheet *sheet2 = nullptr;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < N; i++) {
+            for (int k = 0; k < 3; k++) {
+                snprintf(id, sizeof id, "p%d_%d", i, k);
+                const int shift = pass == 0 ? 0 : (i % 3 == 0 ? 7 : 0);
+                EMB_CHECK(value_of(eng, by_id(doc, id), "margin-left", text, sizeof text));
+                snprintf(want, sizeof want, "%dpx", i + 1 + shift);
+                if (strcmp(text, want) != 0) {
+                    printf("  #%s: margin-left %s, wanted %s (pass %d)\n", id, text, want, pass);
+                    EMB_REQUIRE(false);
+                }
+                EMB_CHECK(value_of(eng, by_id(doc, id), "padding-top", text, sizeof text));
+                snprintf(want, sizeof want, "%dpx", 2 * i + 1);
+                EMB_CHECK(strcmp(text, want) == 0);
+            }
+        }
+        if (pass == 0) {
+            /* a second sheet: every third class changes its margin, the others keep the declarations they had */
+            char *css2 = SDL_malloc((size_t)N * 40u);
+            size_t o2 = 0;
+            css2[0] = '\0';
+            for (int i = 0; i < N; i += 3) {
+                o2 += (size_t)snprintf(css2 + o2, 40, ".c%d { margin-left: %dpx; } ", i, i + 8);
+            }
+            sheet2 = parse_css(css2);
+            SDL_free(css2);
+            embi_css_sheet *sheets2[2] = {sheet, sheet2};
+            embi_document_set_author_sheets(eng, doc, sheets2, 2);
+            embi_style_resolve_document(eng, doc);
+        }
+    }
+    embi_style_forget_document(eng, doc);
+    embi_document_free(doc);
+    embi_css_sheet_unref(sheet);
+    embi_css_sheet_unref(sheet2);
+    SDL_free(html);
+    SDL_free(css);
+    embi_style_engine_destroy(eng);
+}
+
+/* An element with more matched declarations than the cache holds is styled by the cascade each time, and right. */
+EMB_TEST(an_element_with_many_matched_declarations_is_not_cached_and_is_right)
+{
+    embi_style_engine *eng = embi_style_engine_create(nullptr, nullptr, nullptr);
+    EMB_REQUIRE(eng != nullptr);
+    embi_document *doc = parse_doc(
+        "<div id=w><p id=a class=m>1</p><p id=b class=m>2</p><p id=c class=\"m z\">3</p><p id=d class=few>4</p><p id=e class=few>5</p></div>");
+    /* twenty rules on .m, a different property each (so each is a candidate of its own), one more on .z, two on .few */
+    static const char *const props[20] = {"margin-top",   "margin-right",  "margin-bottom",    "margin-left",       "padding-top",
+                                          "padding-right", "padding-bottom", "padding-left",     "width",             "height",
+                                          "min-width",     "min-height",   "max-width",        "max-height",        "top",
+                                          "left",          "right",        "bottom",           "text-indent",       "column-gap"};
+    char css[2048];
+    size_t co = 0;
+    for (int i = 0; i < 20; i++) {
+        co += (size_t)snprintf(css + co, sizeof css - co, ".m { %s: %dpx; } ", props[i], i + 1);
+    }
+    snprintf(css + co, sizeof css - co, ".z { width: 99px; } .few { margin-left: 5px; } .few { padding-top: 6px; }");
+    embi_css_sheet *sheet = parse_css(css);
+    embi_css_sheet *sheets[1] = {sheet};
+    embi_document_set_author_sheets(eng, doc, sheets, 1);
+    embi_style_stats s0 = {0};
+    embi_style_engine_stats(eng, &s0);
+    embi_style_resolve_document(eng, doc);
+    embi_style_stats s1 = {0};
+    embi_style_engine_stats(eng, &s1);
+    char text[64], want[32];
+    static const char *const ids[2] = {"a", "b"};
+    for (int k = 0; k < 2; k++) {
+        for (int i = 0; i < 20; i++) {
+            EMB_CHECK(value_of(eng, by_id(doc, ids[k]), props[i], text, sizeof text));
+            snprintf(want, sizeof want, "%dpx", i + 1);
+            if (strcmp(text, want) != 0) {
+                printf("  #%s %s: %s, wanted %s\n", ids[k], props[i], text, want);
+            }
+            EMB_CHECK(strcmp(text, want) == 0);
+        }
+    }
+    EMB_CHECK(value_of(eng, by_id(doc, "c"), "width", text, sizeof text));
+    EMB_CHECK(strcmp(text, "99px") == 0);
+    EMB_CHECK(value_of(eng, by_id(doc, "c"), "height", text, sizeof text));
+    EMB_CHECK(strcmp(text, "10px") == 0);
+    /* the cache served the second element with few declarations, and none of those with many */
+    EMB_CHECK_EQ_INT((int)(s1.match_hits - s0.match_hits), 1);
+    EMB_CHECK(value_of(eng, by_id(doc, "e"), "padding-top", text, sizeof text));
+    EMB_CHECK(strcmp(text, "6px") == 0);
+    embi_style_forget_document(eng, doc);
+    embi_document_free(doc);
+    embi_css_sheet_unref(sheet);
+    embi_style_engine_destroy(eng);
+}
+
 /* A window-resize drag calls set_env many times: re-flattening reuses the compiled rules, so the
  * engine arena stays flat (and an unchanged environment does no work at all). */
 EMB_TEST(set_env_does_not_grow_the_arena)

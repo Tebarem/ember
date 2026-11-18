@@ -1042,7 +1042,13 @@ void embi_view_layout(emb_view *v)
     /* Style and layout. A layout replaces the runs of the list on screen, so that list is no longer comparable. */
     embi_doc_times tm;
     memset(&tm, 0, sizeof tm);
-    if (embi_doc_update(v->doc, &tm)) {
+    const uint64_t dt0 = v->dbg.on ? SDL_GetPerformanceCounter() : 0;
+    const bool upd = embi_doc_update(v->doc, &tm);
+    if (v->dbg.on) {
+        v->dbg.update_ms += ticks_to_ms(SDL_GetPerformanceCounter() - dt0);
+        v->dbg.layouts++;
+    }
+    if (upd) {
         v->st.style_ms = tm.style_ms;
         v->st.layout_ms = tm.layout_ms;
         v->have_prev = false;
@@ -1126,7 +1132,18 @@ bool embi_view_update(emb_view *v)
     }
 
     /* W6c: the rendering opportunity. The due timers, the animation timeline and events, the animation frame callbacks. */
+    if (v->dbg.on) {
+        v->dbg.frame_ms = v->dbg.update_ms = v->dbg.obs_ms = v->dbg.paint_ms = 0.0;
+        v->dbg.layouts = 0;
+        v->dbg.pmode = v->dbg.pwhy = v->dbg.prebuilt = v->dbg.pitems = 0;
+        uint32_t m0, w0, r0, i0;
+        embi_doc_paint_info_take(v->doc, &m0, &w0, &r0, &i0); /* what an event between the frames did is not this frame's */
+    }
+    const uint64_t df0 = v->dbg.on ? SDL_GetPerformanceCounter() : 0;
     embi_doc_frame(v->doc);
+    if (v->dbg.on) {
+        v->dbg.frame_ms = ticks_to_ms(SDL_GetPerformanceCounter() - df0);
+    }
     if (v->doc == nullptr) {
         return false;
     }
@@ -1137,6 +1154,8 @@ bool embi_view_update(emb_view *v)
      * change the DOM (or load another document), so the layout is brought up to date again before painting. */
     embi_script *script = v->doc != nullptr ? embi_doc_script(v->doc) : nullptr;
     embi_bind_ctx *bc = script != nullptr ? embi_script_bind(script) : nullptr;
+    const double upd_before_obs = v->dbg.update_ms;
+    const uint64_t do0 = v->dbg.on ? SDL_GetPerformanceCounter() : 0;
     if (bc != nullptr) {
         embi_observers_after_layout(bc);
         if (v->doc == nullptr) {
@@ -1146,6 +1165,9 @@ bool embi_view_update(emb_view *v)
     }
     if (v->doc != nullptr) {
         embi_doc_frame_end(v->doc);
+    }
+    if (v->dbg.on) {
+        v->dbg.obs_ms = ticks_to_ms(SDL_GetPerformanceCounter() - do0) - (v->dbg.update_ms - upd_before_obs);
     }
     /* W6e: the events the frame end dispatches (animation and transition events, their promises) run script; a change they make
      * to the DOM (a test removing its elements when it completes) is laid out before the paint reads the boxes. */
@@ -1449,6 +1471,10 @@ bool embi_view_frame(emb_view *v, SDL_GPUCommandBuffer *cmd)
     const uint64_t t0 = SDL_GetPerformanceCounter();
     embi_gpu_counters_reset();
     bool changed = embi_view_update(v);
+    if (v->dbg.on && v->doc != nullptr) {
+        embi_doc_paint_info_take(v->doc, &v->dbg.pmode, &v->dbg.pwhy, &v->dbg.prebuilt, &v->dbg.pitems);
+        v->dbg.paint_ms = v->st.display_list_ms;
+    }
     /* IF1: the frames draw into their textures first: this view's list samples them. */
     embi_frames_draw(v, cmd);
     bool drew = embi_view_draw(v, cmd, changed);

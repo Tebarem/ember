@@ -1028,4 +1028,65 @@ EMB_TEST(the_coverage_check_is_exact_when_rects_overlap)
     EMB_CHECK(!embi_drect_covered(&corner, l, 3));
 }
 
+/* A change of the color of an element alone does not repeat the box it paints when nothing the box paints reads the color: the
+ * counter of the skips says so, so that a build that never skips (and repeats every box) fails here and not only in its speed.
+ * An element whose border, outline, shadow or background takes currentcolor repeats it. */
+EMB_TEST(a_color_only_change_skips_the_box_that_does_not_read_it)
+{
+    static const char *const page =
+        "<style>div{padding:6px;margin:3px} .cr{color:#c00} .cb{color:#00c}"
+        "#plain{background-color:#fed} #brd{border:3px solid} #shd{box-shadow:3px 3px 4px} #bgc{background-color:currentcolor}</style>"
+        "<div id=plain>plain text</div><div id=brd>border</div><div id=shd>shadow</div><div id=bgc>background</div>";
+    static const struct {
+        const char *id;
+        bool skips; /* the box record is left as it is */
+    } els[] = {{"plain", true}, {"brd", false}, {"shd", false}, {"bgc", false}};
+    rig r;
+    rig_open(&r, page);
+    for (size_t i = 0; i < sizeof els / sizeof els[0]; i++) {
+        for (int k = 0; k < 4; k++) {
+            const uint64_t before = embi_paint_cache_color_skips(r.c);
+            set_class(&r.h, els[i].id, (k & 1) == 0 ? "cr" : "cb");
+            if (!expect_path(&r, P_PATCH, els[i].id)) {
+                break;
+            }
+            const uint64_t skipped = embi_paint_cache_color_skips(r.c) - before;
+            if (els[i].skips ? skipped == 0 : skipped != 0) {
+                SDL_Log("  #%s: %u box records skipped", els[i].id, (unsigned)skipped);
+            }
+            EMB_CHECK(els[i].skips ? skipped >= 1 : skipped == 0);
+        }
+    }
+    rig_close(&r);
+}
+
+/* The text of a control is shaped by the cache and a plain build shapes its own, so the lists are compared by what they draw (see
+ * same_loose). A control whose color changes is repainted whole: its box is not skipped, and the text is as a full build has it. */
+EMB_TEST(a_color_only_change_of_an_input_repaints_the_control_and_its_text)
+{
+    static const char *const page =
+        "<style>div{margin:3px} .cr{color:#c00} .cb{color:#00c} input{width:120px;border:0;background-color:#eef;outline:0}</style>"
+        "<div>before</div><input id=i value=\"typed text\"><input id=e><div>after</div>";
+    rig r;
+    rig_open(&r, page);
+    for (int k = 0; k < 6; k++) {
+        const uint64_t before = embi_paint_cache_color_skips(r.c);
+        set_class(&r.h, "i", (k & 1) == 0 ? "cr" : "cb");
+        const int got = frame_path(&r.h, r.c, &r.list, &r.len, &r.items);
+        EMB_CHECK(got != P_FULL);
+        EMB_CHECK(r.list.own_runs.len == 0); /* the control text stays the cache's */
+        EMB_CHECK(equals_full(&r.h, &r.list, r.len));
+        EMB_CHECK_EQ_INT((int)(embi_paint_cache_color_skips(r.c) - before), 0);
+    }
+    /* and the other control, with no value, and back to no class */
+    set_class(&r.h, "e", "cr");
+    EMB_CHECK(frame_path(&r.h, r.c, &r.list, &r.len, &r.items) != P_FULL);
+    EMB_CHECK(equals_full(&r.h, &r.list, r.len));
+    set_class(&r.h, "i", "");
+    set_class(&r.h, "e", "");
+    EMB_CHECK(frame_path(&r.h, r.c, &r.list, &r.len, &r.items) != P_FULL);
+    EMB_CHECK(equals_full(&r.h, &r.list, r.len));
+    rig_close(&r);
+}
+
 EMB_TEST_MAIN()

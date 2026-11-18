@@ -1298,6 +1298,10 @@ static void do_transitions(embi_animator *an, embi_style_engine *e, el_state *st
     tar_prepare(st);
     embi_trans_change changes[MAX_CHANGES];
     uint32_t nch = 0;
+    embi_trans_input in;
+    memset(&in, 0, sizeof in);
+    in.specs = an->tspec.data;
+    in.nspecs = an->tspec.len;
     if (old_base != nullptr && old_base != base) {
         embi_prop_id diff[MAX_CHANGES];
         uint32_t nd = embi_style_diff_props(old_base, base, diff, MAX_CHANGES);
@@ -1331,6 +1335,9 @@ static void do_transitions(embi_animator *an, embi_style_engine *e, el_state *st
             if (mode != INH_KEEP && !prop_in(own, nown, diff[i]) && !(mode == INH_PARENT && prop_in(keep, nkeep, diff[i]))) {
                 continue; /* only the inherited input changed, by the animations: the before-change style has it too */
             }
+            if (!embi_trans_relevant(&in, &st->trans, diff[i])) {
+                continue; /* nothing transitions it and nothing runs on it: no values to keep */
+            }
             const embi_value *bv = embi_style_value(old_base, diff[i]);
             const embi_value *av = embi_style_value(base, diff[i]);
             if (bv == nullptr || av == nullptr) {
@@ -1349,10 +1356,6 @@ static void do_transitions(embi_animator *an, embi_style_engine *e, el_state *st
     }
     const embi_value *disp = old_base != nullptr ? embi_style_value(old_base, EMBI_PROP_display) : nullptr;
     const embi_value *col = embi_style_value(base, EMBI_PROP_color);
-    embi_trans_input in;
-    memset(&in, 0, sizeof in);
-    in.specs = an->tspec.data;
-    in.nspecs = an->tspec.len;
     in.changes = changes;
     in.nchanges = nch;
     in.display_none = kw_is(disp, EMBI_KW_none);

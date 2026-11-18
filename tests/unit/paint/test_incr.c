@@ -446,4 +446,78 @@ EMB_TEST(svg_paths_stay_incremental)
 }
 #endif
 
+/* Only the transform and clip tables have an entry at index 0 that no item names (the sentinel); the others start at 0 like any
+ * table. A context that made the first gradient stops, runs and shadows of the list (their ranges start at index 0) is built again
+ * over them like any other: the tables do not grow with it. */
+EMB_TEST(a_context_whose_entries_start_at_index_zero_is_rebuilt_in_place)
+{
+    static const char *page =
+        "<style>div{padding:4px} .t{transform:rotate(3deg)} .t2{transform:rotate(11deg)}"
+        ".z{position:relative;z-index:2;background-color:#eee}"
+        ".gr{background:linear-gradient(#f00,#00f 40%,#0f0);height:20px} .sh{box-shadow:2px 3px 5px #333;height:12px}</style>"
+        "<div id=ctx class=\"z t\">own text<div class=gr></div><div class=sh>shadowed</div></div><div>after</div>";
+    static const char *steps[] = {"z t2", "z t", "z t2", "z t"};
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_dl out;
+    embi_dl_init(&out);
+    paint_both(&h, c, &out, false);
+    EMB_CHECK(equals_full(&h, &out));
+    /* the context is the first to make stops, runs and shadows: it is the one the page's tables start with */
+    const uint32_t stops = out.stops.len, runs = out.runs.len, shadows = out.shadows.len;
+    EMB_REQUIRE(stops > 0 && runs > 0 && shadows > 0);
+    for (int i = 0; i < 4; i++) {
+        set_class(&h, "ctx", steps[i]);
+        (void)embi_layout_document(h.eng, h.doc);
+        paint_both(&h, c, &out, true);
+        EMB_CHECK(embi_paint_cache_last_incremental(c));
+        EMB_CHECK(embi_paint_cache_rebuilt(c) >= 1);
+        EMB_REQUIRE(equals_full(&h, &out));
+        /* from the first rebuild on: the same size, over the entries it had */
+        EMB_CHECK_EQ_INT((int)out.stops.len, (int)stops);
+        EMB_CHECK_EQ_INT((int)out.runs.len, (int)runs);
+        EMB_CHECK_EQ_INT((int)out.shadows.len, (int)shadows);
+    }
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Two stacking children of a context that swap their paint order, then a repaint of each: the records and the index of them stay
+ * right whichever way the build goes (a change of z-index is not a context rebuild in the same size today, so this guards the
+ * result and not the branch of the in-place write that keeps the index only when the records are the same ones). */
+EMB_TEST(a_swap_of_the_paint_order_keeps_later_repaints_equal_to_a_full_build)
+{
+    static const char *page =
+        "<style>div{padding:4px} .z{position:relative;z-index:2;background-color:#eee} .p{position:absolute;left:10px;width:80px;height:30px}"
+        "#c1{top:10px;background-color:#fcc;z-index:1} #c2{top:20px;background-color:#ccf;z-index:2}"
+        ".sw #c1{z-index:3} .r{background-color:#f00} .g{background-color:#0a0}</style>"
+        "<div id=ctx class=z style=\"height:80px\">root text<div id=c1 class=p>one</div><div id=c2 class=p>two</div></div>";
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_dl out;
+    embi_dl_init(&out);
+    paint_both(&h, c, &out, false);
+    EMB_CHECK(equals_full(&h, &out));
+    static const char *ctx_cls[] = {"z sw", "z", "z sw", "z"};
+    static const char *const cc[] = {"p r", "p g"};
+    for (int i = 0; i < 4; i++) {
+        set_class(&h, "ctx", ctx_cls[i]);
+        (void)embi_layout_document(h.eng, h.doc);
+        paint_both(&h, c, &out, true);
+        EMB_REQUIRE(equals_full(&h, &out));
+        set_class(&h, "c1", cc[i & 1]);
+        (void)embi_layout_document(h.eng, h.doc);
+        paint_both(&h, c, &out, true);
+        EMB_REQUIRE(equals_full(&h, &out));
+        set_class(&h, "c2", cc[(i + 1) & 1]);
+        (void)embi_layout_document(h.eng, h.doc);
+        paint_both(&h, c, &out, true);
+        EMB_REQUIRE(equals_full(&h, &out));
+    }
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
 EMB_TEST_MAIN()

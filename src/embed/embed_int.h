@@ -63,7 +63,19 @@ typedef struct embi_view_track {
     bool shown; /* the bar was visible at the last paint */
 } embi_view_track;
 
+/* Per-frame diagnostics the benches ask for (dbg.on): the stages of the last embi_view_update. */
+typedef struct embi_view_dbg {
+    bool on;
+    double frame_ms;   /* timers, animation sampling and the animation frame callbacks (embi_doc_frame) */
+    double update_ms;  /* style and layout, all the embi_view_layout calls of the update */
+    double obs_ms;     /* the observers and the frame end events */
+    double paint_ms;   /* the display list: the whole paint step */
+    uint32_t layouts;  /* embi_view_layout calls that ran style or layout */
+    uint32_t pmode, pwhy, prebuilt, pitems; /* the paint cache: how the list was made (EMBI_PM_*), the refusals (EMBI_PW_* bits) */
+} embi_view_dbg;
+
 struct emb_view {
+    embi_view_dbg dbg;
     emb_runtime *rt;
     emb_view_mode mode;
     emb_color_scheme scheme;

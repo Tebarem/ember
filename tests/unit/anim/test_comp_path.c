@@ -557,4 +557,51 @@ EMB_TEST(the_cascade_of_a_sampled_element_is_still_verified)
     sim_close(&s);
 }
 
+/* A context with a transform of its own that is built again in the size it was (a change of its border radius and background),
+ * and then moves by a transform transition: the compositor frames after the rebuild move the matrix the rebuild wrote, so they
+ * equal a full build and the engine's own check finds nothing wrong. Done over again, each time from the state the last left. */
+EMB_TEST(a_same_size_rebuild_of_a_transformed_context_keeps_the_compositor_matrix)
+{
+    sim s;
+    sim_open(&s, "<style>body{margin:0} .b{position:absolute;left:10px;width:60px;height:30px;background:#36c;"
+                 "transform:translateX(0);transition:transform 1s linear} #a{top:10px} #b{top:60px}"
+                 ".go .b{transform:translateX(100px)} .rd{outline:2px solid #c63;background:#c63} .rd2{outline:3px solid #3c6;background:#3c6}</style>"
+                 "<div class=b id=a>a</div><div class=b id=b>b</div>");
+    const uint32_t base_fail = embi_incr_verify_failures();
+    static const char *const cls[] = {"b rd", "b rd2", "b rd", "b"};
+    uint32_t rebuilds = 0;
+    for (int round = 0; round < 3; round++) {
+        flip(&s, (round & 1) == 0 ? "go" : "");
+        (void)sim_frame(&s, 16);
+        (void)sim_frame(&s, 16);
+        for (int i = 0; i < 24; i++) { /* the transition runs to its end */
+            const bool patched = sim_frame(&s, 50);
+            if (round > 0 && i < 4) {
+                /* the first frames after the rebuilds move the matrix the rebuild wrote: no fallback to a build */
+                EMB_CHECK(patched);
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            (void)sim_frame(&s, 16); /* quiet frames: the end of the transition is behind */
+        }
+        for (int k = 0; k < 4; k++) {
+            char js[160];
+            SDL_snprintf(js, sizeof js, "document.getElementById('a').className = '%s'; true", cls[k]);
+            (void)rig_js(&s.r, js);
+            uint32_t mode = 0, why = 0, rb = 0, items = 0;
+            embi_doc_paint_info_take(s.r.d, &mode, &why, &rb, &items); /* clears what the frames before left */
+            (void)sim_frame(&s, 16);
+            embi_doc_paint_info_take(s.r.d, &mode, &why, &rb, &items);
+            if (mode == EMBI_PM_REBUILD) {
+                rebuilds++;
+            }
+        }
+    }
+    EMB_CHECK(equals_full_build(&s));
+    EMB_CHECK(rebuilds >= 1);
+    EMB_CHECK(s.patched > 0);
+    EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - base_fail), 0);
+    sim_close(&s);
+}
+
 EMB_TEST_MAIN()

@@ -12,6 +12,10 @@
  *                 and p95 GPU (submit to fence wait, one frame in flight) at most MS, and one draw for a frame without effects;
  *                 prints BUDGET PASS or BUDGET FAIL per scenario and exits 1 when one failed
  * --only NAME     runs one scenario (anim-60fps, anim-compose or todomvc-toggle)
+ * --trace         one line per frame that took over 1 ms or restyled or laid out
+ * --breakdown     a line per frame that changed the picture, with the stages (scripts and animation sampling, style and layout,
+ *                 observers, display list, damage, record), how the display list was made (full build, patch, context rebuild,
+ *                 compositor update) and the reasons the cheaper ways were refused; then a table of the frame types
  *
  * Scenarios (each a fresh runtime and view, the document's scripts run for real):
  *   anim-60fps     tests/pages/anim-60fps.html: 200 items with transform and opacity transitions that a script flips every
@@ -43,9 +47,11 @@
 #include "embed/embed_int.h"
 #include "embed/script_int.h"
 #include "layout/layout.h"
+#include "paint/paint.h"
 #include "style/style.h"
 
 #include <inttypes.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -172,6 +178,93 @@ static double eval_num(emb_view *v, const char *expr)
 static double g_budget_ms;    /* --budget: 0 is off */
 static bool g_budget_failed;
 static bool g_trace; /* --trace: one line per frame that took over 1 ms */
+static bool g_breakdown; /* --breakdown: the stages of every frame that changed the picture, and a table of the frame types */
+
+static double percentile(const double *sorted, uint32_t n, double p);
+
+/* The frame types of the breakdown table: what the display list did, and whether the frame restyled. */
+enum { BK_MAX = 24 };
+typedef struct bk_row {
+    char name[48];
+    uint32_t n;
+    double cpu, cpu_max, script, update, obs, dl, damage, record;
+    double ft[MAX_FRAMES];
+} bk_row;
+typedef struct bk_table {
+    bk_row row[BK_MAX];
+    uint32_t n;
+    uint32_t why[EMBI_PW_COUNT]; /* frames that met each refusal */
+} bk_table;
+
+static const char *pm_name(uint32_t m)
+{
+    static const char *const names[] = {"none", "full-build", "patch", "ctx-rebuild", "compositor", "scroll"};
+    return m < sizeof names / sizeof names[0] ? names[m] : "?";
+}
+
+static void why_text(uint32_t why, char *out, size_t cap)
+{
+    out[0] = '\0';
+    for (uint32_t i = 0; i < EMBI_PW_COUNT; i++) {
+        if ((why & (1u << i)) != 0) {
+            size_t n = SDL_strlen(out);
+            SDL_snprintf(out + n, cap - n, "%s%s", n > 0 ? "," : "", embi_paint_why_name(i));
+        }
+    }
+}
+
+static void bk_add(bk_table *t, const char *name, double cpu, const emb_view *v, const emb_view_stats *st)
+{
+    bk_row *r = nullptr;
+    for (uint32_t i = 0; i < t->n; i++) {
+        if (strcmp(t->row[i].name, name) == 0) {
+            r = &t->row[i];
+        }
+    }
+    if (r == nullptr) {
+        if (t->n >= BK_MAX) {
+            return;
+        }
+        r = &t->row[t->n++];
+        memset(r, 0, offsetof(bk_row, ft));
+        SDL_strlcpy(r->name, name, sizeof r->name);
+    }
+    r->ft[r->n++] = cpu;
+    r->cpu += cpu;
+    r->cpu_max = cpu > r->cpu_max ? cpu : r->cpu_max;
+    r->script += v->dbg.frame_ms;
+    r->update += v->dbg.update_ms;
+    r->obs += v->dbg.obs_ms;
+    r->dl += v->dbg.paint_ms;
+    r->damage += st->damage_ms;
+    r->record += st->record_ms;
+}
+
+static void bk_print(const bk_table *t)
+{
+    printf("  frame types (ms; means over the frames of the type; scripts = timers, animation sampling and rAF callbacks)\n");
+    printf("    %-34s %5s %6s %6s %6s %6s %6s %6s %6s %6s %6s\n", "type", "n", "cpu", "p95", "max", "script", "style+lay", "obs",
+           "dl", "damage", "record");
+    for (uint32_t i = 0; i < t->n; i++) {
+        const bk_row *r = &t->row[i];
+        double k = (double)r->n;
+        double sorted[MAX_FRAMES];
+        memcpy(sorted, r->ft, r->n * sizeof sorted[0]);
+        qsort(sorted, r->n, sizeof sorted[0], cmp_double);
+        printf("    %-34s %5u %6.3f %6.3f %6.3f %6.3f %6.3f %6.3f %6.3f %6.3f %6.3f\n", r->name, r->n, r->cpu / k,
+               percentile(sorted, r->n, 0.95), r->cpu_max, r->script / k, r->update / k, r->obs / k, r->dl / k, r->damage / k,
+               r->record / k);
+    }
+    printf("  refusals (frames that met each reason a cheaper display list was not possible):");
+    bool any = false;
+    for (uint32_t i = 0; i < EMBI_PW_COUNT; i++) {
+        if (t->why[i] > 0) {
+            printf(" %s=%u", embi_paint_why_name(i), t->why[i]);
+            any = true;
+        }
+    }
+    printf("%s\n", any ? "" : " none");
+}
 
 /* One frame: the clock moves a frame, the view renders and the command buffer is submitted. Returns the host time in ms.
  * *gpu_ms gets the time from the submit to the fence wait returning (-1 when none); *changed the answer of the render. */
@@ -246,12 +339,16 @@ static int scenario(SDL_GPUDevice *dev, const char *name, const char *html, size
     }
     double gms = 0.0;
     bool chg = false;
+    v->dbg.on = g_breakdown;
     for (int i = 0; i < WARMUP_FRAMES; i++) {
         run_frame(dev, v, &gms, &chg);
     }
     bb_scn bs;
     bb_init(&bs, name, true);
 
+    static bk_table bk; /* large: kept off the stack */
+    bk.n = 0;
+    memset(bk.why, 0, sizeof bk.why);
     static totals t; /* large: kept off the stack */
     memset(&t, 0, sizeof t);
     embi_style_engine *se = embi_doc_style_engine(v->doc);
@@ -288,6 +385,22 @@ static int scenario(SDL_GPUDevice *dev, const char *name, const char *html, size
             printf("  frame %3d: %.2f ms, restyled %u, %s%s, style %.2f layout %.2f dl %.2f damage %.2f record %.2f\n", i, ms,
                    restyled, surgery ? "surgery" : "no-surgery", paint_only ? "+paint-only" : "", st.style_ms, st.layout_ms,
                    st.display_list_ms, st.damage_ms, st.gpu_ms);
+        }
+        if (g_breakdown && (st.damage_area > 0 || st.full_redraw || restyled > 0 || v->dbg.pmode != 0)) {
+            char why[256];
+            why_text(v->dbg.pwhy, why, sizeof why);
+            char type[64];
+            SDL_snprintf(type, sizeof type, "%s%s", restyled > 0 ? "restyle+" : "", pm_name(v->dbg.pmode));
+            double cpu = st.frame_cpu_ms;
+            printf("  frame %3d: cpu %.3f = script %.3f + style/layout %.3f (%u) + obs %.3f + dl %.3f [%s, rebuilt %u, items %u] + "
+                   "damage %.3f + record %.3f, restyled %u%s%s\n",
+                   i, cpu, v->dbg.frame_ms, v->dbg.update_ms, v->dbg.layouts, v->dbg.obs_ms, v->dbg.paint_ms,
+                   pm_name(v->dbg.pmode), v->dbg.prebuilt, v->dbg.pitems, st.damage_ms, st.record_ms, restyled,
+                   why[0] != '\0' ? ", refused: " : "", why);
+            bk_add(&bk, type, cpu, v, &st);
+            for (uint32_t w = 0; w < EMBI_PW_COUNT; w++) {
+                bk.why[w] += (v->dbg.pwhy >> w) & 1u;
+            }
         }
         t.restyled_sum += restyled;
         if (restyled > t.restyled_max) {
@@ -353,6 +466,9 @@ static int scenario(SDL_GPUDevice *dev, const char *name, const char *html, size
     printf("  paint: %u of %u frames changed the picture, %u full redraws, damage avg %.0f px\n", t.changed_frames, t.frames,
            t.full_redraws, (double)t.damage_sum / (double)cf);
 
+    if (g_breakdown) {
+        bk_print(&bk);
+    }
     bool ok95 = p95 < BUDGET_FRAME_MS;
     printf("%s %s: frame p95 %.2f ms (budget %.1f ms, 60 fps)\n", ok95 ? "PASS" : "FAIL", name, p95, BUDGET_FRAME_MS);
     fails += !ok95;
@@ -400,13 +516,16 @@ int main(int argc, char **argv)
             g_budget_ms = atof(argv[++i]);
         } else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
             only = argv[++i];
+        } else if (strcmp(argv[i], "--breakdown") == 0) {
+            g_breakdown = true;
+            setvbuf(stdout, nullptr, _IONBF, 0);
         } else if (strcmp(argv[i], "--trace") == 0) {
             g_trace = true;
             setvbuf(stdout, nullptr, _IONBF, 0);
         } else if (strcmp(argv[i], "--strict") == 0) {
             strict = true;
         } else {
-            fprintf(stderr, "usage: %s [--frames N] [--pages DIR] [--system-fonts] [--strict] [--budget MS]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--frames N] [--pages DIR] [--system-fonts] [--strict] [--budget MS] [--only NAME] [--trace] [--breakdown]\n", argv[0]);
             return 0;
         }
     }

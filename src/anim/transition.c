@@ -316,6 +316,17 @@ void embi_trans_value(embi_arena *a, const embi_transition *t, double now, embi_
     embi_anim_mix(a, t->prop, &t->from, &t->to, embi_easing_eval(t->easing, p), out);
 }
 
+bool embi_trans_relevant(const embi_trans_input *in, const embi_transitions *tr, embi_prop_id p)
+{
+    for (uint32_t i = 0; i < tr->n; i++) {
+        if (tr->v[i].prop == p) {
+            return true;
+        }
+    }
+    const embi_trans_spec *s = spec_for(in, p);
+    return s != nullptr && s->duration + s->delay > 0.0;
+}
+
 void embi_trans_update(embi_arena *a, embi_transitions *tr, const embi_trans_input *in, double now,
                        embi_trans_events *ev)
 {
