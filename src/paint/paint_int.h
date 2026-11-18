@@ -53,6 +53,8 @@ typedef struct embi_pctx_rec {
      * the transform entries [xf_lo, xf_hi) and clip entries [clip_lo, clip_hi) made while it was painted (its own and those of
      * what it nests), its own transform entry (0: it has none), and EMBI_PCF_* flags. */
     uint32_t xf_lo, xf_hi, clip_lo, clip_hi, xf_own;
+    /* the stop, run, shadow and scroll container entries it made, in the same way: a context built again in the same size writes over them */
+    uint32_t st_lo, st_hi, rn_lo, rn_hi, sh_lo, sh_hi, sc_lo, sc_hi;
     uint8_t flags;
 } embi_pctx_rec;
 enum {
@@ -341,6 +343,10 @@ uint32_t embi_pb_box_xform(embi_pst *p, const embi_style *s, const float bb[4], 
 bool embi_pb_hidden(const embi_style *s);
 /* True when the element is a HTML element with the given (lowercase ASCII) name. */
 bool embi_pb_named(const embi_element *el, const char *name);
+/* Whether what the box of f paints itself (shadows, background, border, outline, column rules; not its text) is the same for
+ * any value of its color property: no currentcolor, no gradient, no control. A change of that property alone leaves the
+ * items of such a call as they are. */
+bool embi_pb_self_color_free(const embi_frag *f);
 /* R4c: the environment of the SVG painter for this build. */
 void embi_pb_svg_env(embi_pst *p, embi_svg_env *env);
 const embi_svg_image *embi_pb_svg_lookup(void *user, embi_str url);

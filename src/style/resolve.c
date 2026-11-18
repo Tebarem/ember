@@ -303,6 +303,46 @@ static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_eleme
 static const embi_style *enter_tail(embi_style_engine *e, embi_docstate *ds, embi_element *el, const embi_style *parent,
                                     bool is_root, const embi_style *style, bool custom_only);
 
+static bool cand_same(const embi_cand *a, const embi_cand *b)
+{
+    return a->d == b->d && a->oset == b->oset && a->important == b->important && a->origin == b->origin && a->layer == b->layer &&
+           a->attr == b->attr && a->order == b->order && memcmp(&a->spec, &b->spec, sizeof a->spec) == 0;
+}
+
+/* The key of the matched-declarations cache: the candidates in cascade order, the parent and what else the cascade of an element
+ * reads that is not in them. */
+static uint64_t mcache_hash(const embi_sctx *sc, const embi_element *el)
+{
+    uint64_t h = embi_style_mix(0x6d63u, (uint64_t)(uintptr_t)sc->parent);
+    h = embi_style_mix(h, el->base.name);
+    h = embi_style_mix(h, el->base.extra);
+    h = embi_style_mix(h, el->prefix);
+    uint64_t rb = 0;
+    memcpy(&rb, &sc->root_px, sizeof rb);
+    h = embi_style_mix(h, rb);
+    for (uint32_t i = 0; i < sc->ncands; i++) {
+        const embi_cand *c = &sc->cands[i];
+        h = embi_style_mix(h, (uint64_t)(uintptr_t)c->d);
+        h = embi_style_mix(h, c->order);
+        h = embi_style_mix(h, (uint64_t)c->oset | ((uint64_t)c->layer << 8) | ((uint64_t)c->attr << 24) | ((uint64_t)c->important << 25));
+    }
+    return h;
+}
+
+static bool mcache_match(const embi_mcache_slot *m, const embi_sctx *sc, const embi_element *el, uint64_t hash)
+{
+    if (m->s == nullptr || m->hash != hash || m->parent != sc->parent || m->n != sc->ncands || m->root_px != sc->root_px ||
+        m->tag != (((uint64_t)el->base.name << 32) ^ ((uint64_t)el->base.extra << 16) ^ el->prefix)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < m->n; i++) {
+        if (!cand_same(&m->c[i], &sc->cands[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 const embi_style *embi_style_enter_element(embi_style_engine *e, embi_docstate *ds, embi_element *el,
                                        const embi_style *parent, bool is_root, uint64_t anc,
                                        uint64_t ident)
@@ -325,7 +365,46 @@ const embi_style *embi_style_enter_element(embi_style_engine *e, embi_docstate *
         embi_style_gather_all(e, sc, el, EMBI_PE_NONE, &e->bloom);
         embi_style_gather_hints(e, sc, el);
         embi_style_gather_attr(e, sc, el);
-        embi_style *owned = embi_style_cascade_finish(e, sc);
+        /* Candidates that are position-dependent make the element unsafe for the identity cache above, but the declarations that
+         * matched it decide its style whatever the selectors that matched them read. */
+        const bool gather_unsafe = sc->unsafe;
+        embi_style *owned = nullptr;
+        uint32_t mslot = 0;
+        uint64_t mh = 0;
+        bool mshare = !is_root && !relevant && sc->ncands <= EMBI_MCACHE_MAXC && sc->parent != nullptr;
+        if (mshare) {
+            embi_style_cands_sort(sc);
+            mh = mcache_hash(sc, el);
+            mslot = (uint32_t)(mh & (EMBI_MCACHE_SLOTS - 1u));
+            if (mcache_match(&e->mcache[mslot], sc, el, mh)) {
+                owned = (embi_style *)(uintptr_t)e->mcache[mslot].s;
+                embi_style_ref(owned);
+                e->mcache_hits++;
+            }
+        }
+        if (owned == nullptr) {
+            sc->unsafe = false;
+            owned = embi_style_cascade_finish(e, sc);
+            const bool value_unsafe = sc->unsafe;
+            sc->unsafe = gather_unsafe || value_unsafe;
+            if (mshare && !value_unsafe) {
+                embi_mcache_slot *m = &e->mcache[mslot];
+                if (m->s != nullptr) {
+                    embi_style_unref(e, m->s);
+                    embi_style_unref(e, m->parent);
+                }
+                embi_style_ref(owned);
+                embi_style_ref(sc->parent);
+                m->s = owned;
+                m->parent = sc->parent;
+                m->hash = mh;
+                m->root_px = sc->root_px;
+                m->tag = ((uint64_t)el->base.name << 32) ^ ((uint64_t)el->base.extra << 16) ^ el->prefix;
+                m->n = sc->ncands;
+                memcpy(m->c, sc->cands, sizeof(embi_cand) * sc->ncands);
+                e->mcache_misses++;
+            }
+        }
         style = owned;
         if (!sc->unsafe && !is_root && !relevant) {
             /* The slot takes its own reference. */
@@ -528,6 +607,23 @@ void embi_style_install(embi_style_engine *e, embi_element *el, const embi_style
     embi_style_note_change(ds, el, (const embi_style *)el->style, owned);
     el_set_style(e, el, owned);
     ds->dirty = true;
+    /* The pseudo-element styles embi_style_get computed on demand (the ones no restyle generates) took the old style as their
+     * parent: they are computed again on the next ask. */
+    static const embi_sel_pseudo lazy[] = {EMBI_PE_PLACEHOLDER, EMBI_PE_SELECTION, EMBI_PE_BACKDROP, EMBI_PE_FILE_SELECTOR_BUTTON};
+    if (embi_hashmap_len(&ds->pseudo) > 0) {
+        for (uint32_t i = 0; i < sizeof lazy / sizeof lazy[0]; i++) {
+            const uint64_t key = ((uint64_t)(uintptr_t)el << 4) | lazy[i];
+            uint64_t v = 0;
+            if (embi_hashmap_get(&ds->pseudo, key, &v)) {
+                embi_hashmap_remove(&ds->pseudo, key);
+                if (ds->track) {
+                    embi_vec_push(&ds->grave, (const embi_style *)(uintptr_t)v); /* layout caches may be keyed by its address */
+                } else {
+                    embi_style_unref(e, (const embi_style *)(uintptr_t)v);
+                }
+            }
+        }
+    }
 }
 
 void embi_style_resolve_document(embi_style_engine *e, embi_document *doc)

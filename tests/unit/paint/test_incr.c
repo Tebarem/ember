@@ -188,6 +188,191 @@ EMB_TEST(transform_on_a_layer)
     run_steps(page, steps, sizeof steps / sizeof steps[0]);
 }
 
+/* The scroll container of each item's transform (the list names them by index, which embi_dl_equal does not compare): the same
+ * container, with the same transforms and parent, as a full build gives. */
+static bool same_container(const embi_dl *g, uint32_t a, const embi_dl *f, uint32_t b)
+{
+    if (a == 0 || b == 0) {
+        return a == b;
+    }
+    if (a > g->scrolls.len || b > f->scrolls.len) {
+        return false;
+    }
+    const embi_dscroll *x = &g->scrolls.data[a - 1u], *y = &f->scrolls.data[b - 1u];
+    if (x->key != y->key || x->xform >= g->xforms.len || y->xform >= f->xforms.len || x->outer >= g->xforms.len ||
+        y->outer >= f->xforms.len || memcmp(g->xforms.data[x->xform].m, f->xforms.data[y->xform].m, sizeof(float) * 6) != 0 ||
+        memcmp(g->xforms.data[x->outer].m, f->xforms.data[y->outer].m, sizeof(float) * 6) != 0) {
+        return false;
+    }
+    return x->parent == 0 ? y->parent == 0 : (y->parent != 0 && g->scrolls.data[x->parent - 1u].key == f->scrolls.data[y->parent - 1u].key);
+}
+
+static bool scroll_links_equal_full(ph *h, const embi_dl *got)
+{
+    embi_paint_cfg cfg = {nullptr, nullptr, 0xFF1A73E8u, 800.0f, 600.0f, 1.0f};
+    embi_dl fresh;
+    embi_dl_init(&fresh);
+    embi_paint_document(&fresh, h->eng, h->doc, &cfg);
+    bool ok = got->items.len == fresh.items.len;
+    uint32_t inside = 0;
+    for (uint32_t i = 0; ok && i < fresh.items.len; i++) {
+        const uint32_t xa = got->items.data[i].xform, xb = fresh.items.data[i].xform;
+        ok = xa < got->xforms.len && xb < fresh.xforms.len &&
+             same_container(got, got->xforms.data[xa].scroll, &fresh, fresh.xforms.data[xb].scroll);
+        inside += fresh.xforms.data[xb].scroll != 0 ? 1u : 0u;
+    }
+    EMB_CHECK(inside > 0); /* the page has items under a scroll container */
+    embi_dl_free(&fresh);
+    return ok;
+}
+
+/* A context built again in the size it was takes the table entries of its last build over: a transform that moves every frame does
+ * not make the tables grow, and the list stays what a full build gives (clips, gradient stops, runs and shadows move with it). */
+EMB_TEST(same_size_rebuild_keeps_the_tables)
+{
+    static const char *page =
+        "<style>div{padding:4px} .t{transform:rotate(3deg)} .t2{transform:rotate(11deg)} .t3{transform:translateX(7.3px)}"
+        ".z{position:relative;z-index:2;background-color:#eee} .k{overflow:hidden;border-radius:9px;height:30px;background:#cfc}"
+        ".gr{background:linear-gradient(#f00,#00f 40%,#0f0);height:20px} .sh{box-shadow:2px 3px 5px #333;height:12px}"
+        ".w{opacity:.6} .c1{background:#fcc} .c2{background:#ccf}</style>"
+        "<div id=a>before</div><div id=ctx class=\"z t\">own text"
+        "<div class=k>clipped <span>inline text</span><div class=t>turned</div><div id=kid class=k style=\"height:12px\">nested clip</div></div>"
+        "<div class=gr></div><div class=sh>shadowed</div><div id=in class=\"z w\">nested layer</div></div><div>after</div>";
+    static const char *steps[] = {"z t2", "z t3", "z t", "z t2", "z t3", "z t"};
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_dl out;
+    embi_dl_init(&out);
+    paint_both(&h, c, &out, false);
+    EMB_CHECK(equals_full(&h, &out));
+    uint32_t clips = 0, xf = 0, stops = 0, runs = 0, shadows = 0, scrolls = 0;
+    for (int i = 0; i < 24; i++) {
+        set_class(&h, "ctx", steps[i % 6]);
+        (void)embi_layout_document(h.eng, h.doc);
+        paint_both(&h, c, &out, true);
+        EMB_CHECK(embi_paint_cache_last_incremental(c));
+        EMB_CHECK(embi_paint_cache_rebuilt(c) >= 1);
+        if (!equals_full(&h, &out)) {
+            SDL_Log("  step %d differs from a full build", i);
+            EMB_REQUIRE(false);
+        }
+        EMB_CHECK(scroll_links_equal_full(&h, &out));
+        /* a repaint of a record of the rebuilt context alone: the records name the entries where they are now */
+        set_class(&h, "kid", (i & 1) != 0 ? "k c1" : "k c2");
+        (void)embi_layout_document(h.eng, h.doc);
+        paint_both(&h, c, &out, true);
+        EMB_CHECK(embi_paint_cache_last_incremental(c));
+        if (!equals_full(&h, &out)) {
+            SDL_Log("  repaint after step %d differs from a full build", i);
+            EMB_REQUIRE(false);
+        }
+        if (i == 1) { /* the first change may have made the entries of a build that was not the same size */
+            clips = out.clips.len;
+            xf = out.xforms.len;
+            stops = out.stops.len;
+            runs = out.runs.len;
+            shadows = out.shadows.len;
+            scrolls = out.scrolls.len;
+        } else if (i > 1) {
+            EMB_CHECK(out.clips.len == clips);
+            EMB_CHECK(out.xforms.len == xf);
+            EMB_CHECK(out.stops.len == stops);
+            EMB_CHECK(out.runs.len == runs);
+            EMB_CHECK(out.shadows.len == shadows);
+            EMB_CHECK(out.scrolls.len == scrolls);
+        }
+    }
+    EMB_CHECK(clips > 1 && xf > 1 && stops > 0 && runs > 0 && shadows > 0 && scrolls > 0); /* the page makes entries in every table */
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* A change of the color of an element alone repeats what the element paints itself only when that reads the color (a border,
+ * shadow, outline, background or gradient that takes currentcolor, a control); what does not read it stays as it is. Either way
+ * the list is what a full build gives. */
+EMB_TEST(color_only_change_repaints_what_reads_it)
+{
+    static const char *page =
+        "<style>div{padding:6px;margin:3px} .cr{color:#c00} .cb{color:#00c} .cg{color:#0a0}"
+        "#plain{background-color:#fed} #brd{border:3px solid} #brdx{border:3px solid #444} #shd{box-shadow:3px 3px 4px}"
+        "#shdx{box-shadow:3px 3px 4px #888} #out{outline:2px solid} #outx{outline:2px solid #080} #bgc{background-color:currentcolor}"
+        "#grd{background:linear-gradient(currentcolor,#fff)} #grdx{background:linear-gradient(#f00,#fff)}"
+        "#inh{border:2px dashed currentcolor;border-top-color:#222} #rad{border:2px solid;border-radius:8px}</style>"
+        "<div id=plain>plain</div><div id=brd>border</div><div id=brdx>border fixed</div><div id=shd>shadow</div>"
+        "<div id=shdx>shadow fixed</div><div id=out>outline</div><div id=outx>outline fixed</div><div id=bgc>bg current</div>"
+        "<div id=grd>gradient current</div><div id=grdx>gradient fixed</div><div id=inh>mixed</div><div id=rad>rounded</div>";
+    static const char *ids[] = {"plain", "brd", "brdx", "shd", "shdx", "out", "outx", "bgc", "grd", "grdx", "inh", "rad"};
+    static const char *cls[] = {"cr", "cb", "cg", "", "cb", "cr"};
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_dl out;
+    embi_dl_init(&out);
+    paint_both(&h, c, &out, false);
+    EMB_CHECK(equals_full(&h, &out));
+    for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++) {
+        for (size_t k = 0; k < sizeof cls / sizeof cls[0]; k++) {
+            set_class(&h, ids[i], cls[k]);
+            (void)embi_layout_document(h.eng, h.doc);
+            paint_both(&h, c, &out, true);
+            EMB_CHECK(embi_paint_cache_last_incremental(c));
+            if (!equals_full(&h, &out)) {
+                SDL_Log("  #%s class=[%s] differs from a full build", ids[i], cls[k]);
+                EMB_REQUIRE(false);
+            }
+        }
+    }
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* What the layout tells the painter of a paint-only change: nonzero when only colors changed, with bit 1 when the only property is
+ * the color of the element. */
+EMB_TEST(layout_names_color_only_changes)
+{
+    static const char *page =
+        "<style>.cr{color:#c00} .bg{background-color:#cfc} .both{color:#c00;background-color:#cfc} .w{width:90px}</style>"
+        "<div id=a>a</div><div id=b>b</div><div id=c>c</div><div id=d>d</div>";
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_dl out;
+    embi_dl_init(&out);
+    paint_both(&h, c, &out, false);
+    static const struct {
+        const char *id, *cls;
+        unsigned want; /* 0: not colors only, 1: colors, 3: the color alone */
+    } steps[] = {{"a", "cr", 3}, {"b", "bg", 1}, {"c", "both", 1}, {"d", "w", 0}, {"a", "", 3}, {"b", "", 1}};
+    for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+        set_class(&h, steps[i].id, steps[i].cls);
+        (void)embi_layout_document(h.eng, h.doc);
+        uint64_t serial = 0;
+        embi_element *const *els = nullptr;
+        uint32_t n = 0;
+        const bool ok = embi_layout_paint_dirty(h.eng, h.doc, &serial, &els, &n);
+        const uint8_t *col = embi_layout_paint_dirty_colors(h.eng, h.doc);
+        if (steps[i].want == 0) {
+            EMB_CHECK(!ok || n == 0 || (col != nullptr && col[0] == 0));
+        } else {
+            EMB_REQUIRE(ok && n >= 1 && col != nullptr);
+            unsigned got = 0;
+            for (uint32_t k = 0; k < n; k++) {
+                if (els[k] == ph_id(&h, steps[i].id)) {
+                    got = col[k];
+                }
+            }
+            if (got != steps[i].want) {
+                SDL_Log("  step %u (#%s class=[%s]): got %u want %u", (unsigned)i, steps[i].id, steps[i].cls, got, steps[i].want);
+            }
+            EMB_CHECK(got == steps[i].want);
+        }
+        paint_both(&h, c, &out, true);
+    }
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
 EMB_TEST(fuzz_incremental_paint_equals_full)
 {
     /* the library's own verification is off: the comparison with a full build here is the independent one */

@@ -490,6 +490,38 @@ EMB_TEST(a_first_letter_follows_a_color_transition_of_its_element)
     check_pseudo_follows("::first-letter", "#a::first-letter{font-size:2em}");
 }
 
+/* The style of a pseudo-element no restyle generates is computed when asked for and kept. The overlay of the animated element
+ * takes it away, so that the next ask takes the sampled color of the element and not the one it saw before. */
+EMB_TEST(a_selection_asked_for_mid_transition_follows_the_color)
+{
+    static const char *const page =
+        "<style>body{margin:0} #a{position:absolute;left:10px;top:10px;width:60px;height:30px;color:rgb(0,0,0);"
+        "transition:color 1s linear} .go #a{color:rgb(200,100,0)} #a::selection{background-color:rgb(1,2,3)} #a::placeholder{background-color:rgb(1,2,3)}</style><p id=a>a</p>";
+    static const embi_sel_pseudo lazy[] = {EMBI_PE_SELECTION, EMBI_PE_PLACEHOLDER};
+    for (unsigned k = 0; k < sizeof lazy / sizeof lazy[0]; k++) {
+        sim s;
+        sim_open(&s, page);
+        embi_style_engine *se = embi_doc_style_engine(s.r.d);
+        embi_element *a = embi_get_element_by_id(embi_doc_dom(s.r.d), (embi_str){"a", 1});
+        EMB_REQUIRE(a != nullptr);
+        flip(&s, "go");
+        sim_frame(&s, 16);
+        sim_frame(&s, 16);
+        const uint64_t r0 = restyled(&s);
+        for (int i = 0; i < 8; i++) {
+            sim_frame(&s, 50);
+            const embi_style *ps = embi_style_get(se, a, lazy[k]);
+            EMB_REQUIRE(ps != nullptr);
+            const embi_value *pc = embi_style_value(ps, EMBI_PROP_color);
+            const embi_value *ec = embi_style_value(a->style, EMBI_PROP_color);
+            EMB_REQUIRE(pc != nullptr && ec != nullptr);
+            EMB_CHECK(embi_value_identical(pc, ec));
+        }
+        EMB_CHECK_EQ_INT((int)(restyled(&s) - r0), 0); /* and the path is still the one without a restyle */
+        sim_close(&s);
+    }
+}
+
 EMB_TEST(a_child_inserted_in_the_middle_during_a_background_transition_is_restyled)
 {
     sim s;

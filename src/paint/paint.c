@@ -1006,6 +1006,72 @@ static bool deco_spreads(const embi_pst *p, const embi_frag *k)
     return false;
 }
 
+/* A color value that does not take the element's color: a color that is not currentcolor, nor computed from it. */
+static bool color_fixed(const embi_value *v)
+{
+    return v != nullptr && v->kind == EMBI_V_COLOR && v->color.space != EMBI_CS_CURRENT && v->color.space != EMBI_CS_DEFERRED;
+}
+
+static bool style_visible(const embi_style *s, embi_prop_id p)
+{
+    const uint16_t kw = embi_pb_kw(s, p);
+    return kw != 0 && kw != EMBI_KW_none && kw != EMBI_KW_hidden;
+}
+
+bool embi_pb_self_color_free(const embi_frag *f)
+{
+    if (f == nullptr || f->kind != EMBI_FK_BOX || f->box == nullptr || f->box->style == nullptr) {
+        return false;
+    }
+    const embi_style *s = f->box->style;
+    if ((f->box->flags2 & (EMBI_BF2_CONTROL | EMBI_BF2_CHROME)) != 0 || f->box->kind == EMBI_BK_REPLACED) {
+        return false;
+    }
+    const embi_value *sh = embi_style_value(s, EMBI_PROP_box_shadow);
+    if (sh != nullptr && !(sh->kind == EMBI_V_KEYWORD && sh->kw == EMBI_KW_none)) {
+        return false;
+    }
+    const embi_value *bc = embi_style_value(s, EMBI_PROP_background_color);
+    if (bc != nullptr && !color_fixed(bc)) {
+        return false;
+    }
+    const embi_value *bi = embi_style_value(s, EMBI_PROP_background_image);
+    if (bi != nullptr && !(bi->kind == EMBI_V_KEYWORD && bi->kw == EMBI_KW_none)) {
+        const bool list = bi->kind == EMBI_V_LIST && bi->list.n > 0;
+        const uint32_t n = list ? bi->list.n : 1u;
+        for (uint32_t i = 0; i < n; i++) {
+            const embi_value *lv = list ? &bi->list.items[i] : bi;
+            if (lv->kind == EMBI_V_KEYWORD && lv->kw == EMBI_KW_none) {
+                continue;
+            }
+            if (lv->kind != EMBI_V_IMAGE || lv->image == nullptr || lv->image->kind != EMBI_IMG_URL) {
+                return false; /* a gradient, an image-set or a cross-fade may name currentcolor */
+            }
+        }
+    }
+    const embi_value *bis = embi_style_value(s, EMBI_PROP_border_image_source);
+    if (bis != nullptr && !(bis->kind == EMBI_V_KEYWORD && bis->kw == EMBI_KW_none)) {
+        return false;
+    }
+    static const embi_prop_id bst[4] = {EMBI_PROP_border_top_style, EMBI_PROP_border_right_style, EMBI_PROP_border_bottom_style,
+                                        EMBI_PROP_border_left_style};
+    static const embi_prop_id bco[4] = {EMBI_PROP_border_top_color, EMBI_PROP_border_right_color, EMBI_PROP_border_bottom_color,
+                                        EMBI_PROP_border_left_color};
+    for (int i = 0; i < 4; i++) {
+        if (style_visible(s, bst[i]) && !color_fixed(embi_style_value(s, bco[i]))) {
+            return false;
+        }
+    }
+    if (style_visible(s, EMBI_PROP_outline_style) && embi_pb_kw(s, EMBI_PROP_outline_style) != EMBI_KW_auto &&
+        !color_fixed(embi_style_value(s, EMBI_PROP_outline_color))) {
+        return false;
+    }
+    if (style_visible(s, EMBI_PROP_column_rule_style) && !color_fixed(embi_style_value(s, EMBI_PROP_column_rule_color))) {
+        return false;
+    }
+    return true;
+}
+
 bool embi_paint_frag_risky(const embi_pst *p, const embi_frag *f, bool own_only)
 {
     if (f->kind != EMBI_FK_BOX || f->box == nullptr || f->box->style == nullptr) {
@@ -2013,6 +2079,7 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
     const uint32_t xf_lo = plain ? p->rec_xf_lo : 0, xf_own = plain ? p->rec_xf_own : 0;
     p->rec_plain = false;
     const uint32_t clip_lo = d->clips.len;
+    const uint32_t st_lo = d->stops.len, rn_lo = d->runs.len, sh_lo = d->shadows.len, sc_lo = d->scrolls.len;
     clip_parent = abs_clip(p, f, kx, ky, xf, clip_parent);
     uint32_t ctx_index = d->ctxs.len;
     embi_dctx c = {d->items.len, 0, parent_ctx};
@@ -2031,6 +2098,7 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
     }
     if (p->rec != nullptr) {
         embi_pctx_rec r = {f, kx, ky, p->rec_xf_parent, p->rec_clip_parent, parent_ctx, 0, xf_lo, 0, clip_lo, 0, xf_own,
+                           st_lo, 0, rn_lo, 0, sh_lo, 0, sc_lo, 0,
                            (uint8_t)((plain ? EMBI_PCF_PLAIN : 0u) | (p->grp != 0 ? EMBI_PCF_GRPIN : 0u))};
         embi_vec_push(p->rec, r);
     }
@@ -2145,6 +2213,10 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
         p->rec->data[ctx_index].sub_end = d->ctxs.len;
         p->rec->data[ctx_index].xf_hi = d->xforms.len;
         p->rec->data[ctx_index].clip_hi = d->clips.len;
+        p->rec->data[ctx_index].st_hi = d->stops.len;
+        p->rec->data[ctx_index].rn_hi = d->runs.len;
+        p->rec->data[ctx_index].sh_hi = d->shadows.len;
+        p->rec->data[ctx_index].sc_hi = d->scrolls.len;
     }
     /* A stacking context is an isolated group: when a blend group, or a backdrop-filter below a backdrop root, is inside a
      * context that has no group of its own, its items get one (composite.c). The root context never isolates. */
