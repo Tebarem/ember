@@ -426,32 +426,58 @@ static TEST_EMBI_NOINLINE void fill_unrooted_symbols(embi_js_runtime *rt, int n)
     }
 }
 
+static uint32_t fully_pooled_chunks(const embi_js_runtime *rt)
+{
+    uint32_t n = 0;
+    for (uint32_t ci = 0; ci < rt->heap.chunks.len; ci++) {
+        uintptr_t base;
+        uint32_t np;
+        uint32_t pooled;
+        embi_js_heap_chunk_info(&rt->heap, ci, &base, &np, &pooled);
+        if (pooled == np) {
+            n++;
+        }
+    }
+    return n;
+}
+
 /* Fills the heap with 128-byte cells, collects them all, then fills with 32-byte cells. Freed
  * pages go back to the pool and take the new class, so the heap does not grow past the size it
  * reached in the first fill. The collection releases the chunks the pool no longer needs (one
- * spare is kept), so the first fill's peak is what the second fill must fit under. */
+ * spare is kept), so the first fill's peak is what the second fill must fit under.
+ *
+ * The first fill holds the budget trigger off, so the heap really grows to the whole fill
+ * (2.5 MB, about a dozen chunks) and only the explicit collection frees it. Under the budget the
+ * fill would collect as it goes and end on two chunks; a cell kept by a stale stack word (allowed
+ * below) then pins one of them, the other is the spare, and nothing is released. */
 GC_TEST(gc_empty_pages_are_reused_by_another_size_class)
 {
     embi_js_runtime *rt = embi_js_runtime_new();
+    embi_js_gc_hold_begin(rt);
     fill_unrooted_strings(rt, 20000);
+    embi_js_gc_hold_end(rt);
     embi_js_mem_stats peak;
     embi_js_get_mem_stats(rt, &peak);
+    EMB_CHECK(peak.released_chunks == 0u);
+    EMB_CHECK(peak.heap_chunks >= 8u);
     scrub_stack();
     embi_js_gc(rt);
     embi_js_mem_stats after_first;
     embi_js_get_mem_stats(rt, &after_first);
-    /* A stale stack word may keep a cell alive, so allow a few cells. */
+    /* A stale stack word may keep a cell alive, so allow a few cells. Every chunk without one is
+     * released except the spare, so a few pinned chunks still leave far fewer than the peak. */
     EMB_CHECK(after_first.heap_live_bytes < 4096u);
     EMB_CHECK(after_first.released_chunks > 0u);
+    EMB_CHECK(fully_pooled_chunks(rt) == 1u);
     EMB_CHECK(after_first.heap_chunks < peak.heap_chunks);
     EMB_CHECK(after_first.heap_chunks >= 1u);
 
     fill_unrooted_symbols(rt, 20000);
     embi_js_mem_stats after_second;
     embi_js_get_mem_stats(rt, &after_second);
-    /* The second fill runs under the budget floor (512 KB, two chunks) with its own collections,
-     * and the pool is refilled from the other classes' queues before any new chunk, so it stays
-     * within the budget's chunks plus the spare, not at the first fill's peak. */
+    /* The second fill runs under the budget floor (256 KB, one full chunk) with its own
+     * collections, and the pool is refilled from the other classes' queues before any new chunk,
+     * so it stays within the budget's chunks plus the spare, not at the first fill's peak. */
     EMB_CHECK(after_second.heap_chunks <= after_first.heap_chunks + 3u);
     EMB_CHECK(after_second.heap_chunks <= peak.heap_chunks);
 
