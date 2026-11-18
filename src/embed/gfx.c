@@ -52,6 +52,20 @@
 #define EMBI_GFX_GROUP_CACHE_BYTES ((size_t)32 << 20)
 #define EMBI_GFX_GROUP_KEEP_FRAMES 120u
 #define EMBI_GFX_GROUP_KEEP_NEW_FRAMES 3u /* a layer that was never found again goes back to the pool after this many draws */
+/* The layer atlas (see "cached opacity groups"): the pages' size in px, how many there may be, and the longest side of a
+ * layer that is packed into one (a larger one has a texture of its own). */
+#define EMBI_GFX_ATLAS_W 2048u
+#define EMBI_GFX_ATLAS_H 512u
+#define EMBI_GFX_ATLAS_PAGES 4u
+/* A layer that only moves while a transform animation runs is rendered at its own origin and composited at the fractional
+ * position: the largest side such a layer may have (px), and how many groups the table of their last positions holds. */
+#define EMBI_GFX_MOVING_MAX_SIDE 2048u
+#define EMBI_GFX_MOTION_SLOTS 4096u
+#define EMBI_GFX_MOTION_WAYS 4u
+
+typedef struct irect {
+    int32_t x0, y0, x1, y1;
+} irect;
 
 /* How a group of the list was decided before the frames (the pre-pass of embi_gfx_draw). */
 enum {
@@ -67,8 +81,34 @@ typedef struct gprep {
     uint32_t begin;   /* the index of its LAYER_BEGIN */
     uint8_t state;    /* GP_* */
     int32_t lay[4];   /* the layer's device rect in the target (x0, y0, x1, y1) */
+    uint32_t clip;    /* GP_LAYER: the list clip the composite applies (0: none) */
+    float px, py;     /* GP_LAYER: where the layer's origin lies in the target, device px (fractional: a moving layer) */
     embi_layer L;     /* GP_LAYER: the layer (the cache owns the texture) */
 } gprep;
+
+/* A layer to render into a rect of an atlas page, recorded by the pre-pass and rendered with the others of its page in one
+ * frame (atlas_flush). */
+typedef struct gjob {
+    uint32_t page;       /* the atlas page (id of embi_layer_atlas) */
+    uint32_t first, end; /* the items of the group */
+    irect cull;          /* the device rect of the target the layer covers: the items outside it are not recorded */
+    int32_t ox, oy;      /* the target device px (ox + fox, oy + foy) that is the origin of the layer's content ... */
+    float fox, foy;
+    uint32_t ax, ay, w, h; /* ... and the content's rect in the page */
+    SDL_GPUTexture *tex;   /* the page's texture and size */
+    uint32_t tex_w, tex_h;
+    uint32_t clip_base;    /* the list clip the items are not cut by (the composite applies it) */
+    uint64_t key;          /* its entry in the layer cache, and its group in the table of the draw: for a frame that fails */
+    uint32_t gi;
+} gjob;
+
+/* Where a group was in the last draw (its identity and content, without the position): a group that is somewhere else is
+ * moving. */
+typedef struct gmotion {
+    uint64_t key;
+    uint64_t frame; /* the draw that noted it: the oldest of a bucket is the one replaced */
+    float x, y;
+} gmotion;
 
 struct embi_gfx {
     embi_svgcache *svgs;               /* R4c: parsed SVG images by URL */
@@ -103,7 +143,13 @@ struct embi_gfx {
     void *frame_user;
     /* The cached layers of opacity groups, and the groups of the draw in progress (sorted by list index). */
     embi_layer_cache lcache;
+    embi_layer_atlas *latlas; /* the pages the small group layers are packed into */
     EMBI_VEC(gprep) gp;
+    EMBI_VEC(gjob) gjobs;     /* the layers the pre-pass has decided to render into the atlas, not yet rendered */
+    gmotion motion[EMBI_GFX_MOTION_SLOTS];
+    /* Where the draw in progress composited moving layers (device px, cut to the view), and the draw before: the pixels there
+     * are a moving picture, not an exact one. */
+    EMBI_VEC(irect) mrects, mprev;
     bool group_layers;       /* false: every target group is drawn through render_group (the tests compare both) */
     uint64_t last_draw_ms;   /* SDL_GetTicks of the last draw, for the idle trim */
     uint32_t gc_hits, gc_misses; /* group layers found in the cache / rendered, since the renderer was made */
@@ -132,6 +178,8 @@ typedef struct seg {
     bool cull;                /* skip the items whose bounds miss cull_rect (device px), when they have no transform */
     int32_t cull_rect[4];     /* x0, y0, x1, y1 */
     int32_t ox, oy;           /* a filter (R3a) or plane (R3c) layer: the target device px (ox, oy) is the texture's (0, 0) */
+    float fox, foy;           /* a group layer that moves: the origin is (ox + fox, oy + foy), not a whole number of px */
+    uint32_t base_clip;       /* an atlas layer: the frame clip of its rect, which cuts every item (0: none) */
     uint32_t clip_base;       /* a filter layer: the list clip that the layer's composite applies, so the items inside
                                * are not clipped by it (nor by its parents) before the filter runs (R3a) */
 } seg;
@@ -367,7 +415,7 @@ static bool scroll_still(const embi_dl *d, uint32_t dl_index)
 
 static uint32_t frame_xform(seg *s, uint32_t dl_index)
 {
-    bool shifted = s->ox != 0 || s->oy != 0;
+    bool shifted = s->ox != 0 || s->oy != 0 || s->fox != 0.0f || s->foy != 0.0f;
     if (dl_index == 0 && !shifted) {
         return 0;
     }
@@ -379,11 +427,13 @@ static uint32_t frame_xform(seg *s, uint32_t dl_index)
         memcpy(m, s->d->xforms.data[dl_index].m, sizeof m);
         if (shifted) {
             /* A layer that starts at (ox, oy) of the target: every transform also moves by minus that. */
-            m[4] -= (float)s->ox / s->scale;
-            m[5] -= (float)s->oy / s->scale;
+            m[4] -= ((float)s->ox + s->fox) / s->scale;
+            m[5] -= ((float)s->oy + s->foy) / s->scale;
         }
         s->xmap[dl_index] = embi_frame_xform(s->f, m);
-        /* The shift of a layer is a whole number of device px: it does not move text off its fit. */
+        /* The shift of a layer is a whole number of device px (or the layer is rendered at its own origin: a moving layer is
+         * composited at the fractional position, so its content is fitted to its own pixels): it does not move text off its
+         * fit. */
         if (scroll_still(s->d, dl_index) || (dl_index == 0 && shifted)) {
             embi_frame_xform_set_still(s->f, s->xmap[dl_index]);
         }
@@ -395,13 +445,13 @@ static uint32_t frame_xform(seg *s, uint32_t dl_index)
 static uint32_t frame_clip(seg *s, uint32_t dl_index)
 {
     if (dl_index == 0 || dl_index >= s->nc || dl_index == s->clip_base) {
-        return 0;
+        return s->base_clip;
     }
     if (s->cmap[dl_index] != EMBI_GFX_UNMAPPED) {
         return s->cmap[dl_index];
     }
     const embi_dclip *c = &s->d->clips.data[dl_index];
-    uint32_t parent = c->parent < dl_index ? frame_clip(s, c->parent) : 0;
+    uint32_t parent = c->parent < dl_index ? frame_clip(s, c->parent) : s->base_clip;
     uint32_t xf = frame_xform(s, c->xform);
     uint32_t idx = embi_frame_clip(s->f, c->rect, c->radii, xf, parent);
     s->cmap[dl_index] = idx;
@@ -424,7 +474,7 @@ static void seg_begin(seg *s)
         embi_frame_set_opaque_backdrop(s->f, s->depth == 0 && (s->clear_rgba >> 24) == 0xFFu);
         memset(s->xmap, 0xFF, s->nx * sizeof *s->xmap);
         memset(s->cmap, 0xFF, s->nc * sizeof *s->cmap);
-        if (s->xmap != nullptr && s->nx > 0 && s->ox == 0 && s->oy == 0) {
+        if (s->xmap != nullptr && s->nx > 0 && s->ox == 0 && s->oy == 0 && s->fox == 0.0f && s->foy == 0.0f) {
             s->xmap[0] = 0;
         }
     }
@@ -1155,9 +1205,7 @@ static embi_fx *gfx_fx(embi_gfx *gx)
 }
 
 /* An integer device rect, half open. */
-typedef struct irect {
-    int32_t x0, y0, x1, y1;
-} irect;
+
 
 static bool irect_empty(const irect *r)
 {
@@ -1333,9 +1381,14 @@ static uint32_t content_first(const embi_dl *d, uint32_t begin, uint32_t end)
 /* A layer-sized stream: a seg that renders into the pooled layer L, whose pixel (0, 0) is the device px lay.(x0, y0) of the
  * parent stream s. The items inside keep the space they were built in. clip_base is the list clip the group's composite
  * applies (the items are not clipped by it nor by its parents). */
-static void layer_seg_open(seg *ls, const seg *s, const embi_layer *L, const irect *lay, uint32_t clip_base)
+/* Opens the stream of a layer of its own texture whose content starts at the target device px (lay->x0 + fox, lay->y0 + foy). */
+static void layer_seg_open_at(seg *ls, const seg *s, const embi_layer *L, const irect *lay, uint32_t clip_base, float fox,
+                              float foy)
 {
     *ls = *s;
+    ls->fox = fox;
+    ls->foy = foy;
+    ls->base_clip = 0;
     ls->target = L->tex;
     ls->tw = L->tex_w;
     ls->th = L->tex_h;
@@ -1361,6 +1414,11 @@ static void layer_seg_open(seg *ls, const seg *s, const embi_layer *L, const ire
     ls->cmap = SDL_malloc((s->nc > 0 ? s->nc : 1) * sizeof *ls->cmap);
     EMBI_ASSERT(ls->xmap != nullptr && ls->cmap != nullptr);
     seg_begin(ls);
+}
+
+static void layer_seg_open(seg *ls, const seg *s, const embi_layer *L, const irect *lay, uint32_t clip_base)
+{
+    layer_seg_open_at(ls, s, L, lay, clip_base, 0.0f, 0.0f);
 }
 
 static void layer_seg_close(seg *ls)
@@ -1823,9 +1881,16 @@ static void render_backdrop(seg *s, const embi_ditem *it, float alpha, SDL_GPUTe
  * antialiasing, the layer's size and sub-pixel phase, the state of its images), not an element identity: the display list
  * carries no stable identity for a plain group, and a group that is the same picture elsewhere (a scroll, a move, the same icon
  * twice) is then the same entry. A layer is never rendered into again: a changed group is another key and another texture.
- * Small layers (up to 256 px) could share one atlas texture, so that they batch under one texture id; each has a pooled
- * texture of its own for now (at least 64 x 64), since rendering into a sub-rect of a shared target needs a per-frame origin
- * the renderer's frames do not have. */
+ *
+ * Layers of groups that draw only plain items (a leaf: no nested group, filter or backdrop-filter) are packed into the pages of a
+ * layer atlas (gpu/layer.h): the layers a draw needs are all rendered by one frame per page, each shifted into its rect and cut
+ * by it, and the main frame composites them from one texture, so a frame of cached layers is one draw and a cold frame is one
+ * extra pass. The others (and a leaf the atlas has no room for) have a pooled texture and a pass of their own.
+ *
+ * While a transform animation runs (gx->animating) a leaf group that moved is another kind of entry: its layer is rendered once
+ * at its own origin, uncut by the view and by the clip its items share, under a hash that has no position and no sub-pixel
+ * detail in it; the frames of the animation composite it at the fractional place with a linear filter and apply the clip then.
+ * Groups that stand still keep their exact layers, and the frame after the animation is exact, as every frame was before. */
 
 static const gprep *gp_find(const embi_gfx *gx, uint32_t begin)
 {
@@ -1876,8 +1941,171 @@ static uint64_t gfx_image_key(void *user, embi_str raw)
 
 static void prep_walk(prep_ctx *pc, uint32_t begin, uint32_t end, uint32_t depth);
 
+/* True when replaying [first, end) never splits the frame it is recorded into: a nested group, a backdrop-filter, a filter or a
+ * plane would end it. Such a group is a leaf, and its layers of one draw can share one frame. */
+static bool group_is_leaf(const embi_dl *d, uint32_t first, uint32_t end)
+{
+    for (uint32_t i = first; i < end && i < d->items.len; i++) {
+        const uint8_t k = d->items.data[i].kind;
+        if (k == EMBI_DI_LAYER_BEGIN || k == EMBI_DI_BACKDROP) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A leaf whose items all have the same list clip: *clip gets it. */
+static bool group_leaf_clip(const embi_dl *d, uint32_t first, uint32_t end, uint32_t *clip)
+{
+    bool have = false;
+    for (uint32_t i = first; i < end && i < d->items.len; i++) {
+        const embi_ditem *it = &d->items.data[i];
+        if (it->kind == EMBI_DI_LAYER_BEGIN || it->kind == EMBI_DI_BACKDROP) {
+            return false;
+        }
+        if (!have) {
+            *clip = it->clip;
+            have = true;
+        } else if (it->clip != *clip) {
+            return false;
+        }
+    }
+    return have;
+}
+
+/* Two words and a base hash into a key (never 0). */
+static uint64_t gk_mix(uint64_t base, uint64_t a, uint64_t b)
+{
+    uint64_t h = embi_hash64(base ^ (a * 0x9E3779B97F4A7C15ull));
+    return embi_hash64(h ^ b) | 1u;
+}
+
+/* Notes where the group of identity key is in this draw; true when the draw before had it somewhere else. An entry the draw
+ * before did not refresh is stale (the group was not seen, or the list changed under its identity): it says nothing. */
+static bool motion_note(embi_gfx *gx, uint64_t key, float x, float y)
+{
+    const uint32_t base = (uint32_t)(key >> 11) % (EMBI_GFX_MOTION_SLOTS / EMBI_GFX_MOTION_WAYS) * EMBI_GFX_MOTION_WAYS;
+    gmotion *m = &gx->motion[base];
+    for (uint32_t k = 0; k < EMBI_GFX_MOTION_WAYS; k++) {
+        if (gx->motion[base + k].key == key) {
+            m = &gx->motion[base + k];
+            break;
+        }
+        if (gx->motion[base + k].frame < m->frame) {
+            m = &gx->motion[base + k];
+        }
+    }
+    const bool moved = m->key == key && m->frame + 1u == gx->lcache.frame && (fabsf(m->x - x) > (1.0f / 64.0f) || fabsf(m->y - y) > (1.0f / 64.0f));
+    m->key = key;
+    m->frame = gx->lcache.frame;
+    m->x = x;
+    m->y = y;
+    return moved;
+}
+
+/* Every page holds some rect and none is free: the page with the fewest entries that this draw does not use is emptied (its
+ * entries are dropped and render again when they are next needed), so that a draw does not fall back to a texture of its own
+ * for each layer because the pages are scattered among long-lived layers. False when every page is in use by this draw. */
+static bool atlas_make_room(embi_gfx *gx)
+{
+    uint32_t live[EMBI_GFX_ATLAS_PAGES], busy[EMBI_GFX_ATLAS_PAGES];
+    embi_layer_cache_page_use(&gx->lcache, EMBI_GFX_ATLAS_PAGES, live, busy);
+    uint32_t best = 0;
+    for (uint32_t i = 0; i < EMBI_GFX_ATLAS_PAGES; i++) {
+        if (live[i] != 0 && busy[i] == 0 && (best == 0 || live[i] < live[best - 1u])) {
+            best = i + 1u;
+        }
+    }
+    return best != 0 && embi_layer_cache_drop_page(&gx->lcache, best) != 0;
+}
+
+/* Renders the layers the pre-pass queued into their atlas pages: one frame (one render pass) per page, with each layer's items
+ * shifted to its rect and cut by it. */
+static void atlas_flush(prep_ctx *pc)
+{
+    embi_gfx *gx = pc->gx;
+    if (gx->gjobs.len == 0) {
+        return;
+    }
+    seg as = pc->base;
+    as.depth = pc->base.depth + 1;
+    as.region = false;
+    as.clear_rgba = 0;
+    as.cull = true;
+    as.pending.data = nullptr;
+    as.pending.len = 0;
+    as.pending.cap = 0;
+    as.xmap = SDL_malloc((as.nx > 0 ? as.nx : 1) * sizeof *as.xmap);
+    as.cmap = SDL_malloc((as.nc > 0 ? as.nc : 1) * sizeof *as.cmap);
+    EMBI_ASSERT(as.xmap != nullptr && as.cmap != nullptr);
+    for (uint32_t i = 0; i < gx->gjobs.len; i++) {
+        const uint32_t page = gx->gjobs.data[i].page;
+        if (page == 0) {
+            continue; /* rendered with an earlier job of its page */
+        }
+        as.target = gx->gjobs.data[i].tex;
+        as.tw = as.cw = gx->gjobs.data[i].tex_w;
+        as.th = as.ch = gx->gjobs.data[i].tex_h;
+        as.clear_pending = embi_layer_atlas_take_clear(gx->latlas, page);
+        as.f = nullptr;
+        as.ox = as.oy = 0;
+        as.fox = as.foy = 0.0f;
+        as.base_clip = 0;
+        seg_begin(&as);
+        for (uint32_t k = i; k < gx->gjobs.len; k++) {
+            gjob *jb = &gx->gjobs.data[k];
+            if (jb->page != page) {
+                continue;
+            }
+            jb->page = 0;
+            if (as.f == nullptr) {
+                /* The frame did not begin: the rect was never drawn, so the entry must not serve it, and the group is drawn
+                 * where it stands (the layer of the composite is not ready). */
+                embi_layer_cache_drop_key(&gx->lcache, jb->key);
+                if (jb->gi < gx->gp.len) {
+                    gx->gp.data[jb->gi].state = GP_OLD;
+                }
+                continue;
+            }
+            memset(as.xmap, 0xFF, as.nx * sizeof *as.xmap);
+            memset(as.cmap, 0xFF, as.nc * sizeof *as.cmap);
+            as.ox = jb->ox;
+            as.oy = jb->oy;
+            as.fox = jb->fox;
+            as.foy = jb->foy;
+            if (as.nx > 0 && as.ox == 0 && as.oy == 0 && as.fox == 0.0f && as.foy == 0.0f) {
+                as.xmap[0] = 0;
+            }
+            as.clip_base = jb->clip_base;
+            as.cull_rect[0] = jb->cull.x0;
+            as.cull_rect[1] = jb->cull.y0;
+            as.cull_rect[2] = jb->cull.x1;
+            as.cull_rect[3] = jb->cull.y1;
+            /* Everything the layer draws stays inside its rect: its neighbours in the page are not touched. */
+            const float rect[4] = {(float)jb->ax / as.scale, (float)jb->ay / as.scale, (float)jb->w / as.scale,
+                                   (float)jb->h / as.scale};
+            const float radii[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            as.base_clip = embi_frame_clip(as.f, rect, radii, 0, 0);
+            replay_range(&as, jb->first, jb->end, 1.0f);
+            pc->base.st->layers++;
+            pc->base.st->effects = true;
+        }
+        seg_end(&as);
+    }
+    SDL_free(as.xmap);
+    SDL_free(as.cmap);
+    embi_vec_free(&as.pending);
+    gx->gjobs.len = 0;
+}
+
 /* Decides the target group whose items start at `first` and end before j, at nesting depth: its layer is found in the cache or
- * rendered, and the entry gi of the table says so. */
+ * rendered (or queued for the atlas), and the entry gi of the table says so.
+ *
+ * A layer is cached by what the group draws and where its pixels fall relative to the device grid: the sub-pixel phase of its
+ * origin is part of its picture. While a transform animation runs (gx->animating) a group that moved is another matter: its
+ * layer is rendered once at its own origin (phase 0, no cut by the view) under a key that has no position in it, and every
+ * frame composites it at the fractional place with a linear filter, as a compositor does. A group that did not move keeps the
+ * exact layer, so nothing that stands still is blurred; the frame after the animation is exact for all of them. */
 static void prep_group(prep_ctx *pc, uint32_t gi, uint32_t first, uint32_t j, uint32_t depth)
 {
     embi_gfx *gx = pc->gx;
@@ -1904,8 +2132,9 @@ static void prep_group(prep_ctx *pc, uint32_t gi, uint32_t first, uint32_t j, ui
         gx->gp.data[gi].state = GP_SKIP;
         return;
     }
+    irect cr = view;
     if (depth == 0 && pc->cull) {
-        const irect cr = {pc->cull_rect[0], pc->cull_rect[1], pc->cull_rect[2], pc->cull_rect[3]};
+        cr = (irect){pc->cull_rect[0], pc->cull_rect[1], pc->cull_rect[2], pc->cull_rect[3]};
         irect need = irect_clip(lay, cr);
         if (irect_empty(&need)) {
             gx->gp.data[gi].state = GP_SKIP;
@@ -1916,20 +2145,72 @@ static void prep_group(prep_ctx *pc, uint32_t gi, uint32_t first, uint32_t j, ui
         gx->gp.data[gi].state = GP_OLD;
         return;
     }
-    const uint32_t w = (uint32_t)(lay.x1 - lay.x0), h = (uint32_t)(lay.y1 - lay.y0);
+    uint32_t w = (uint32_t)(lay.x1 - lay.x0), h = (uint32_t)(lay.y1 - lay.y0);
+    /* What the picture depends on besides its position. */
+    uint64_t extra = (uint64_t)((uint32_t)gx->text_aa & 7u);
+    embi_group_key gk = {b[0], b[1], pad, scale, extra, (fl & EMBI_GB_IMAGES) != 0 ? gfx_image_key : nullptr, gx, false};
+    uint64_t key0 = embi_layer_group_hash(d, first, j, &gk);
+    if ((fl & EMBI_GB_IMAGES) != 0) {
+        key0 = embi_hash64(key0 ^ ((uint64_t)gx->image_gen << 1 | 1u)); /* a url may decode to other pixels (forget, reset) */
+    }
     /* The sub-pixel phase of the group's origin in the layer (and the cut of a group wider than the view) is part of its
      * picture. */
-    const float phx = b[0] * scale - (float)lay.x0, phy = b[1] * scale - (float)lay.y0;
-    uint64_t extra = (uint64_t)w | ((uint64_t)h << 20) | ((uint64_t)((uint32_t)gx->text_aa & 7u) << 40) |
-                     ((uint64_t)gx->animating << 43);
-    extra = embi_hash64(extra ^ ((uint64_t)(int64_t)lroundf(fminf(fmaxf(phx, -1e9f), 1e9f) * 128.0f) * 0x9E3779B97F4A7C15ull));
-    extra = embi_hash64(extra ^ (uint64_t)(int64_t)lroundf(fminf(fmaxf(phy, -1e9f), 1e9f) * 128.0f));
-    embi_group_key gk = {b[0], b[1], pad, scale, extra, (fl & EMBI_GB_IMAGES) != 0 ? gfx_image_key : nullptr, gx};
-    uint64_t key = embi_layer_group_hash(d, first, j, &gk);
-    if ((fl & EMBI_GB_IMAGES) != 0) {
-        key = embi_hash64(key ^ ((uint64_t)gx->image_gen << 1 | 1u)); /* a url may decode to other pixels (forget, reset) */
+    const float px = b[0] * scale, py = b[1] * scale;
+    const float phx = px - (float)lay.x0, phy = py - (float)lay.y0;
+    const uint64_t qx = (uint64_t)(int64_t)lroundf(fminf(fmaxf(phx, -1e9f), 1e9f) * 128.0f);
+    const uint64_t qy = (uint64_t)(int64_t)lroundf(fminf(fmaxf(phy, -1e9f), 1e9f) * 128.0f);
+    uint64_t key = gk_mix(key0, (uint64_t)w | ((uint64_t)h << 20) | ((uint64_t)gx->animating << 40),
+                          embi_hash64(qx * 0x9E3779B97F4A7C15ull ^ qy));
+    bool moving = false;
+    float fx = 0.0f, fy = 0.0f; /* the origin's fractional part: the layer is composited at (cx, cy) */
+    float cx = (float)lay.x0, cy = (float)lay.y0;
+    uint32_t cclip = 0; /* the list clip the composite applies (a moving layer is rendered without it) */
+    bool leaf_known = false, leaf = false;
+    if (gx->animating && gx->latlas != nullptr) {
+        const embi_lc_ent *ee = embi_layer_cache_find(&gx->lcache, key);
+        uint32_t cb = 0;
+        float bm[4];
+        if ((ee == nullptr || ee->handle == 0) && group_leaf_clip(d, first, j, &cb) &&
+            embi_layer_group_bounds_ex(d, first, j, pad, false, bm, nullptr)) {
+            leaf = true;
+            leaf_known = true;
+            const uint32_t mw = (uint32_t)ceilf((bm[2] - bm[0]) * scale), mh = (uint32_t)ceilf((bm[3] - bm[1]) * scale);
+            if (mw > 0 && mh > 0 && mw <= EMBI_GFX_MOVING_MAX_SIDE && mh <= EMBI_GFX_MOVING_MAX_SIDE) {
+                /* The hash of the group's picture to whole px with the translation of its transforms and its clips left out
+                 * (see embi_group_key): the same for every frame of a translation. Where the group was in the last draw says
+                 * whether it moved. */
+                embi_group_key mg = {bm[0], bm[1], pad, scale, extra, gk.image_key, gx, true};
+                uint64_t keyc = embi_layer_group_hash(d, first, j, &mg);
+                if ((fl & EMBI_GB_IMAGES) != 0) {
+                    keyc = embi_hash64(keyc ^ ((uint64_t)gx->image_gen << 1 | 1u));
+                }
+                const float mpx = bm[0] * scale, mpy = bm[1] * scale;
+                /* Two groups of the same picture are two groups: the table knows them by where they are in the list. */
+                const bool moved = motion_note(gx, gk_mix(keyc, gx->gp.data[gi].begin, 0x4944u), mpx, mpy);
+                const uint64_t mk = gk_mix(keyc, (uint64_t)mw | ((uint64_t)mh << 20) | (3ull << 40), 0x4D4F56u);
+                if (moved) {
+                    const int32_t ix = (int32_t)floorf(mpx), iy = (int32_t)floorf(mpy);
+                    const irect ml = {ix, iy, ix + (int32_t)mw + 1, iy + (int32_t)mh + 1};
+                    irect need = irect_clip(irect_clip(ml, view), cr);
+                    if (irect_empty(&need)) {
+                        gx->gp.data[gi].state = GP_SKIP;
+                        return;
+                    }
+                    key = mk;
+                    lay = ml;
+                    w = mw;
+                    h = mh;
+                    fx = mpx - (float)ix;
+                    fy = mpy - (float)iy;
+                    cx = mpx;
+                    cy = mpy;
+                    cclip = cb;
+                    moving = true;
+                    embi_vec_push(&gx->mrects, need);
+                }
+            }
+        }
     }
-    key |= 1u; /* never 0 */
 
     const bool changed = embi_layer_cache_touch(&gx->lcache, key, w, h, key);
     const embi_lc_ent *e = embi_layer_cache_find(&gx->lcache, key);
@@ -1941,23 +2222,64 @@ static void prep_group(prep_ctx *pc, uint32_t gi, uint32_t first, uint32_t j, ui
         L.h = h;
         L.tex_w = e->tex_w;
         L.tex_h = e->tex_h;
+        L.x = e->ax;
+        L.y = e->ay;
         gx->gc_hits++;
     } else {
-        /* Not cached: the groups nested in it are composited into it, so they come first. */
-        prep_walk(pc, first, j, depth + 1);
-        bool aq = embi_layer_acquire(gx->pool, w, h, &L);
-        if (!aq) {
-            gx->gp.data[gi].state = GP_OLD;
-            return;
+        if (!leaf_known) {
+            leaf = group_is_leaf(d, first, j);
         }
-        seg ls;
-        pc->base.depth = depth;
-        layer_seg_open(&ls, &pc->base, &L, &lay, 0);
-        replay_range(&ls, first, j, 1.0f);
-        layer_seg_close(&ls);
-        pc->base.st->layers++;
-        pc->base.st->effects = true;
-        embi_layer_cache_bind(&gx->lcache, key, (uint64_t)(uintptr_t)L.tex, L.tex_w, L.tex_h);
+        bool done = false;
+        if (leaf && gx->latlas != nullptr) {
+            uint32_t page = 0;
+            bool got = embi_layer_atlas_alloc(gx->latlas, w, h, &L, &page);
+            if (!got && atlas_make_room(gx)) {
+                got = embi_layer_atlas_alloc(gx->latlas, w, h, &L, &page);
+            }
+            if (got) {
+                const gjob jb = {.page = page,
+                                 .first = first,
+                                 .end = j,
+                                 .cull = lay,
+                                 .ox = lay.x0 - (int32_t)L.x,
+                                 .oy = lay.y0 - (int32_t)L.y,
+                                 .fox = fx,
+                                 .foy = fy,
+                                 .ax = L.x,
+                                 .ay = L.y,
+                                 .w = w,
+                                 .h = h,
+                                 .tex = L.tex,
+                                 .tex_w = L.tex_w,
+                                 .tex_h = L.tex_h,
+                                 .clip_base = moving ? cclip : 0,
+                                 .key = key,
+                                 .gi = gi};
+                embi_vec_push(&gx->gjobs, jb);
+                embi_layer_cache_bind_rect(&gx->lcache, key, (uint64_t)(uintptr_t)L.tex, page, L.x, L.y, L.tex_w, L.tex_h);
+                done = true;
+            }
+        }
+        if (!done) {
+            if (!leaf) {
+                /* Not cached: the groups nested in it are composited into it, so they come first. */
+                prep_walk(pc, first, j, depth + 1);
+                atlas_flush(pc);
+            }
+            bool aq = embi_layer_acquire(gx->pool, w, h, &L);
+            if (!aq) {
+                gx->gp.data[gi].state = GP_OLD;
+                return;
+            }
+            seg ls;
+            pc->base.depth = depth;
+            layer_seg_open_at(&ls, &pc->base, &L, &lay, moving ? cclip : 0, fx, fy);
+            replay_range(&ls, first, j, 1.0f);
+            layer_seg_close(&ls);
+            pc->base.st->layers++;
+            pc->base.st->effects = true;
+            embi_layer_cache_bind(&gx->lcache, key, (uint64_t)(uintptr_t)L.tex, L.tex_w, L.tex_h);
+        }
         gx->gc_misses++;
     }
     const int32_t lrect[4] = {lay.x0, lay.y0, lay.x1, lay.y1};
@@ -1968,6 +2290,9 @@ static void prep_group(prep_ctx *pc, uint32_t gi, uint32_t first, uint32_t j, ui
     g->lay[1] = lay.y0;
     g->lay[2] = lay.x1;
     g->lay[3] = lay.y1;
+    g->px = cx;
+    g->py = cy;
+    g->clip = cclip;
     g->L = L;
 }
 
@@ -2046,6 +2371,7 @@ static void prep_groups(const seg *root, const int32_t cull_rect[4], bool cull)
         memcpy(pc.cull_rect, cull_rect, sizeof pc.cull_rect);
     }
     prep_walk(&pc, 0, root->d->items.len, 0);
+    atlas_flush(&pc);
     if (cull) {
         /* The layers of groups the damage does not reach were not touched, and nothing replaced them. */
         embi_layer_cache_mark_outside(&gx->lcache, cull_rect);
@@ -2057,9 +2383,9 @@ static void composite_group(seg *s, const gprep *g, float opacity)
 {
     const float sc = s->scale;
     const float src[4] = {0.0f, 0.0f, (float)g->L.w, (float)g->L.h};
-    const float dst[4] = {(float)g->lay[0] / sc, (float)g->lay[1] / sc, (float)g->L.w / sc, (float)g->L.h / sc};
+    const float dst[4] = {g->px / sc, g->py / sc, (float)g->L.w / sc, (float)g->L.h / sc};
     const float radii[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    embi_frame_layer(s->f, &g->L, src, dst, radii, opacity, frame_xform(s, 0), 0);
+    embi_frame_layer(s->f, &g->L, src, dst, radii, opacity, frame_xform(s, 0), g->clip != 0 ? frame_clip(s, g->clip) : 0);
 }
 
 static void replay_range(seg *s, uint32_t begin, uint32_t end, float alpha)
@@ -2237,6 +2563,14 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
     gx->cmd = cmd;
     gx->last_draw_ms = SDL_GetTicks();
     embi_layer_cache_begin(&gx->lcache);
+    /* The moving layers composited last time: the pixels there are not exact, so they are repainted now (below) unless this
+     * draw composites them moving again. */
+    {
+        typeof(gx->mprev) swap = gx->mprev;
+        gx->mprev = gx->mrects;
+        gx->mrects = swap;
+        gx->mrects.len = 0;
+    }
     if (gx->canvas != nullptr) {
         embi_canvas_gpu_flush(gx->canvas, cmd); /* the canvases' recorded drawing, before any frame of the view */
     }
@@ -2318,6 +2652,24 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
                 u[3] = q->y1 > u[3] ? q->y1 : u[3];
             }
         }
+        for (uint32_t k = 0; k < gx->mprev.len; k++) {
+            const irect *q = &gx->mprev.data[k];
+            if (q->x1 <= q->x0 || q->y1 <= q->y0) {
+                continue;
+            }
+            if (!any) {
+                u[0] = q->x0;
+                u[1] = q->y0;
+                u[2] = q->x1;
+                u[3] = q->y1;
+                any = true;
+            } else {
+                u[0] = q->x0 < u[0] ? q->x0 : u[0];
+                u[1] = q->y0 < u[1] ? q->y0 : u[1];
+                u[2] = q->x1 > u[2] ? q->x1 : u[2];
+                u[3] = q->y1 > u[3] ? q->y1 : u[3];
+            }
+        }
         if (any) {
             s.region = true;
             s.rect = (embi_dev_rect){u[0], u[1], u[2] - u[0], u[3] - u[1]};
@@ -2379,8 +2731,32 @@ bool embi_gfx_blit(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src,
 static void group_layer_drop(void *user, const embi_lc_ent *e)
 {
     embi_gfx *gx = user;
+    if (e->page != 0) {
+        embi_layer_atlas_free(gx->latlas, e->page); /* a rect of a shared page: the page goes back when its last rect does */
+        return;
+    }
     embi_layer L = {.tex = (SDL_GPUTexture *)(uintptr_t)e->handle, .w = e->w, .h = e->h, .tex_w = e->tex_w, .tex_h = e->tex_h};
     embi_layer_release(gx->pool, &L);
+}
+
+bool embi_gfx_moving_pending(const embi_gfx *gx)
+{
+    return gx != nullptr && gx->mrects.len != 0;
+}
+
+bool embi_gfx_set_atlas(embi_gfx *gx, uint32_t page_w, uint32_t page_h, uint32_t max_pages)
+{
+    if (gx == nullptr || max_pages == 0 || max_pages > EMBI_GFX_ATLAS_PAGES) {
+        return false;
+    }
+    embi_layer_atlas *na = embi_layer_atlas_create(gx->pool, page_w, page_h, max_pages);
+    if (na == nullptr) {
+        return false;
+    }
+    embi_layer_cache_clear(&gx->lcache); /* the old pages' rects go back with their entries */
+    embi_layer_atlas_destroy(gx->latlas);
+    gx->latlas = na;
+    return true;
 }
 
 void embi_gfx_set_group_layers(embi_gfx *gx, bool on)
@@ -2400,6 +2776,7 @@ void embi_gfx_group_cache_info(const embi_gfx *gx, embi_gfx_gcache_info *out)
     out->bytes = gx->lcache.bytes;
     out->hits = gx->gc_hits;
     out->misses = gx->gc_misses;
+    out->moving = gx->mrects.len;
     out->pool_bytes = embi_layer_pool_bytes(gx->pool);
     for (uint32_t i = 0; i < gx->lcache.ents.len; i++) {
         const embi_lc_ent *e = &gx->lcache.ents.data[i];
@@ -2411,11 +2788,12 @@ void embi_gfx_group_cache_info(const embi_gfx *gx, embi_gfx_gcache_info *out)
             if (e->h > out->max_h) {
                 out->max_h = e->h;
             }
-            if (e->tex_w > out->max_tex_w) {
-                out->max_tex_w = e->tex_w;
+            const uint32_t etw = e->page != 0 ? e->w : e->tex_w, eth = e->page != 0 ? e->h : e->tex_h; /* a rect: its own size */
+            if (etw > out->max_tex_w) {
+                out->max_tex_w = etw;
             }
-            if (e->tex_h > out->max_tex_h) {
-                out->max_tex_h = e->tex_h;
+            if (eth > out->max_tex_h) {
+                out->max_tex_h = eth;
             }
         }
     }
@@ -2443,6 +2821,7 @@ embi_gfx *embi_gfx_create(const embi_gfx_cfg *cfg)
     embi_layer_cache_set_keep(&gx->lcache, EMBI_GFX_GROUP_KEEP_FRAMES);
     embi_layer_cache_set_keep_new(&gx->lcache, EMBI_GFX_GROUP_KEEP_NEW_FRAMES);
     embi_layer_cache_set_drop(&gx->lcache, group_layer_drop, gx);
+    gx->latlas = embi_layer_atlas_create(gx->pool, EMBI_GFX_ATLAS_W, EMBI_GFX_ATLAS_H, EMBI_GFX_ATLAS_PAGES);
     gx->group_layers = SDL_getenv("EMBER_NO_GROUP_LAYERS") == nullptr; /* the switch lets the benches compare the two paths */
     size_t image_bytes = cfg->image_bytes != 0 ? cfg->image_bytes : EMBI_GFX_DEFAULT_BUDGET;
     gx->image_bytes = image_bytes;
@@ -2504,7 +2883,11 @@ void embi_gfx_destroy(embi_gfx *gx)
         embi_fx_destroy(gx->fx);
     }
     embi_layer_cache_free(&gx->lcache); /* gives its textures back to the pool */
+    embi_layer_atlas_destroy(gx->latlas);
     embi_vec_free(&gx->gp);
+    embi_vec_free(&gx->gjobs);
+    embi_vec_free(&gx->mrects);
+    embi_vec_free(&gx->mprev);
     if (gx->pool != nullptr) {
         embi_layer_pool_destroy(gx->pool);
     }

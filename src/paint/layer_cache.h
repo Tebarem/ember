@@ -20,6 +20,8 @@ typedef struct embi_lc_ent {
     uint64_t last; /* the frame it was last used in */
     uint64_t handle;       /* the renderer's texture of the layer (0: none bound), see embi_layer_cache_bind */
     uint32_t tex_w, tex_h; /* the texture's size when bound: the bytes the entry costs */
+    uint32_t page;         /* 0: the texture is the entry's own; else the id of the atlas page that holds it at (ax, ay) */
+    uint32_t ax, ay;       /* the origin of the layer's content in an atlas page; an atlas rect costs only w x h */
     int32_t rect[4];       /* where the layer lies in the target (device px), set by embi_layer_cache_set_rect */
     bool outside;          /* this frame did not cover the entry's rect: it was not expected to be touched */
     uint32_t hits; /* frames that touched it again unchanged: an entry that was never found again is a one-off */
@@ -55,6 +57,19 @@ void embi_layer_cache_set_keep_new(embi_layer_cache *c, uint32_t frames);
 void embi_layer_cache_set_drop(embi_layer_cache *c, void (*fn)(void *user, const embi_lc_ent *e), void *user);
 /* Binds the renderer's texture handle (and its size, which is what the entry costs) to the entry of key. */
 void embi_layer_cache_bind(embi_layer_cache *c, uint64_t key, uint64_t handle, uint32_t tex_w, uint32_t tex_h);
+/* Binds a rect of an atlas page (page: its id, handle: its texture, tex_w x tex_h: its size, (ax, ay): where the layer's content
+ * starts in it). The entry costs w x h, not the page. The drop function gets the page. */
+void embi_layer_cache_bind_rect(embi_layer_cache *c, uint64_t key, uint64_t handle, uint32_t page, uint32_t ax, uint32_t ay,
+                                uint32_t tex_w, uint32_t tex_h);
+/* Drops the entries that hold a rect of the atlas page (not the ones used in this frame: those stay) and returns how many were
+ * dropped; the drop function gets each one. A page whose rects are scattered among long-lived entries is made free this way. */
+uint32_t embi_layer_cache_drop_page(embi_layer_cache *c, uint32_t page);
+/* Drops the entry of key, used in this frame or not (a layer that was never rendered): the drop function gets it if a texture
+ * is bound. False when there is none. */
+bool embi_layer_cache_drop_key(embi_layer_cache *c, uint64_t key);
+/* Counts the entries that hold a rect of each atlas page 1..n (live[i - 1]), and how many of them were used in this frame
+ * (busy[i - 1]); pages above n are not counted. */
+void embi_layer_cache_page_use(const embi_layer_cache *c, uint32_t n, uint32_t *live, uint32_t *busy);
 /* Records where the entry of key lies in the target (x0, y0, x1, y1, device px). */
 void embi_layer_cache_set_rect(embi_layer_cache *c, uint64_t key, const int32_t rect[4]);
 /* Marks the entries not used in this frame whose rect does not meet covered (x0, y0, x1, y1): a frame that redraws only part of
@@ -81,6 +96,10 @@ const embi_lc_ent *embi_layer_cache_find(const embi_layer_cache *c, uint64_t key
  * composite group is NOCACHE. */
 bool embi_layer_group_bounds(const embi_dl *d, uint32_t first, uint32_t end, float pad, float out[4], uint32_t *flags);
 
+/* Like embi_layer_group_bounds; with cut false the items' bounds are not cut by their clips (the layer of a group that moves under
+ * its clip: the clip is applied when the layer is composited). */
+bool embi_layer_group_bounds_ex(const embi_dl *d, uint32_t first, uint32_t end, float pad, bool cut, float out[4], uint32_t *flags);
+
 /* What a cached group layer depends on besides its items. */
 typedef struct embi_group_key {
     float sx, sy;   /* the group's origin in canvas px: the corner of embi_layer_group_bounds */
@@ -90,6 +109,11 @@ typedef struct embi_group_key {
     /* The key of the state of an image (loading, loaded, the frame of an animation); mixed in for each image item. */
     uint64_t (*image_key)(void *user, embi_str url);
     void *user;
+    /* A key for a group that moves while a transform animation runs: the items under a transform that only translates are
+     * hashed by their own-space positions to whole px with the translation left out, so the frames of a translation are one
+     * key whatever the sub-pixel positions of the box and of its text, and the clips are left out (the layer's clip is applied
+     * when it is composited). Left false, the hash is exact (to 1/128 px). */
+    bool moving;
 } embi_group_key;
 
 /* A hash of the items in [first, end) that is the same wherever the group lies: positions are taken from the origin (sx, sy)

@@ -247,11 +247,15 @@ static uint64_t mix_xform(uint64_t h, const float m[6])
 typedef struct grp_rel {
     float sx, sy; /* the origin: the group's bounds corner, in canvas px */
     float pad;    /* the margin the group's bounds grew by */
+    float qs;     /* positions are hashed in 1/qs px */
+    bool moving;  /* embi_group_key.moving */
+    bool have_t;  /* moving: the group's first item has a transform that only translates, by (tx, ty) */
+    float tx, ty; /* the translation the group has as a whole: the others are hashed relative to it */
 } grp_rel;
 
-static uint64_t qrel(float v, float o)
+static uint64_t qrel(float v, float o, float qs)
 {
-    float q = (v - o) * 128.0f;
+    float q = (v - o) * qs;
     q = fminf(fmaxf(q, -1.0e9f), 1.0e9f);
     return (uint64_t)(int64_t)lroundf(q);
 }
@@ -259,7 +263,7 @@ static uint64_t qrel(float v, float o)
 /* v - o hashed: exactly (legacy), or quantized (relative). */
 static uint64_t mixpos(uint64_t h, float v, float o, const grp_rel *rel)
 {
-    return rel != nullptr ? mix(h, qrel(v, o)) : mixf(h, v - o);
+    return rel != nullptr ? mix(h, qrel(v, o, rel->qs)) : mixf(h, v - o);
 }
 
 static uint64_t mix_xform_rel(uint64_t h, const float m[6], const grp_rel *rel)
@@ -270,8 +274,8 @@ static uint64_t mix_xform_rel(uint64_t h, const float m[6], const grp_rel *rel)
     for (int i = 0; i < 4; i++) {
         h = mixf(h, m[i]);
     }
-    h = mix(h, qrel(m[4], rel->sx));
-    return mix(h, qrel(m[5], rel->sy));
+    h = mix(h, qrel(m[4], rel->sx, rel->qs));
+    return mix(h, qrel(m[5], rel->sy, rel->qs));
 }
 
 /* Whether the clip k leaves some pixel of the box u (canvas px) out. A clip with a rotation or a rounded corner always counts. */
@@ -292,14 +296,33 @@ static bool clip_cuts(const embi_dl *d, const embi_dclip *k, const float u[4])
     return !(cb[0] <= u[0] && cb[1] <= u[1] && cb[2] >= u[2] && cb[3] >= u[3]);
 }
 
-static uint64_t item_hash(const embi_dl *d, uint32_t i, float ox, float oy, const grp_rel *rel)
+/* A transform that only translates (a scroll offset, the translate of a transform animation), up to float noise. */
+static bool translate_only(const float m[6])
+{
+    return fabsf(m[0] - 1.0f) < 1e-5f && fabsf(m[1]) < 1e-5f && fabsf(m[2]) < 1e-5f && fabsf(m[3] - 1.0f) < 1e-5f;
+}
+
+static uint64_t item_hash(const embi_dl *d, uint32_t i, float ox, float oy, const grp_rel *rel0)
 {
     const embi_ditem *it = &d->items.data[i];
+    const grp_rel *rel = rel0;
+    grp_rel coarse;
+    bool no_move = false; /* the translation of the item's transform is left out (a moving group) */
     if (rel != nullptr) {
         /* An item without a transform is in canvas space and moves with the group; one with a transform is in its own space,
          * which the transform's translation places. */
         ox = it->xform == 0 ? rel->sx : 0.0f;
         oy = it->xform == 0 ? rel->sy : 0.0f;
+        if (rel->moving && rel->have_t && it->xform != 0 && translate_only(xform_m(d, it->xform))) {
+            /* Positions of a group that moves with a translate-only transform are those of its own space to whole px, and the
+             * translation the group has as a whole is left out: the paint snaps a box to the device grid and leaves the
+             * remainder in the translation (and the text glides in it), so the same picture has other sub-pixel positions in
+             * every frame of an animation. What an item is shifted by relative to the group stays in the hash (below). */
+            coarse = *rel;
+            coarse.qs = 1.0f;
+            rel = &coarse;
+            no_move = true;
+        }
     }
     uint64_t h = 0x243F6A8885A308D3ull;
     uint64_t head = (uint64_t)it->kind | ((uint64_t)it->sub << 8) | ((uint64_t)it->flags << 16);
@@ -308,8 +331,14 @@ static uint64_t item_hash(const embi_dl *d, uint32_t i, float ox, float oy, cons
     h = mix(h, head);
     h = mixpos(h, it->rect[0], ox, rel);
     h = mixpos(h, it->rect[1], oy, rel);
-    h = mixf(h, it->rect[2]);
-    h = mixf(h, it->rect[3]);
+    if (no_move) {
+        /* The size of a box that was snapped differs by float noise (an edge that moved and one that did not): to 1/16 px. */
+        h = mix(h, qrel(it->rect[2], 0.0f, 16.0f));
+        h = mix(h, qrel(it->rect[3], 0.0f, 16.0f));
+    } else {
+        h = mixf(h, it->rect[2]);
+        h = mixf(h, it->rect[3]);
+    }
     for (int k = 0; k < 4; k++) {
         h = mixf(h, it->radii[k]);
         h = mixf(h, it->widths[k]);
@@ -331,29 +360,35 @@ static uint64_t item_hash(const embi_dl *d, uint32_t i, float ox, float oy, cons
             h = mixf(h, it->f[k]);
         }
     }
-    if (rel == nullptr || it->xform != 0) {
+    if (no_move) {
+        /* Relative to the group's translation, to 1/16 px: float noise of the sum does not matter, and a layer whose item
+         * moved by less than that is shown at most 1/32 px off. */
+        const float *tm = xform_m(d, it->xform);
+        h = mix(h, qrel(tm[4], rel0->tx, 16.0f));
+        h = mix(h, qrel(tm[5], rel0->ty, 16.0f));
+    } else if (rel == nullptr || it->xform != 0) {
         h = mix_xform_rel(h, xform_m(d, it->xform), rel);
     }
     /* The clip chain: rects are absolute (a scroll does not move a clip), each with its transform. Relative to a group, only the
      * clips that cut the item count, and their rects are relative too. */
     float ub[4];
-    const bool have_ub = rel != nullptr && embi_layer_item_bounds_pad(d, it, false, rel->pad, ub);
-    for (uint32_t c = it->clip; c != 0 && c < d->clips.len; c = d->clips.data[c].parent) {
+    const bool have_ub = rel0 != nullptr && embi_layer_item_bounds_pad(d, it, false, rel0->pad, ub);
+    for (uint32_t c = it->clip; c != 0 && c < d->clips.len && !(rel0 != nullptr && rel0->moving); c = d->clips.data[c].parent) {
         const embi_dclip *k = &d->clips.data[c];
-        if (rel != nullptr) {
+        if (rel0 != nullptr) {
             if (have_ub && !clip_cuts(d, k, ub)) {
                 continue;
             }
-            const float kx = k->xform == 0 ? rel->sx : 0.0f, ky = k->xform == 0 ? rel->sy : 0.0f;
-            h = mix(h, qrel(k->rect[0], kx));
-            h = mix(h, qrel(k->rect[1], ky));
+            const float kx = k->xform == 0 ? rel0->sx : 0.0f, ky = k->xform == 0 ? rel0->sy : 0.0f;
+            h = mix(h, qrel(k->rect[0], kx, rel0->qs));
+            h = mix(h, qrel(k->rect[1], ky, rel0->qs));
             h = mixf(h, k->rect[2]);
             h = mixf(h, k->rect[3]);
             for (int q = 0; q < 4; q++) {
                 h = mixf(h, k->radii[q]);
             }
             if (k->xform != 0) {
-                h = mix_xform_rel(h, xform_m(d, k->xform), rel);
+                h = mix_xform_rel(h, xform_m(d, k->xform), rel0);
             }
             continue;
         }
@@ -506,7 +541,7 @@ static bool url_has(const embi_dl *d, const embi_ditem *it, const char *prefix, 
     return u.len >= n && memcmp(u.ptr, prefix, n) == 0;
 }
 
-bool embi_layer_group_bounds(const embi_dl *d, uint32_t first, uint32_t end, float pad, float out[4], uint32_t *flags)
+bool embi_layer_group_bounds_ex(const embi_dl *d, uint32_t first, uint32_t end, float pad, bool cut, float out[4], uint32_t *flags)
 {
     uint32_t fl = 0;
     float u[4] = {INFINITY, INFINITY, -INFINITY, -INFINITY};
@@ -542,7 +577,7 @@ bool embi_layer_group_bounds(const embi_dl *d, uint32_t first, uint32_t end, flo
                 m += 3.0f * it->rect[3];
             }
         }
-        if (!embi_layer_item_bounds_pad(d, it, true, m, b)) {
+        if (!embi_layer_item_bounds_pad(d, it, cut, m, b)) {
             continue;
         }
         u[0] = fminf(u[0], b[0]);
@@ -560,12 +595,31 @@ bool embi_layer_group_bounds(const embi_dl *d, uint32_t first, uint32_t end, flo
     return true;
 }
 
+bool embi_layer_group_bounds(const embi_dl *d, uint32_t first, uint32_t end, float pad, float out[4], uint32_t *flags)
+{
+    return embi_layer_group_bounds_ex(d, first, end, pad, true, out, flags);
+}
+
 uint64_t embi_layer_group_hash(const embi_dl *d, uint32_t first, uint32_t end, const embi_group_key *k)
 {
     if (end > d->items.len || first > end) {
         return 0;
     }
-    const grp_rel rel = {k->sx, k->sy, k->pad};
+    grp_rel rel = {k->sx, k->sy, k->pad, 128.0f, k->moving, false, 0.0f, 0.0f};
+    if (k->moving && first < end && d->items.data[first].xform != 0) {
+        /* Only a group whose items all translate has a translation of its own to leave out: an item in canvas space (no
+         * transform) stays where it is when the others move, so the group's origin does not say where they are. */
+        bool all = true;
+        for (uint32_t i = first; i < end && all; i++) {
+            all = d->items.data[i].xform != 0 && translate_only(xform_m(d, d->items.data[i].xform));
+        }
+        if (all) {
+            const float *fm = xform_m(d, d->items.data[first].xform);
+            rel.have_t = true;
+            rel.tx = fm[4];
+            rel.ty = fm[5];
+        }
+    }
     uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t)(end - first);
     h = mixf(h, k->scale);
     h = mix(h, k->extra);
@@ -645,6 +699,13 @@ void embi_layer_cache_begin(embi_layer_cache *c)
 static size_t layer_bytes_of(uint32_t w, uint32_t h);
 static size_t ent_bytes(const embi_lc_ent *e)
 {
+    if (e->page != 0) {
+        /* A rect of a page shared with others costs its own pixels, not the page: the page's memory is bounded by the atlas (its
+         * page size times its page count, which the owner of the cache sets), and a page is freed when its last rect goes. The
+         * sum of the rects is what the budget counts, so a page full of live rects is what it says, and a nearly empty page is
+         * cheaper than it looks only until its rects are dropped. */
+        return layer_bytes_of(e->w, e->h);
+    }
     return e->tex_w != 0 && e->tex_h != 0 ? layer_bytes_of(e->tex_w, e->tex_h) : layer_bytes_of(e->w, e->h);
 }
 
@@ -684,6 +745,9 @@ bool embi_layer_cache_touch(embi_layer_cache *c, uint64_t key, uint32_t w, uint3
             e->handle = 0;
             e->tex_w = 0;
             e->tex_h = 0;
+            e->page = 0;
+            e->ax = 0;
+            e->ay = 0;
             e->w = w;
             e->h = h;
             c->bytes += ent_bytes(e);
@@ -713,6 +777,26 @@ void embi_layer_cache_bind(embi_layer_cache *c, uint64_t key, uint64_t handle, u
         if (e->key == key) {
             c->bytes -= ent_bytes(e);
             e->handle = handle;
+            e->page = 0;
+            e->tex_w = tex_w;
+            e->tex_h = tex_h;
+            c->bytes += ent_bytes(e);
+            return;
+        }
+    }
+}
+
+void embi_layer_cache_bind_rect(embi_layer_cache *c, uint64_t key, uint64_t handle, uint32_t page, uint32_t ax, uint32_t ay,
+                                uint32_t tex_w, uint32_t tex_h)
+{
+    for (uint32_t i = 0; i < c->ents.len; i++) {
+        embi_lc_ent *e = &c->ents.data[i];
+        if (e->key == key) {
+            c->bytes -= ent_bytes(e);
+            e->handle = handle;
+            e->page = page;
+            e->ax = ax;
+            e->ay = ay;
             e->tex_w = tex_w;
             e->tex_h = tex_h;
             c->bytes += ent_bytes(e);
@@ -749,6 +833,47 @@ static void remove_at(embi_layer_cache *c, uint32_t i)
     drop_ent(c, e);
     c->ents.data[i] = c->ents.data[c->ents.len - 1];
     c->ents.len--;
+}
+
+uint32_t embi_layer_cache_drop_page(embi_layer_cache *c, uint32_t page)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < c->ents.len;) {
+        const embi_lc_ent *e = &c->ents.data[i];
+        if (page != 0 && e->page == page && !e->used) {
+            remove_at(c, i);
+            n++;
+        } else {
+            i++;
+        }
+    }
+    return n;
+}
+
+bool embi_layer_cache_drop_key(embi_layer_cache *c, uint64_t key)
+{
+    for (uint32_t i = 0; i < c->ents.len; i++) {
+        if (c->ents.data[i].key == key) {
+            remove_at(c, i);
+            return true;
+        }
+    }
+    return false;
+}
+
+void embi_layer_cache_page_use(const embi_layer_cache *c, uint32_t n, uint32_t *live, uint32_t *busy)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        live[i] = 0;
+        busy[i] = 0;
+    }
+    for (uint32_t i = 0; i < c->ents.len; i++) {
+        const embi_lc_ent *e = &c->ents.data[i];
+        if (e->page != 0 && e->page <= n) {
+            live[e->page - 1u]++;
+            busy[e->page - 1u] += e->used ? 1u : 0u;
+        }
+    }
 }
 
 void embi_layer_cache_end(embi_layer_cache *c)
