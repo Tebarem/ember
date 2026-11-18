@@ -4,6 +4,10 @@
  */
 #include "paint_harness.h"
 
+#include "paint/damage.h"
+
+#include <stdio.h>
+
 static embi_str S(const char *s)
 {
     return (embi_str){s, (uint32_t)strlen(s)};
@@ -515,6 +519,374 @@ EMB_TEST(a_swap_of_the_paint_order_keeps_later_repaints_equal_to_a_full_build)
         paint_both(&h, c, &out, true);
         EMB_REQUIRE(equals_full(&h, &out));
     }
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Two lists that take turns: each paint goes into the one that is not on screen, so the cache gives the damage from the other. */
+typedef struct pair {
+    embi_dl l[2];
+    int cur;
+} pair;
+
+static void pair_open(pair *p)
+{
+    memset(p, 0, sizeof *p);
+    embi_dl_init(&p->l[0]);
+    embi_dl_init(&p->l[1]);
+}
+
+static void pair_paint(ph *h, embi_paint_cache *c, pair *p, bool allow)
+{
+    p->cur ^= 1;
+    paint_both(h, c, &p->l[p->cur], allow);
+}
+
+static void pair_free(pair *p)
+{
+    embi_dl_free(&p->l[0]);
+    embi_dl_free(&p->l[1]);
+}
+
+/* The damage the cache gives for the last paint of p: 0 when it is there, covers the full diff of the two lists and lies inside
+ * lim (page px; nullptr: anywhere), 1 when it is not given, 2 when it misses a part of the diff, 3 when it reaches out of lim. */
+static int pair_damage(const embi_paint_cache *c, const pair *p, const float *lim)
+{
+    const float (*r)[4] = nullptr;
+    uint32_t n = 0;
+    if (!embi_paint_cache_damage(c, &p->l[p->cur ^ 1], &r, &n)) {
+        return 1;
+    }
+    embi_damage full, got;
+    embi_damage_init(&full);
+    embi_damage_init(&got);
+    embi_damage_compute(&full, &p->l[p->cur ^ 1], &p->l[p->cur], 1.0f, 800u, 600u, false);
+    embi_damage_set_page_rects(&got, r, n, 1.0f, 800u, 600u);
+    int res = 0;
+    if (full.any && !full.full && !got.full) {
+        for (uint32_t i = 0; i < full.rects.len && res == 0; i++) {
+            if (!embi_drect_covered(&full.rects.data[i], got.rects.data, got.rects.len)) {
+                res = 2;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < n && res == 0 && lim != nullptr; i++) {
+        if (r[i][0] < lim[0] || r[i][1] < lim[1] || r[i][2] > lim[2] || r[i][3] > lim[3]) {
+            SDL_Log("  damage %g,%g %g,%g out of %g,%g %g,%g", (double)r[i][0], (double)r[i][1], (double)r[i][2], (double)r[i][3],
+                    (double)lim[0], (double)lim[1], (double)lim[2], (double)lim[3]);
+            res = 3;
+        }
+    }
+    embi_damage_free(&full);
+    embi_damage_free(&got);
+    return res;
+}
+
+/* A page of rows that are stacking contexts of their own: a header, n rows and a footer under them. */
+static void rows_page(char *buf, size_t cap, int n)
+{
+    int len = snprintf(buf, cap,
+                       "<style>ul{margin:0;padding:0} li{list-style:none;position:relative;z-index:1;height:20px;background-color:#eee}"
+                       " li.done{background-color:#cfc;text-decoration:line-through} li.done span{color:#080}"
+                       " li.dc{text-decoration-color:#f00}"
+                       " #head{height:20px} #foot{height:150px;background-color:#ccf}</style>"
+                       "<div id=head>header</div><ul id=list>");
+    for (int i = 0; i < n; i++) {
+        len += snprintf(buf + len, cap - (size_t)len, "<li id=r%d>row <span>%d</span></li>", i, i);
+    }
+    (void)snprintf(buf + len, cap - (size_t)len, "</ul><div id=foot>footer</div>");
+}
+
+static void rows_class(ph *h, int from, int to, const char *cls)
+{
+    for (int i = from; i < to; i++) {
+        char id[16];
+        (void)snprintf(id, sizeof id, "r%d", i);
+        set_class(h, id, cls);
+    }
+}
+
+static void toggle_rows(ph *h, int from, int to, bool on)
+{
+    rows_class(h, from, to, on ? "done" : "");
+}
+
+/* Most rows of a list change together: their contexts hold most of the list, and one build of the whole list replaces rebuilding
+ * them one by one. The damage is still the rows' (none on the header or the footer) and covers the diff. A few rows that change
+ * are rebuilt in place. */
+EMB_TEST(many_rows_that_change_together_build_the_list_once_with_their_damage)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    static char page[8192];
+    rows_page(page, sizeof page, 20);
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    pair p;
+    pair_open(&p);
+    pair_paint(&h, c, &p, false);
+    embi_paint_info info;
+    embi_paint_cache_info_take(c, &info);
+    embi_rectf r0, r2, r4, r19;
+    EMB_REQUIRE(embi_layout_border_box(h.eng, ph_id(&h, "r0"), &r0) && embi_layout_border_box(h.eng, ph_id(&h, "r2"), &r2) &&
+                embi_layout_border_box(h.eng, ph_id(&h, "r4"), &r4) && embi_layout_border_box(h.eng, ph_id(&h, "r19"), &r19));
+    /* the rows, with the pad of their text: not the header or the footer */
+    const float rows[4] = {-1.0f, r0.y - 10.0f, 801.0f, r19.y + r19.h + 10.0f};
+    for (int it = 0; it < 4; it++) {
+        toggle_rows(&h, 0, 20, (it & 1) == 0);
+        (void)embi_layout_document(h.eng, h.doc);
+        pair_paint(&h, c, &p, true);
+        embi_paint_cache_info_take(c, &info);
+        EMB_CHECK(embi_paint_cache_last_incremental(c));
+        EMB_CHECK_EQ_INT((int)info.mode, EMBI_PM_FULL);
+        EMB_CHECK_EQ_INT((int)info.patch_items, 0); /* the spans of the rows are built with them, not patched first */
+        EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+        EMB_CHECK_EQ_INT(pair_damage(c, &p, rows), 0);
+    }
+    /* the color of the decoration only: the rows come out with as many items as they had, and are damaged all the same */
+    for (int it = 0; it < 2; it++) {
+        rows_class(&h, 0, 20, (it & 1) == 0 ? "done dc" : "done");
+        (void)embi_layout_document(h.eng, h.doc);
+        pair_paint(&h, c, &p, true);
+        embi_paint_cache_info_take(c, &info);
+        EMB_CHECK(embi_paint_cache_last_incremental(c));
+        EMB_CHECK_EQ_INT((int)info.mode, EMBI_PM_FULL);
+        EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+        EMB_CHECK_EQ_INT(pair_damage(c, &p, rows), 0);
+    }
+    toggle_rows(&h, 0, 20, false);
+    (void)embi_layout_document(h.eng, h.doc);
+    pair_paint(&h, c, &p, true);
+    EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+    /* three rows: rebuilt in place */
+    const float some[4] = {-1.0f, r2.y - 10.0f, 801.0f, r4.y + r4.h + 10.0f};
+    for (int it = 0; it < 2; it++) {
+        toggle_rows(&h, 2, 5, (it & 1) == 0);
+        (void)embi_layout_document(h.eng, h.doc);
+        pair_paint(&h, c, &p, true);
+        embi_paint_cache_info_take(c, &info);
+        EMB_CHECK(embi_paint_cache_last_incremental(c));
+        EMB_CHECK_EQ_INT((int)info.mode, EMBI_PM_REBUILD);
+        EMB_CHECK_EQ_INT((int)embi_paint_cache_rebuilt(c), 3);
+        EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+        EMB_CHECK_EQ_INT(pair_damage(c, &p, some), 0);
+    }
+    EMB_CHECK(embi_incr_verify_failures() == fails0);
+    embi_incr_set_verify(0);
+    pair_free(&p);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Sets the class of id, lays out and paints into the other list of p: the paint must equal a full build and, when incr, be
+ * incremental with a damage that covers the diff and lies inside lim. */
+static void restack_step(ph *h, embi_paint_cache *c, pair *p, const char *id, const char *cls, const float *lim, bool incr)
+{
+    set_class(h, id, cls);
+    (void)embi_layout_document(h->eng, h->doc);
+    pair_paint(h, c, p, true);
+    EMB_REQUIRE(equals_full(h, &p->l[p->cur]));
+    if (incr) {
+        EMB_CHECK(embi_paint_cache_last_incremental(c));
+        EMB_CHECK_EQ_INT(pair_damage(c, p, lim), 0);
+    }
+}
+
+/* The rectangle of the border box of id, grown by g on each side (and by mx more on the right, for a move). */
+static void box_lim(ph *h, const char *id, float g, float mx, float out[4])
+{
+    embi_rectf r;
+    EMB_REQUIRE(embi_layout_border_box(h->eng, ph_id(h, id), &r));
+    out[0] = r.x - g;
+    out[1] = r.y - g;
+    out[2] = r.x + r.w + g + mx;
+    out[3] = r.y + r.h + g;
+}
+
+/* An element starts or stops being a stacking context in place (an opacity below 1 or a transform comes or goes): the list is
+ * built again, and the damage is the element's, not the page's. A child with an opacity of its own folds into a group of one
+ * item, and is not recorded: it is damaged by the context around it (#wrap here, as a row of a list is), and an inline group
+ * that is cut over two lines is damaged whole. */
+EMB_TEST(a_context_that_comes_or_goes_in_place_damages_only_its_subtree)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    static const char *page =
+        "<style>div{padding:4px;width:120px} .o{opacity:.5} .t{transform:translateX(6px)} .far{transform:translateX(300px)}"
+        " .r{color:#f00}"
+        " #wrap{position:relative;z-index:0} #big{height:300px;background-color:#ddd} #s{opacity:.8}"
+        " #w{background-color:#ff0} .g{opacity:.7}</style>"
+        "<div id=q>plain text<div id=qc style=\"margin-left:40px\">child</div></div>"
+        "<div id=wrap><div id=a>a text <span id=s>inner</span> <span id=w class=g>wrapped over two lines</span></div>"
+        "<div id=b>b text</div></div><div id=big>big</div>";
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    pair p;
+    pair_open(&p);
+    pair_paint(&h, c, &p, false);
+    float in_q[4], in_wrap[4];
+    box_lim(&h, "q", 8.0f, 6.0f, in_q);       /* with the pad of its text and its move; its child is inside */
+    box_lim(&h, "wrap", 8.0f, 6.0f, in_wrap); /* not #q above it nor #big under it */
+    static const char *steps[] = {"o", "", "t", "", "o t", "t", ""};
+    for (int i = 0; i < 7; i++) {
+        restack_step(&h, c, &p, "q", steps[i], in_q, true);
+    }
+    /* far from where it was: what its child painted there is damaged too */
+    float far_q[4];
+    box_lim(&h, "q", 8.0f, 300.0f, far_q);
+    restack_step(&h, c, &p, "q", "far", far_q, true);
+    restack_step(&h, c, &p, "q", "", far_q, true);
+    for (int i = 0; i < 7; i++) {
+        restack_step(&h, c, &p, "a", steps[i], in_wrap, true);
+    }
+    /* the inline group cut over two lines goes and comes (a layout: a full build), and its block restacks with and without it */
+    restack_step(&h, c, &p, "w", "", in_wrap, false);
+    restack_step(&h, c, &p, "a", "t", in_wrap, true);
+    restack_step(&h, c, &p, "a", "", in_wrap, true);
+    restack_step(&h, c, &p, "w", "g", in_wrap, false);
+    restack_step(&h, c, &p, "a", "o", in_wrap, true);
+    restack_step(&h, c, &p, "a", "", in_wrap, true);
+    /* a restack and a paint change in another context in one update: the damage has both, and the context of the other whole
+     * (the diff of the lists may pair it with the context that came) */
+    set_class(&h, "b", "r");
+    restack_step(&h, c, &p, "q", "o", nullptr, true);
+    EMB_CHECK(embi_incr_verify_failures() == fails0);
+    embi_incr_set_verify(0);
+    pair_free(&p);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Contexts that change their paint order against the others: a z-index that passes a sibling's, and a positioned child that goes
+ * into a context that comes (it paints before a later sibling context it painted after). A diff of the lists cannot keep both in
+ * place, and damages one whole: the damage the paint gives must cover that too, or be left to the diff. */
+EMB_TEST(contexts_that_change_their_paint_order_keep_the_damage_whole)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    static const char *page =
+        "<style>div{padding:4px;width:120px} .pz{position:relative} #x{z-index:1;background-color:#fdd}"
+        " #y{z-index:2;top:-10px;background-color:#dfd} #x.up{z-index:3} .o{opacity:.5}"
+        " #d{position:relative;z-index:1;background-color:#ddf} #w{position:relative;z-index:0;background-color:#eef;top:-14px}"
+        " #big{height:200px;background-color:#ddd}</style>"
+        "<div id=x class=pz>x box</div><div id=y class=pz>y box</div>"
+        "<div id=n>n text <div id=d>d</div></div><div id=w>w</div><div id=big>big</div>";
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    pair p;
+    pair_open(&p);
+    pair_paint(&h, c, &p, false);
+    static const char *const ids[] = {"x", "x", "n", "n", "x", "n", "x", "n"};
+    static const char *const cls[] = {"pz up", "pz", "o", "", "pz up", "o", "pz", ""};
+    for (int i = 0; i < 8; i++) {
+        set_class(&h, ids[i], cls[i]);
+        (void)embi_layout_document(h.eng, h.doc);
+        pair_paint(&h, c, &p, true);
+        EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+        const int d = pair_damage(c, &p, nullptr);
+        EMB_CHECK(d == 0 || d == 1);
+    }
+    EMB_CHECK(embi_incr_verify_failures() == fails0);
+    embi_incr_set_verify(0);
+    pair_free(&p);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Two updates before a paint, the first of them restacks: the layout keeps no dirty list from then on, so the paint changes of
+ * the second are not known, and the paint does not take its damage from the elements. It builds the list as a full build. */
+EMB_TEST(an_update_after_a_restack_that_was_not_painted_is_not_taken_for_the_damage)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    static const char *page =
+        "<style>div{padding:4px;height:20px} .o{opacity:.5} .r{color:#f00;background-color:#fee}</style>"
+        "<div id=a>a text</div><div id=b>b text</div><div id=c>c text</div>";
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    pair p;
+    pair_open(&p);
+    pair_paint(&h, c, &p, false);
+    for (int i = 0; i < 2; i++) {
+        set_class(&h, "a", i == 0 ? "o" : "");
+        (void)embi_layout_document(h.eng, h.doc);
+        set_class(&h, "c", i == 0 ? "r" : "");
+        set_class(&h, "b", i == 0 ? "o" : "");
+        (void)embi_layout_document(h.eng, h.doc);
+        pair_paint(&h, c, &p, true);
+        EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+        const int d = pair_damage(c, &p, nullptr);
+        EMB_CHECK(d == 0 || d == 1);
+        EMB_CHECK(!embi_paint_cache_last_incremental(c));
+    }
+    /* the second update only paints: still not known */
+    for (int i = 0; i < 2; i++) {
+        set_class(&h, "a", i == 0 ? "o" : "");
+        (void)embi_layout_document(h.eng, h.doc);
+        set_class(&h, "c", i == 0 ? "r" : "");
+        (void)embi_layout_document(h.eng, h.doc);
+        pair_paint(&h, c, &p, true);
+        EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+        const int d = pair_damage(c, &p, nullptr);
+        EMB_CHECK(d == 0 || d == 1);
+    }
+    EMB_CHECK(embi_incr_verify_failures() == fails0);
+    embi_incr_set_verify(0);
+    pair_free(&p);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* An element with two records in the opacity group of an ancestor (its background, and its text with a shadow), where the
+ * repeat of the first record planned (the text, which loses its shadow) keeps the group at two items and the second (the
+ * background, which goes) would leave it one: the element is built again with its context, and none of its edits is made.
+ * The edits of the record that could be planned go with the group sizes they noted, so a later element of the group counts
+ * the group as it is. */
+EMB_TEST(an_element_whose_second_record_cannot_be_planned_keeps_none_of_its_edits)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    static const char *page =
+        "<style>div{padding:4px} #g{opacity:.5} .s{text-shadow:1px 1px #000;background-color:#fcc} .r{color:#f00}</style>"
+        "<div id=g><div id=e class=s>two records</div></div><div id=f>after</div>";
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_dl out;
+    embi_dl_init(&out);
+    paint_both(&h, c, &out, false);
+    embi_paint_info info;
+    embi_paint_cache_info_take(c, &info);
+    for (int i = 0; i < 4; i++) {
+        set_class(&h, "e", (i & 1) == 0 ? "" : "s");
+        (void)embi_layout_document(h.eng, h.doc);
+        paint_both(&h, c, &out, true);
+        embi_paint_cache_info_take(c, &info);
+        EMB_REQUIRE(equals_full(&h, &out));
+        EMB_CHECK(embi_paint_cache_last_incremental(c));
+        if ((i & 1) == 0) {
+            /* the group goes from three items to one: built again with the context, and nothing patched */
+            EMB_CHECK_EQ_INT((int)info.mode, EMBI_PM_REBUILD);
+            EMB_CHECK_EQ_INT((int)info.rebuilt, 1);
+            EMB_CHECK_EQ_INT((int)info.patch_items, 0);
+        }
+    }
+    /* the same change with an element after it in the group that is repainted alone: only its own edit is made */
+    set_class(&h, "e", "s");
+    (void)embi_layout_document(h.eng, h.doc);
+    paint_both(&h, c, &out, true);
+    EMB_REQUIRE(equals_full(&h, &out));
+    set_class(&h, "e", "");
+    set_class(&h, "f", "r");
+    (void)embi_layout_document(h.eng, h.doc);
+    paint_both(&h, c, &out, true);
+    embi_paint_cache_info_take(c, &info);
+    EMB_REQUIRE(equals_full(&h, &out));
+    EMB_CHECK(embi_paint_cache_last_incremental(c));
+    EMB_CHECK_EQ_INT((int)info.rebuilt, 1);
+    EMB_CHECK_EQ_INT((int)info.patch_items, 1);
+    EMB_CHECK(embi_incr_verify_failures() == fails0);
+    embi_incr_set_verify(0);
     embi_dl_free(&out);
     embi_paint_cache_free(c);
     ph_free(&h);

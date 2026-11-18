@@ -460,8 +460,10 @@ void embi_lay_incr_built(embi_layout_engine *e, embi_lay_doc *ld, embi_document 
 static void pdirty_full(embi_lay_doc *ld)
 {
     ld->pover = false;
+    ld->pstack_ok = false;
     embi_vec_clear(&ld->pdirty);
     embi_vec_clear(&ld->pdirty_colors);
+    embi_vec_clear(&ld->pstack);
 }
 
 static void pdirty_push(embi_lay_doc *ld, embi_element *el, bool colors, bool color_only)
@@ -623,6 +625,8 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
     memset(ld->efront, 0, sizeof ld->efront);
     memset(ld->tkfront, 0, sizeof ld->tkfront);
 
+    /* the paint changes of an update that comes after a change of the stacking contexts are not kept (pover) */
+    const bool was_over = ld->pover;
     bool layout = false;
     for (uint32_t i = 0; i < d.norigins && !layout; i++) {
         layout = (d.origins[i].bits & (uint8_t)~EMBI_ORIG_PAINT) != 0;
@@ -684,6 +688,7 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
             } else if (sf->flags != sflags || embi_frag_z_index(sf) != sz || makes_planes(ch->old_style) ||
                        makes_planes((const embi_style *)ch->el->style)) {
                 restacked = true;
+                embi_vec_push(&ld->pstack, ch->el);
             } else if (!ld->pover) {
                 pdirty_push(ld, ch->el, false, false);
             }
@@ -698,9 +703,18 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
         }
     }
     if (restacked && !restack) {
-        ld->pover = true; /* the stacking contexts changed: the paint cache cannot patch that */
-        embi_vec_clear(&ld->pdirty);
-        embi_vec_clear(&ld->pdirty_colors);
+        /* the stacking contexts changed: the paint cache cannot patch that. It builds the list again, and the elements that
+         * changed (pdirty, and pstack whose contexts came or went) tell it the damage, unless an earlier update left out its
+         * own (was_over). */
+        ld->pover = true;
+        ld->pstack_ok = !was_over;
+        if (!ld->pstack_ok) {
+            embi_vec_clear(&ld->pdirty);
+            embi_vec_clear(&ld->pdirty_colors);
+            embi_vec_clear(&ld->pstack);
+        }
+    } else if (was_over) {
+        ld->pstack_ok = false;
     }
     if (!layout && (restack || resized)) {
         /* No box is built: the kept tree is laid out again (the partial relayout has nothing to start from). */
@@ -715,8 +729,10 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
     if (!layout) {
         if (ld->pdirty.len > 4096u) {
             ld->pover = true;
+            ld->pstack_ok = false;
             embi_vec_clear(&ld->pdirty);
             embi_vec_clear(&ld->pdirty_colors);
+            embi_vec_clear(&ld->pstack);
         }
         ld->t_epoch = d.to_epoch;
         return EMBI_LU_PAINT;
@@ -1157,9 +1173,31 @@ void embi_layout_paint_clean(embi_layout_engine *e, const embi_document *doc)
     if (embi_hashmap_get(e->docs, (uint64_t)(uintptr_t)doc, &v)) {
         embi_lay_doc *ld = (embi_lay_doc *)(uintptr_t)v;
         ld->pover = false;
+        ld->pstack_ok = false;
         ld->pdirty.len = 0;
         ld->pdirty_colors.len = 0;
+        ld->pstack.len = 0;
     }
+}
+
+bool embi_layout_paint_restacked(embi_layout_engine *e, const embi_document *doc, embi_element *const **els, uint32_t *n,
+                                 embi_element *const **stk, uint32_t *nstk)
+{
+    uint64_t v = 0;
+    *els = *stk = nullptr;
+    *n = *nstk = 0;
+    if (!embi_hashmap_get(e->docs, (uint64_t)(uintptr_t)doc, &v)) {
+        return false;
+    }
+    const embi_lay_doc *ld = (const embi_lay_doc *)(uintptr_t)v;
+    if (!ld->pover || !ld->pstack_ok) {
+        return false;
+    }
+    *els = ld->pdirty.data;
+    *n = ld->pdirty.len;
+    *stk = ld->pstack.data;
+    *nstk = ld->pstack.len;
+    return true;
 }
 
 const uint8_t *embi_layout_paint_dirty_colors(embi_layout_engine *e, const embi_document *doc)

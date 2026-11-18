@@ -696,8 +696,11 @@ embi_animator *embi_animator_new(embi_style_engine *se, const embi_animator_host
     return an;
 }
 
+static void omemo_clear(embi_animator *an);
+
 void embi_animator_reset(embi_animator *an)
 {
+    omemo_clear(an);
     /* The states are rebuilt from scratch; the count of the table is read before the states go. */
     uint32_t cnt = (uint32_t)embi_hashmap_len(&an->states);
     (void)cnt;
@@ -1022,12 +1025,21 @@ static void add_spec(embi_animator *an, embi_prop_id prop, bool all, double dur,
 
 static void build_trans_specs(embi_animator *an, const embi_style *base)
 {
-    an->tspec.len = 0;
     const embi_value *props = embi_style_value(base, EMBI_PROP_transition_property);
     const embi_value *dur = embi_style_value(base, EMBI_PROP_transition_duration);
     const embi_value *delay = embi_style_value(base, EMBI_PROP_transition_delay);
     const embi_value *ease = embi_style_value(base, EMBI_PROP_transition_timing_function);
     const embi_value *beh = embi_style_value(base, EMBI_PROP_transition_behavior);
+    /* the specs of the element restyled before it are the same for the same values (the rows of a list) */
+    const void *key[7] = {props, dur, delay, ease, beh, embi_style_value(base, EMBI_PROP_writing_mode),
+                          embi_style_value(base, EMBI_PROP_direction)};
+    if (an->tspec_n == 7 && memcmp(an->tspec_key, key, sizeof key) == 0) {
+        an->tspec_reused++;
+        return;
+    }
+    memcpy(an->tspec_key, key, sizeof key);
+    an->tspec_n = 7;
+    an->tspec.len = 0;
     uint32_t n = item_count(props);
     for (uint32_t i = 0; i < n; i++) {
         const embi_value *p = item_at(props, i);
@@ -1836,6 +1848,65 @@ static uint32_t overlay_flags(const embi_overlay_entry *ov, uint32_t n)
     return f;
 }
 
+static void omemo_clear(embi_animator *an)
+{
+    if (an->omemo_res != nullptr) {
+        embi_style_release(an->se, an->omemo_res);
+        embi_style_release(an->se, an->omemo_base);
+    }
+    an->omemo_res = an->omemo_base = nullptr;
+    an->omemo_n = 0;
+}
+
+/* The overlay of base with the values sampled in an->ov, when the last one made in this pass is it (a new reference), else
+ * nullptr. */
+static const embi_style *omemo_find(embi_animator *an, embi_style_engine *e, const embi_style *base, uint32_t flags)
+{
+    if (an->omemo_res == nullptr || an->omemo_pass != embi_style_anim_pass(e)) {
+        omemo_clear(an); /* a pass ago: let the values go */
+        return nullptr;
+    }
+    if (an->omemo_base != base || an->omemo_flags != flags || an->omemo_n != an->ov.n) {
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < an->ov.n; i++) {
+        embi_prop_id p = an->ov.e[i].prop;
+        if (an->omemo_props[i] != p) {
+            return nullptr;
+        }
+        embi_value v = an->ov.e[i].value; /* clamp_value changes only the number of the value itself */
+        clamp_value(p, &v);
+        const embi_value *had = embi_style_value(an->omemo_res, p);
+        if (had == nullptr || !embi_value_identical(&v, had)) {
+            return nullptr;
+        }
+    }
+    embi_style_retain(an->omemo_res);
+    an->omemo_hits++;
+    return an->omemo_res;
+}
+
+static void omemo_set(embi_animator *an, embi_style_engine *e, const embi_style *base, const embi_style *res, uint32_t flags)
+{
+    omemo_clear(an);
+    if (res == base || an->ov.n > EMBI_OMEMO_MAX) {
+        return;
+    }
+    for (uint32_t i = 0; i < an->ov.n; i++) {
+        if (embi_prop_is_logical(an->ov.e[i].prop)) {
+            return; /* found in the overlay under its physical property */
+        }
+        an->omemo_props[i] = an->ov.e[i].prop;
+    }
+    embi_style_retain(res);
+    embi_style_retain(base);
+    an->omemo_res = res;
+    an->omemo_base = base;
+    an->omemo_pass = embi_style_anim_pass(e);
+    an->omemo_flags = flags;
+    an->omemo_n = an->ov.n;
+}
+
 /* Gives the element's slot the paint-only values of the sample in an->ov: an overlay of the slot (the values the properties of
  * the paint set have now: sampled, or the base style's once nothing animates them) installed without a cascade. The layout
  * sees a style change that only paints. False when the slot has no style. */
@@ -2060,6 +2131,13 @@ uint64_t embi_animator_comp_samples(const embi_animator *an)
     return an->comp_samples;
 }
 
+void embi_animator_get_counts(const embi_animator *an, embi_animator_counts *out)
+{
+    out->plain = an->plain_restyles;
+    out->specs_reused = an->tspec_reused;
+    out->overlay_reused = an->omemo_hits;
+}
+
 void embi_animator_flush(embi_animator *an)
 {
     if (an->stale.len == 0) {
@@ -2144,6 +2222,7 @@ static const embi_style *hook_apply(void *user, embi_style_engine *e, embi_eleme
             if (pending_release != nullptr) {
                 embi_style_release(an->se, pending_release);
             }
+            an->plain_restyles++;
             return base;
         }
         st = st_get(an, el);
@@ -2245,7 +2324,12 @@ static const embi_style *hook_apply(void *user, embi_style_engine *e, embi_eleme
         env.important = env_important;
         env.current = (col != nullptr && col->kind == EMBI_V_COLOR && col->color.space != EMBI_CS_CURRENT) ? &col->color : nullptr;
         embi_anim_sample_effects(ar, &env, an->effs.data, an->effs.len, &st->trans, an->time, &an->ov);
-        if (an->ov.n > 0) {
+        /* the verifying pass (EMBER_VERIFY_INCREMENTAL) makes each overlay anew */
+        const bool memo = an->ov.n > 0 && !embi_style_anim_verifying(e, el);
+        const embi_style *same = memo ? omemo_find(an, e, base, overlay_flags(an->ov.e, an->ov.n)) : nullptr;
+        if (same != nullptr) {
+            result = same;
+        } else if (an->ov.n > 0) {
             /* The lifetime rule (top of the file): the values go into a value block as deep copies; the groups of the
              * overlay, and of every style that later inherits one of them, pin the block. */
             embi_prop_id oprops[128];
@@ -2262,8 +2346,12 @@ static const embi_style *hook_apply(void *user, embi_style_engine *e, embi_eleme
                 n++;
             }
             embi_style_vblock_seal(e, vb);
-            result = embi_style_overlay_flags(e, base, oprops, ovals, n, overlay_flags(an->ov.e, an->ov.n));
+            uint32_t oflags = overlay_flags(an->ov.e, an->ov.n);
+            result = embi_style_overlay_flags(e, base, oprops, ovals, n, oflags);
             embi_style_vblock_drop(e, vb);
+            if (memo) {
+                omemo_set(an, e, base, result, oflags);
+            }
         }
         an->ov.n = 0; /* its entries point into the scratch */
         embi_arena_reset(ar);

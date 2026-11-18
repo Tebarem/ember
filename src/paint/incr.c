@@ -58,6 +58,7 @@ typedef struct tlens {
 
 typedef EMBI_VEC(uint32_t) u32_vec;
 static bool ctx_bounds(const struct embi_paint_cache *c, float scale, uint32_t k, float out[4]);
+static bool dl_ctx_bounds(const embi_dl *m, float scale, uint32_t k, float out[4]);
 /* A transform entry that an animation moved, with the matrix it had. */
 typedef struct anim_undo {
     uint32_t xf;
@@ -130,6 +131,12 @@ struct embi_paint_cache {
     uint32_t splices;               /* rebuild_ctx: the contexts that came out another size and were spliced in */
     bool whole;                     /* rebuild_dirty built the whole list (its damage is still the dirty contexts') */
     EMBI_VEC(const embi_frag *) todo_f; /* rebuild_dirty: the fragments of the contexts of todo, taken before any is rebuilt */
+    embi_hashmap dmg_ctx; /* restack_build: the contexts whose bounds are in the damage (context index -> 1) */
+    embi_hashmap rs_pos;  /* restack_build: the context root fragments of the list before (fragment -> 1 + index, bit 32: of
+                           * an element whose context came or went) */
+    embi_hashmap rs_stk;  /* restack_build: the elements whose contexts came or went (element -> 1) */
+    bool dmg_unknown;     /* the last call built the list and cannot tell its damage: the caller compares the lists */
+    embi_dl old;          /* rebuild_whole: the master it builds over, kept until the contexts built again are compared */
 };
 
 embi_paint_cache *embi_paint_cache_create(void)
@@ -146,6 +153,7 @@ void embi_paint_cache_free(embi_paint_cache *c)
         return;
     }
     embi_dl_free(&c->master);
+    embi_dl_free(&c->old);
     embi_vec_free(&c->rec);
     embi_vec_free(&c->prec);
     embi_hashmap_free(&c->emap);
@@ -162,6 +170,9 @@ void embi_paint_cache_free(embi_paint_cache *c)
     embi_vec_free(&c->grp_delta);
     embi_vec_free(&c->grp_save);
     embi_vec_free(&c->todo_f);
+    embi_hashmap_free(&c->dmg_ctx);
+    embi_hashmap_free(&c->rs_pos);
+    embi_hashmap_free(&c->rs_stk);
     embi_vec_free(&c->targets);
     embi_pscratch_free(&c->sc);
     embi_ctlc_free(c->ctlc);
@@ -1396,13 +1407,14 @@ static bool plan_element(embi_paint_cache *c, plan *pl, const embi_element *el)
             return false;
         }
     }
-    /* the group sizes the element's records note go with them when one of the records cannot be planned (the element is then
-     * built by context, and a later record must not count its edits) */
+    /* when one of the records cannot be planned, the element is built by context: the edits its other records planned go,
+     * and the group sizes they noted with them (a later element's edits count the groups as they are) */
     embi_vec_reserve(&c->grp_save, c->grp_delta.len);
     if (c->grp_delta.len > 0) {
         memcpy(c->grp_save.data, c->grp_delta.data, (size_t)c->grp_delta.len * sizeof(uint32_t));
     }
     c->grp_save.len = c->grp_delta.len;
+    const uint32_t ops0 = c->ops.len, pitems0 = c->pitems.len;
     for (uint32_t i = (uint32_t)head; i != 0; i = c->prec.data[i - 1].next) {
         if (!plan_record(c, pl, i - 1)) {
             WHY(c, EMBI_PW_EDIT);
@@ -1410,10 +1422,30 @@ static bool plan_element(embi_paint_cache *c, plan *pl, const embi_element *el)
                 memcpy(c->grp_delta.data, c->grp_save.data, (size_t)c->grp_save.len * sizeof(uint32_t));
             }
             c->grp_delta.len = c->grp_save.len;
+            c->ops.len = ops0;
+            c->pitems.len = pitems0;
             return false;
         }
     }
     return true;
+}
+
+/* Whether an ancestor of el is left to its context's rebuild. el is then left to it too, unplanned: the contexts that hold its
+ * fragments are the ancestor's or nested in it, which that rebuild makes again (or, for a fragment that leaves the ancestor's
+ * context, one of their own). The targets come in tree order, so the rows of a list whose contexts are rebuilt do not plan
+ * their children. */
+static bool ancestor_dirty(const embi_paint_cache *c, const embi_element *el)
+{
+    if (embi_hashmap_len(&c->dirty) == 0) {
+        return false;
+    }
+    for (const embi_node *n = el->base.parent; n != nullptr; n = n->parent) {
+        uint64_t v = 0;
+        if (n->type == EMBI_NODE_ELEMENT && embi_hashmap_get(&c->dirty, (uint64_t)(uintptr_t)n, &v)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void add_target(embi_paint_cache *c, const embi_element *el, uint8_t lite)
@@ -1487,7 +1519,7 @@ static bool plan_targets(embi_paint_cache *c, const embi_layout_engine *e, const
     *opened = true;
     for (uint32_t i = 0; i < c->targets.len; i++) {
         const embi_element *el = c->targets.data[i];
-        if (!plan_element(c, pl, el)) {
+        if (ancestor_dirty(c, el) || !plan_element(c, pl, el)) {
             (void)embi_hashmap_put(&c->dirty, (uint64_t)(uintptr_t)el, 1);
         }
     }
@@ -1669,33 +1701,73 @@ enum { SPLICE_MAX = 8 };
 static bool full_build(embi_paint_cache *c, const embi_layout_engine *e, const embi_document *doc, const embi_paint_cfg *cfg,
                        uint64_t serial);
 
+/* Whether context a of list x and context b of list y paint the same: the same items, naming the same entries. */
+static bool ctx_same(const embi_dl *x, uint32_t a, const embi_dl *y, uint32_t b)
+{
+    const embi_dctx *p = &x->ctxs.data[a], *q = &y->ctxs.data[b];
+    if (p->end - p->first != q->end - q->first || p->end > x->items.len || q->end > y->items.len) {
+        return false;
+    }
+    for (uint32_t i = 0; i < p->end - p->first; i++) {
+        if (!item_same(x, &x->items.data[p->first + i], y, &y->items.data[q->first + i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* The dirty contexts todo[0, left) not built yet, and those built before, are built with the whole list. The damage stays theirs:
- * what they covered before (pushed for those built, here for the others) and what the contexts of the same fragments (todo_f,
- * taken before the first rebuild: a splice moves the indices of the contexts after it) cover in the new list. The layout said the
- * contexts are the ones the list had (no stacking flag changed), so nothing else moves. */
+ * what they covered before (pushed for those built) and what the contexts of the same fragments (todo_f, taken before the first
+ * rebuild: a splice moves the indices of the contexts after it) cover in the new list, but for those not built yet that came
+ * out as they were (the list before is kept in c->old to compare them). The layout said the contexts are the ones the list had
+ * (no stacking flag changed), so nothing else moves. */
 static bool rebuild_whole(embi_paint_cache *c, const embi_layout_engine *e, const embi_document *doc, const embi_paint_cfg *cfg,
                           float scale, uint32_t left)
 {
     embi_hashmap_clear(&c->ctxmap);
     for (uint32_t j = 0; j < c->todo_f.len; j++) {
-        (void)embi_hashmap_put(&c->ctxmap, (uint64_t)(uintptr_t)c->todo_f.data[j], 1);
+        (void)embi_hashmap_put(&c->ctxmap, (uint64_t)(uintptr_t)c->todo_f.data[j], (uint64_t)j + 1u);
     }
-    for (uint32_t j = 0; j < left; j++) {
-        /* below the context that was spliced in: their indices did not move */
-        rect4 b;
-        if (ctx_bounds(c, scale, c->todo.data[j], b.r)) {
-            embi_vec_push(&c->pdmg, b);
+    embi_dl prev = c->master;
+    c->master = c->old;
+    const bool built = full_build(c, e, doc, cfg, c->serial);
+    if (built) {
+        uint32_t found = 0;
+        for (uint32_t k = 0; k < c->rec.len; k++) {
+            uint64_t v = 0;
+            if (!embi_hashmap_get(&c->ctxmap, (uint64_t)(uintptr_t)c->rec.data[k].f, &v)) {
+                continue;
+            }
+            const uint32_t j = (uint32_t)v - 1u;
+            rect4 b;
+            if (j < left) {
+                /* below the context that was spliced in: its index in the list before did not move */
+                const uint32_t was = c->todo.data[j];
+                found++;
+                if (was < prev.ctxs.len && ctx_same(&prev, was, &c->master, k)) {
+                    continue;
+                }
+                if (was < prev.ctxs.len && dl_ctx_bounds(&prev, scale, was, b.r)) {
+                    embi_vec_push(&c->pdmg, b);
+                }
+            }
+            if (ctx_bounds(c, scale, k, b.r)) {
+                embi_vec_push(&c->pdmg, b);
+            }
+        }
+        for (uint32_t j = 0; j < left && found != left; j++) {
+            /* a context that is not in the new list (the layout says it is): what it covered before, for all of them */
+            rect4 b;
+            if (c->todo.data[j] < prev.ctxs.len && dl_ctx_bounds(&prev, scale, c->todo.data[j], b.r)) {
+                embi_vec_push(&c->pdmg, b);
+            }
         }
     }
-    if (!full_build(c, e, doc, cfg, c->serial)) {
+    /* the list before keeps its arrays for the next time */
+    embi_dl_reset(&prev);
+    c->old = prev;
+    if (!built) {
         return false;
-    }
-    for (uint32_t k = 0; k < c->rec.len; k++) {
-        uint64_t v = 0;
-        rect4 b;
-        if (embi_hashmap_get(&c->ctxmap, (uint64_t)(uintptr_t)c->rec.data[k].f, &v) && ctx_bounds(c, scale, k, b.r)) {
-            embi_vec_push(&c->pdmg, b);
-        }
     }
     c->whole = true;
     return true;
@@ -1735,8 +1807,17 @@ static bool rebuild_dirty(embi_paint_cache *c, const embi_layout_engine *e, cons
         const float scale = cfg != nullptr && cfg->scale > 0.0f ? cfg->scale : 1.0f;
         c->splices = 0;
         embi_vec_clear(&c->todo_f);
+        uint64_t covered = 0;
         for (uint32_t j = 0; j < c->todo.len; j++) {
-            embi_vec_push(&c->todo_f, c->rec.data[c->todo.data[j]].f);
+            const uint32_t ci = c->todo.data[j];
+            embi_vec_push(&c->todo_f, c->rec.data[ci].f);
+            covered += c->master.ctxs.data[ci].end - c->master.ctxs.data[ci].first;
+        }
+        if (c->todo.len > SPLICE_MAX && covered * 2u >= c->master.items.len) {
+            /* many contexts that hold half the list or more (the rows of a list that change together): one build of the whole
+             * list costs less than rebuilding them one by one, and the damage stays theirs */
+            WHY(c, EMBI_PW_REBUILD);
+            return rebuild_whole(c, e, doc, cfg, scale, c->todo.len);
         }
         for (uint32_t i = c->todo.len; i > 0 && ok; i--) {
             const uint32_t ci = c->todo.data[i - 1];
@@ -2060,9 +2141,8 @@ static float anim_opacity(const embi_value *v)
 }
 
 /* The union of the bounds of the items of context k in the master (page px); false when none has an area. */
-static bool ctx_bounds(const embi_paint_cache *c, float scale, uint32_t k, float out[4])
+static bool dl_ctx_bounds(const embi_dl *m, float scale, uint32_t k, float out[4])
 {
-    const embi_dl *m = &c->master;
     bool any = false;
     const float pad = 1.0f / scale;
     for (uint32_t i = m->ctxs.data[k].first; i < m->ctxs.data[k].end; i++) {
@@ -2085,6 +2165,11 @@ static bool ctx_bounds(const embi_paint_cache *c, float scale, uint32_t k, float
         }
     }
     return any;
+}
+
+static bool ctx_bounds(const embi_paint_cache *c, float scale, uint32_t k, float out[4])
+{
+    return dl_ctx_bounds(&c->master, scale, k, out);
 }
 
 static void anim_undo_all(embi_paint_cache *c)
@@ -2400,6 +2485,238 @@ int embi_paint_document_anim(embi_paint_cache *c, embi_dl *list, uint32_t *conte
     return 1;
 }
 
+/* Pushes onto c->pdmg the bounds of the nearest context at or above the fragment of el's box (c->ctxmap: the context of each
+ * context root fragment), whose items hold all that el paints; for the pieces of an inline box, which lie on the lines of the
+ * block around them, from that block. False when it cannot tell: no box or fragment. */
+static bool enclosing_ctx_damage(embi_paint_cache *c, float scale, const embi_element *el)
+{
+    const embi_box *b = (const embi_box *)el->box;
+    if (b == nullptr || embi_box_is_text(b) || b->el != el || b->frag == nullptr) {
+        return false;
+    }
+    const embi_frag *from = b->frag;
+    while (from != nullptr && from->kind == EMBI_FK_BOX && from->inl != 0) {
+        from = from->parent;
+    }
+    for (const embi_frag *f = from; f != nullptr; f = f->parent) {
+        uint64_t k = 0;
+        if (embi_hashmap_get(&c->ctxmap, (uint64_t)(uintptr_t)f, &k)) {
+            rect4 r;
+            if (ctx_bounds(c, scale, (uint32_t)k, r.r)) {
+                embi_vec_push(&c->pdmg, r);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Pushes onto c->pdmg the bounds of what the records of el paint in the master, with those of its descendants when subtree.
+ * False when a part of them is not known: a part of an element that is not recorded, or an element with a box and no record. */
+static bool records_damage(embi_paint_cache *c, const embi_layout_engine *e, float scale, const embi_element *el, bool subtree)
+{
+    const embi_dl *m = &c->master;
+    const float pad = 1.0f / scale;
+    bool any = false;
+    float u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const embi_node *top = &el->base;
+    for (const embi_node *n = top; n != nullptr;) {
+        if (n->type == EMBI_NODE_ELEMENT) {
+            uint64_t head = 0;
+            if (embi_hashmap_len(&c->unrec) > 0 && embi_hashmap_get(&c->unrec, (uint64_t)(uintptr_t)n, &head)) {
+                /* a part of it is not recorded (it was in a group that folded, say): the context around it, which holds all of
+                 * its items */
+                if (!enclosing_ctx_damage(c, scale, (const embi_element *)n)) {
+                    return false;
+                }
+                head = 0;
+            } else if (!embi_hashmap_get(&c->emap, (uint64_t)(uintptr_t)n, &head) || head == 0) {
+                embi_rectf bx;
+                if (embi_layout_border_box(e, (const embi_element *)n, &bx) &&
+                    !enclosing_ctx_damage(c, scale, (const embi_element *)n)) {
+                    return false;
+                }
+                head = 0;
+            }
+            for (uint32_t i = (uint32_t)head; i != 0; i = c->prec.data[i - 1].next) {
+                const embi_prec *r = &c->prec.data[i - 1];
+                for (uint32_t k = r->first; k < r->first + r->count && k < m->items.len; k++) {
+                    const embi_ditem *it = &m->items.data[k];
+                    float b[4];
+                    if (it->kind == EMBI_DI_LAYER_BEGIN || it->kind == EMBI_DI_LAYER_END ||
+                        !embi_layer_item_bounds_pad(m, it, true, it->kind == EMBI_DI_TEXT ? pad + 0.25f * it->rect[3] : pad, b)) {
+                        continue;
+                    }
+                    if (!any) {
+                        memcpy(u, b, sizeof b);
+                        any = true;
+                    } else {
+                        u[0] = fminf(u[0], b[0]);
+                        u[1] = fminf(u[1], b[1]);
+                        u[2] = fmaxf(u[2], b[2]);
+                        u[3] = fmaxf(u[3], b[3]);
+                    }
+                }
+            }
+        }
+        /* the next node of the subtree, in tree order */
+        if (subtree && n->first_child != nullptr) {
+            n = n->first_child;
+            continue;
+        }
+        while (n != top && n->next == nullptr) {
+            n = n->parent;
+        }
+        n = n == top ? nullptr : n->next;
+    }
+    if (any) {
+        rect4 b;
+        memcpy(b.r, u, sizeof u);
+        embi_vec_push(&c->pdmg, b);
+    }
+    return true;
+}
+
+/* Pushes onto c->pdmg the bounds of the nearest context that holds what el paints (all of its subtree when el is a context),
+ * once per context (c->dmg_ctx), unless it is the root context. True when it did or had: those bounds hold what the records of
+ * el and its subtree paint. A diff of two lists pairs the contexts whose content changed by their position between those that
+ * did not, and compares a pair item by item: when a context came or went, a context that changed may be paired with another
+ * and be damaged whole, so the damage has them whole. For an element whose context came or went, this is the context around
+ * it in the list where it has none. The root context is first in both lists, and is always paired with itself: what changed
+ * in it is the records' (records_damage). */
+static bool ctx_whole_damage(embi_paint_cache *c, float scale, const embi_element *el)
+{
+    for (const embi_node *n = &el->base; n != nullptr; n = n->parent) {
+        const embi_box *b = n->type == EMBI_NODE_ELEMENT ? (const embi_box *)((const embi_element *)n)->box : nullptr;
+        if (b == nullptr || embi_box_is_text(b) || b->el != (const embi_element *)n || b->frag == nullptr) {
+            continue; /* no box of its own (display: contents, an anonymous wrapper): its parent's */
+        }
+        const embi_frag *f = b->frag;
+        while (f != nullptr && f->kind == EMBI_FK_BOX && f->inl != 0) {
+            f = f->parent; /* the pieces of an inline box: from the block around their lines */
+        }
+        for (; f != nullptr; f = f->parent) {
+            uint64_t k = 0;
+            if (embi_hashmap_get(&c->ctxmap, (uint64_t)(uintptr_t)f, &k)) {
+                if (k == 0) {
+                    return false;
+                }
+                rect4 r;
+                if (embi_hashmap_put(&c->dmg_ctx, k, 1) && ctx_bounds(c, scale, (uint32_t)k, r.r)) {
+                    embi_vec_push(&c->pdmg, r);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+/* restack_build: records the contexts of the list before (pass 0), or checks those of the list after against them (pass 1):
+ * true when the contexts that are in both lists keep their order, and the contexts that came or went are those of the
+ * elements that restacked. Then the diff of the lists keeps the contexts that did not change where they are, and pairs the
+ * others among themselves. */
+static bool restack_order(embi_paint_cache *c, int pass)
+{
+    const uint64_t of_stk = (uint64_t)1 << 32;
+    uint64_t n_stk = 0, common = 0, common_stk = 0, last = 0;
+    if (pass == 0) {
+        embi_hashmap_clear(&c->rs_pos);
+    }
+    for (uint32_t k = 0; k < c->rec.len; k++) {
+        const embi_frag *f = c->rec.data[k].f;
+        const embi_element *el = f != nullptr ? embi_pb_frag_element(f) : nullptr;
+        uint64_t one = 0;
+        const bool stk = el != nullptr && embi_hashmap_get(&c->rs_stk, (uint64_t)(uintptr_t)el, &one);
+        if (f == nullptr) {
+            return false;
+        }
+        if (pass == 0) {
+            (void)embi_hashmap_put(&c->rs_pos, (uint64_t)(uintptr_t)f, ((uint64_t)k + 1u) | (stk ? of_stk : 0u));
+            continue;
+        }
+        uint64_t v = 0;
+        if (embi_hashmap_get(&c->rs_pos, (uint64_t)(uintptr_t)f, &v)) {
+            const uint64_t at = v & (of_stk - 1u);
+            if (at <= last) {
+                return false; /* it moved against another that is in both */
+            }
+            last = at;
+            common++;
+            common_stk += (v & of_stk) != 0 ? 1u : 0u;
+        } else if (!stk) {
+            return false; /* it came, and is not one of the restacked elements' */
+        }
+    }
+    if (pass == 0) {
+        return true;
+    }
+    /* those that went: the restacked elements' only */
+    embi_hashmap_iter it = embi_hashmap_iter_begin(&c->rs_pos);
+    uint64_t key = 0, v = 0, n0 = 0;
+    while (embi_hashmap_iter_next(&it, &key, &v)) {
+        n0++;
+        n_stk += (v & of_stk) != 0 ? 1u : 0u;
+    }
+    return n0 - common == n_stk - common_stk;
+}
+
+/* Stacking contexts came or went in place (an element starts or stops being one, nothing else about the layout changed): the
+ * list is built again, and the damage is what the elements that changed painted before and paint now, the subtrees of those
+ * whose contexts changed, and the contexts around them whole (ctx_whole_damage). The rest of the list paints what it painted:
+ * a context that comes or goes changes the order of its subtree's items against the others, which shows only where it
+ * paints. When a context moved against the others (a z-index passed another), or a part of the damage is not known, the
+ * damage is left to the caller (c->dmg_unknown), which compares the lists. False when that is known before the build: the
+ * caller builds the list. */
+static bool restack_build(embi_paint_cache *c, const embi_layout_engine *e, const embi_document *doc, const embi_paint_cfg *cfg,
+                          uint64_t serial, embi_element *const *els, uint32_t nels, embi_element *const *stk, uint32_t nstk)
+{
+    if (c->touch != 0 || !master_ok(c)) {
+        WHY(c, EMBI_PW_MASTER);
+        return false;
+    }
+    const float scale = cfg != nullptr && cfg->scale > 0.0f ? cfg->scale : 1.0f;
+    embi_vec_clear(&c->pdmg);
+    embi_hashmap_clear(&c->rs_stk);
+    for (uint32_t i = 0; i < nstk; i++) {
+        (void)embi_hashmap_put(&c->rs_stk, (uint64_t)(uintptr_t)stk[i], 1);
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        index_build(c);
+        embi_hashmap_clear(&c->ctxmap);
+        for (uint32_t k = 0; k < c->rec.len; k++) {
+            (void)embi_hashmap_put(&c->ctxmap, (uint64_t)(uintptr_t)c->rec.data[k].f, k);
+        }
+        const bool order = restack_order(c, pass);
+        if (!order) {
+            WHY(c, EMBI_PW_EDIT);
+        }
+        bool known = order;
+        embi_hashmap_clear(&c->dmg_ctx);
+        for (uint32_t i = 0; i < nels && known; i++) {
+            known = ctx_whole_damage(c, scale, els[i]) || records_damage(c, e, scale, els[i], false);
+        }
+        for (uint32_t i = 0; i < nstk && known; i++) {
+            known = ctx_whole_damage(c, scale, stk[i]) || records_damage(c, e, scale, stk[i], true);
+        }
+        if (!known) {
+            if (order) {
+                WHY(c, EMBI_PW_UNREC);
+            }
+            if (pass == 0) {
+                return false; /* the caller builds the list, and compares it */
+            }
+            c->dmg_unknown = true; /* the list is built: its damage is the diff's */
+        }
+        if (pass == 0 && !full_build(c, e, doc, cfg, serial)) {
+            return false;
+        }
+    }
+    c->whole = true;
+    return true;
+}
+
 void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_engine *e, const embi_document *doc,
                               const embi_paint_cfg *cfg, bool allow)
 {
@@ -2417,9 +2734,16 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
     c->last_patch = false;
     c->last_patch_items = 0;
     c->whole = false;
-    if (allow && lay_ok && c->valid && c->doc == doc && c->serial == serial && cfg_same(c, cfg) &&
-        c->run_epoch == embi_layout_run_epoch((embi_layout_engine *)(uintptr_t)e, doc)) {
+    c->dmg_unknown = false;
+    const bool same = c->valid && c->doc == doc && c->serial == serial && cfg_same(c, cfg) &&
+                      c->run_epoch == embi_layout_run_epoch((embi_layout_engine *)(uintptr_t)e, doc);
+    embi_element *const *stk = nullptr;
+    uint32_t nstk = 0;
+    if (allow && lay_ok && same) {
         used = incremental(c, e, doc, cfg, els, nels);
+    } else if (allow && same && embi_layout_paint_restacked(e, doc, &els, &nels, &stk, &nstk)) {
+        WHY(c, EMBI_PW_NO_DIRTY_LIST);
+        used = restack_build(c, e, doc, cfg, serial, els, nels, stk, nstk);
     } else {
         WHY(c, !allow ? EMBI_PW_NOT_ALLOWED : (!lay_ok ? EMBI_PW_NO_DIRTY_LIST : EMBI_PW_STALE));
     }
@@ -2466,7 +2790,7 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
     c->sync_list = out;
     c->sync_gen = c->gen;
     c->sync_len = c->master.items.len;
-    if (used && chain) {
+    if (used && chain && !c->dmg_unknown) {
         /* the damage is what the call patched and rebuilt, before and after: the rest of the list is the one on screen */
         c->dmg_ok = true;
         c->dmg_prev = prev_list;

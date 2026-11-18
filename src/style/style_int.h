@@ -20,6 +20,7 @@
 #define EMBI_STYLE_CACHE_SLOTS 512u
 #define EMBI_MCACHE_SLOTS 64u /* the matched-declarations cache */
 #define EMBI_MCACHE_MAXC 16u  /* most candidates of an element it holds */
+#define EMBI_SHARE_UENTS 4u   /* most position-dependent entries a sharing cache slot checks again */
 
 /* Origins, as cascade ranks (see embi_cand.oset). */
 enum {
@@ -39,6 +40,7 @@ typedef struct embi_layout {
     uint16_t gid[EMBI_PROP_COUNT];   /* group of a stored property, EMBI_STYLE_NO_GROUP otherwise */
     uint16_t slot[EMBI_PROP_COUNT];  /* slot of a stored property inside its group */
     bool inherited[EMBI_STYLE_MAX_GROUPS];
+    uint64_t inherited_mask;         /* bit g: group g is inherited */
     uint16_t n[EMBI_STYLE_MAX_GROUPS];
     uint16_t *props[EMBI_STYLE_MAX_GROUPS]; /* prop ids of each group, in slot order */
 } embi_layout;
@@ -98,6 +100,7 @@ typedef struct embi_sentry {
     uint16_t layer;      /* layer key for normal declarations */
     uint8_t origin;      /* EMBI_ORIGIN_* */
     bool unsafe;         /* a candidate that depends on position or state: no style sharing */
+    bool state;          /* the selector reads a user-action state of another element (embi_style_sel_anc_state) */
 } embi_sentry;
 
 /* @property registration. */
@@ -114,7 +117,8 @@ typedef struct embi_sreg {
 typedef struct embi_sset {
     embi_sentry *e;
     uint32_t n, cap;
-    embi_sel_index index;
+    embi_sel_index index;  /* the entries whose subject is the element itself */
+    embi_sel_index pindex; /* the entries whose subject is a pseudo-element: an element's own gather never visits them */
     uint32_t pe_mask;    /* bit (1 << pseudo) for each pseudo-element that some rule uses */
     embi_sreg *regs;
     uint32_t nregs, capregs;
@@ -153,6 +157,7 @@ struct embi_style {
     uint32_t flags; /* EMBI_STYLEF_*: a part of the interned identity (two styles with other flags are two objects) */
     uint64_t vrefs; /* with EMBI_STYLEF_CUSTOM_PASS: a bloom (embi_style_vbit) of the custom properties its var()s read; a
                      * part of the identity too */
+    uint64_t ihash; /* a hash of what every child's cascade reads of it: the inherited groups and the custom map */
     const embi_style_group *groups[];
 };
 
@@ -209,6 +214,7 @@ typedef struct embi_sctx {
     uint32_t sflags;                /* EMBI_STYLEF_* of the style being built */
     bool inh_reset;                 /* the cascade took a non-inherited property from the parent (EMBI_STYLEF_INHERIT_RESET) */
     uint64_t vrefs;                 /* the custom properties var() looked up for it (embi_style_vbit) */
+    uint64_t pread;                 /* the groups of the parent whose values the cascade read (embi_style_parent_value) */
     double root_px;                 /* computed font size of the root element */
     bool is_root;
     uint32_t gen;
@@ -224,6 +230,13 @@ typedef struct embi_sctx {
     embi_cust_win *cw;
     uint32_t ncw, capcw;
     bool unsafe;
+    bool stateful;                  /* the gather looked at a rule that reads another element's user-action state (embi_sentry.state) */
+    /* the position-dependent entries the element's own gather looked at (embi_sentry.unsafe) and whether each matched; uover: more
+     * than EMBI_SHARE_UENTS, or one looked at by a pseudo-element's gather */
+    const embi_sentry *uent[EMBI_SHARE_UENTS];
+    bool umatch[EMBI_SHARE_UENTS];
+    uint32_t nuent;
+    bool uover;
     embi_element *el;               /* the element (the originating one for a pseudo-element), for attr() */
     bool dark;                      /* used color scheme of the element (light-dark) */
     uint16_t wm;                    /* writing-mode keyword of the element */
@@ -233,14 +246,20 @@ typedef struct embi_sctx {
 } embi_sctx;
 
 /* The matched-declarations cache: the style a cascade gave an element, found again by the declarations that matched it (in cascade
- * order, with what orders them), the parent style and the tag, which decide everything the cascade reads (an element whose
- * values read its attributes or its place among its siblings is not stored). The slot holds a reference on the style and on the
- * parent style, so that neither address is used by another style while the slot stands. */
+ * order, with what orders them), what the cascade read of the parent style and the tag, which decide everything the cascade reads
+ * (an element whose values read its attributes or its place among its siblings is not stored). What it read of the parent is
+ * the parent's inherited groups and custom map, which every cascade reads (finish_groups shares them), and the other groups in
+ * pmask (embi_style_parent_value: `inherit` of a property that does not inherit, the parent's display): a parent that is
+ * another style with the same of those gives the same result (embi_style_parent_equiv). The slot holds a reference on the style
+ * and on the parent style, so that neither address is used by another style while the slot stands. */
 typedef struct embi_mcache_slot {
     const embi_style *s;
     const embi_style *parent;
+    uint64_t pmask;
     uint64_t hash;
     uint64_t tag;
+    uint8_t pe;   /* the pseudo-element the cascade was for (EMBI_PE_NONE: the element) */
+    bool vread;   /* the cascade's values read custom properties (var()) */
     double root_px;
     uint32_t n;
     embi_cand c[EMBI_MCACHE_MAXC];
@@ -299,6 +318,7 @@ typedef struct embi_docstate {
     embi_hashmap pseudo;  /* (element << 4 | pseudo) -> embi_style* (or nullptr: not generated) */
     embi_hashmap pmatch;  /* element -> its pseudo-elements (1 << pe) that a custom property change alone could change, as
                             of its last cascade: the generated ones, and those whose values read var() (none: absent) */
+    uint32_t pe_seen;     /* the pseudo-elements (1 << pe) a style was ever computed for: the only ones pseudo can hold */
     /* ---- W6b (inval.c, inval_walk.c): incremental restyle and change tracking ---- */
     bool full;                  /* the next resolve restyles every element */
     bool track;                 /* a layout engine consumes the change set (embi_style_track) */
@@ -332,10 +352,28 @@ typedef struct embi_rcache_rec {
     uint32_t nd;
 } embi_rcache_rec;
 
-/* One entry of the style sharing cache. The entry holds one reference on its style. */
+/* One entry of the style sharing cache. The entry holds one reference on its style and one on the parent style it was
+ * computed under; another parent is the same input when embi_style_parent_equiv says so for pmask (the groups the cascade read
+ * beyond the inherited ones). The key does not hold the user-action states of the ancestors: a slot whose gather looked at a
+ * rule that reads one is taken only while no element is in one. */
 typedef struct embi_share_slot {
     uint64_t key;
     const embi_style *s;
+    const embi_style *parent;
+    uint64_t pmask;
+    bool stateful; /* the gather looked at a rule that reads another element's user-action state: the slot is the same input
+                    * only while no element is in one */
+    /* the position-dependent entries the gather looked at, with their outcomes: a hit needs the same outcomes */
+    uint32_t nuent;
+    const embi_sentry *uent[EMBI_SHARE_UENTS];
+    bool umatch[EMBI_SHARE_UENTS];
+    /* The pseudo-elements of the element that stored the slot (resolve.c generate_pseudos): pel, styled earlier in the pass, got
+     * the final style pfinal (a reference) and generated the pseudo-elements in pgen (plive: its ds->pmatch bits); pok: they
+     * depended on nothing beyond what the key holds and pfinal. */
+    const embi_element *pel;
+    const embi_style *pfinal;
+    uint32_t pgen, plive;
+    bool pok;
 } embi_share_slot;
 
 /* ------------------------------------------------------------------ engine */
@@ -384,6 +422,7 @@ struct embi_style_engine {
     embi_share_slot cache[EMBI_STYLE_CACHE_SLOTS];
     embi_mcache_slot mcache[EMBI_MCACHE_SLOTS];
     uint64_t mcache_hits, mcache_misses;
+    uint64_t pseudo_shared;       /* elements whose pseudo-element styles came from a sharing-cache slot */
     embi_css_sheet **font_sheets; /* sheets whose @font-face rules are registered */
     uint32_t nfont_sheets, capfont_sheets;
     embi_hashmap face_done;       /* @font-face rules (by address) whose face is registered or failed for good */
@@ -476,6 +515,8 @@ void embi_style_register_fonts(embi_style_engine *e, embi_css_sheet *const *shee
 bool embi_style_sel_unsafe(const embi_sel_complex *c);
 /* Whether the selector reads a user-action state (:hover, :active, :focus, :focus-visible, :focus-within). */
 bool embi_style_sel_state(const embi_sel_complex *c);
+/* ... of an element other than its subject (an ancestor's, or any inside :is(), :where(), :not() or :has()). */
+bool embi_style_sel_anc_state(const embi_sel_complex *c);
 /* Preparses a declaration list into the engine arena. */
 const embi_pdecl *embi_style_preparse(embi_style_engine *e, const embi_css_decl *decls, uint32_t n,
                                       uint32_t *count);
@@ -517,6 +558,12 @@ bool embi_style_scheme_dark(const embi_sctx *sc, const embi_value *scheme);
 const embi_value *embi_style_finalize_value(embi_sctx *sc, uint16_t p, const embi_value *v);
 
 /* ------------------------------------------------------------------ resolve.c */
+
+/* Drops every slot of the sharing (identity) cache. */
+void embi_style_share_clear(embi_style_engine *e);
+/* Whether a cascade that read the groups in pmask of parent a, besides its inherited groups and custom map, reads the same of
+ * parent b. */
+bool embi_style_parent_equiv(const embi_style *a, const embi_style *b, uint64_t pmask);
 
 void embi_style_sc_setup(embi_style_engine *e, const embi_docstate *ds, const embi_style *parent, bool is_root);
 void embi_style_gather_all(embi_style_engine *e, embi_sctx *sc, embi_element *el, embi_sel_pseudo pe, const embi_bloom *anc);

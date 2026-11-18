@@ -306,6 +306,10 @@ typedef struct embi_lay_doc {
     EMBI_VEC(embi_element *) pdirty; /* elements whose paint changed since the paint module last looked (paint-only updates) */
     EMBI_VEC(uint8_t) pdirty_colors; /* parallel to pdirty: 1 when only the colors the element paints itself changed, 3 when only its color did */
     bool pover;          /* ... or too many: repaint everything */
+    /* with pover: the elements whose stacking flags changed in place, when that and the paint changes of pdirty are all that
+     * changed since the paint module last looked (pstack_ok) */
+    EMBI_VEC(embi_element *) pstack;
+    bool pstack_ok;
     uint64_t fserial;    /* counts the layouts that rebuilt the fragments (the paint module's cache is valid for one) */
     uint64_t run_epoch;  /* a new value (embi_lay_next_run_epoch) when the state is made and whenever shaped runs that a display
                           * list may name are freed (embi_lay_tcache_sweep): a list built at another epoch names freed runs */

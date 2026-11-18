@@ -1011,4 +1011,225 @@ EMB_TEST(a_clip_inside_an_animated_context_moves_with_it_and_a_scroll_container_
     }
 }
 
+/* A list whose rows all toggle a class that starts transitions of their opacity, transform and background (a to-do list
+ * that marks every item done). The restyle that starts them computes one overlay for the rows that start the same values
+ * and builds the transition specs once for the rows that declare the same ones; the children, with no transition, keep
+ * their base styles. One row declares another duration: its specs and its values are its own. Every frame equals a full
+ * build, the engine's verification (which computes each style without the sharing caches) is on, and the computed styles
+ * the script reads mid-run are the animated ones. */
+static const char *k_list =
+    "<style>body{margin:0} ul{margin:0;padding:0;list-style:none} li{height:16px;background-color:rgb(0,0,0);"
+    "transition:opacity .5s linear,transform .5s linear,background-color .5s linear}"
+    "li.done{opacity:.5;transform:translateX(10px);background-color:rgb(200,0,0)} li span{color:rgb(0,0,0)}</style>"
+    "<ul id=l><li><span>a</span><span>b</span></li><li><span>a</span><span>b</span></li><li><span>a</span><span>b</span></li>"
+    "<li><span>a</span><span>b</span></li><li><span>a</span><span>b</span></li><li><span>a</span><span>b</span></li>"
+    "<li><span>a</span><span>b</span></li><li><span>a</span><span>b</span></li>"
+    "<li id=slow style='transition-duration:1s'><span>a</span><span>b</span></li><li id=last><span>a</span><span>b</span></li>"
+    "</ul>";
+
+static void toggle_rows(sim *s)
+{
+    (void)rig_js(&s->r, "for (const li of document.querySelectorAll('li')) li.classList.toggle('done'); true");
+}
+
+static double row_opacity(sim *s, const char *id)
+{
+    char js[160];
+    SDL_snprintf(js, sizeof js, "parseFloat(getComputedStyle(document.getElementById('%s')).opacity)", id);
+    return num_of(s, js);
+}
+
+EMB_TEST(rows_that_start_the_same_transitions_share_the_work_and_stay_exact)
+{
+    sim s;
+    sim_open(&s, k_list);
+    embi_animator_counts c0, c1;
+    embi_animator_get_counts(anim_of(&s), &c0);
+    toggle_rows(&s);
+    sim_frame(&s, 16); /* the restyle that starts the transitions */
+    EMB_CHECK(equals_full_build(&s));
+    embi_animator_get_counts(anim_of(&s), &c1);
+    /* 10 rows: the first of the eight alike before the slow one makes the overlay, the next seven take it (the slow row
+     * starts its own values only once time has passed, and the last row follows the slow one) */
+    EMB_CHECK(c1.overlay_reused - c0.overlay_reused >= 7);
+    /* the specs: built for the first row, again for the slow one and the row after it */
+    EMB_CHECK(c1.specs_reused - c0.specs_reused >= 7);
+    EMB_CHECK(c1.plain - c0.plain >= 20); /* the 20 spans */
+    /* the style of each row is the overlay of its own base */
+    (void)rig_js(&s.r, "getComputedStyle(document.getElementById('slow')).transitionDuration");
+    EMB_CHECK(strcmp(s.r.res, "1s, 1s, 1s") == 0 || strcmp(s.r.res, "1s") == 0);
+    (void)rig_js(&s.r, "getComputedStyle(document.getElementById('last')).transitionDuration");
+    EMB_CHECK(strcmp(s.r.res, "0.5s, 0.5s, 0.5s") == 0);
+    for (int i = 0; i < 8; i++) {
+        sim_frame(&s, 31);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    /* about a quarter of a second in: the rows are half way, the slow one a quarter of the way */
+    const double fast = row_opacity(&s, "last"), slow = row_opacity(&s, "slow");
+    EMB_CHECK(fast > 0.65 && fast < 0.85);
+    EMB_CHECK(slow > 0.82 && slow < 0.95);
+    double c[3];
+    EMB_REQUIRE(rgb_of(&s, "last", "backgroundColor", c));
+    EMB_CHECK(c[0] > 60.0 && c[0] < 140.0);
+    /* back again mid-run: the restyle reverses every row from where it is, and the rows alike share again */
+    embi_animator_get_counts(anim_of(&s), &c0);
+    toggle_rows(&s);
+    sim_frame(&s, 16);
+    EMB_CHECK(equals_full_build(&s));
+    embi_animator_get_counts(anim_of(&s), &c1);
+    EMB_CHECK(c1.overlay_reused - c0.overlay_reused >= 7);
+    const double back = row_opacity(&s, "last"), back_slow = row_opacity(&s, "slow");
+    EMB_CHECK(back > 0.6 && back < 0.85);
+    EMB_CHECK(back_slow > 0.8 && back_slow < 0.95);
+    for (int i = 0; i < 40; i++) {
+        sim_frame(&s, 31);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    EMB_CHECK(fabs(row_opacity(&s, "last") - 1.0) < 1e-6);
+    EMB_CHECK(fabs(row_opacity(&s, "slow") - 1.0) < 1e-6);
+    sim_close(&s);
+}
+
+/* The x of the translation of element id's computed transform (a translateX() text), or 0 for none. */
+static double translate_x(sim *s, const char *id)
+{
+    char js[256];
+    SDL_snprintf(js, sizeof js,
+                 "(function(){const t=getComputedStyle(document.getElementById('%s')).transform;"
+                 "return t==='none'?0:parseFloat(t.replace(/^[^0-9.-]+/, ''));})()",
+                 id);
+    return num_of(s, js);
+}
+
+static void toggle_ids(sim *s, const char *ids)
+{
+    char js[256];
+    SDL_snprintf(js, sizeof js, "for (const id of '%s'.split(' ')) document.getElementById(id).classList.toggle('done'); true", ids);
+    (void)rig_js(&s->r, js);
+}
+
+/* Rows with the same base style whose transitions started at different times: a restyle of every row (here the reversal)
+ * samples different values for them, which differ only in a transform; each row gets its own, and the rows that started
+ * together share one. */
+EMB_TEST(rows_with_the_same_base_and_other_sampled_values_keep_their_own_overlays)
+{
+    sim s;
+    sim_open(&s,
+             "<style>body{margin:0} ul{margin:0;padding:0} li{height:16px;transition:transform .4s linear}"
+             " li.done{transform:translateX(40px)}</style><ul><li id=a>a</li><li id=b>b</li><li id=c>c</li><li id=d>d</li></ul>");
+    toggle_ids(&s, "a b");
+    sim_frame(&s, 16);
+    for (int i = 0; i < 4; i++) {
+        sim_frame(&s, 25);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    toggle_ids(&s, "c d");
+    sim_frame(&s, 16);
+    for (int i = 0; i < 4; i++) {
+        sim_frame(&s, 25);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    embi_animator_counts c0, c1;
+    embi_animator_get_counts(anim_of(&s), &c0);
+    toggle_ids(&s, "a b c d"); /* every row reverses from where it is */
+    sim_frame(&s, 16);
+    EMB_CHECK(equals_full_build(&s));
+    embi_animator_get_counts(anim_of(&s), &c1);
+    EMB_CHECK(c1.overlay_reused - c0.overlay_reused >= 2); /* b takes a's overlay, d takes c's */
+    const double xa = translate_x(&s, "a"), xb = translate_x(&s, "b"), xc = translate_x(&s, "c"), xd = translate_x(&s, "d");
+    EMB_CHECK(fabs(xa - xb) < 1e-3 && fabs(xc - xd) < 1e-3);
+    EMB_CHECK(xa > xc + 5.0);
+    EMB_CHECK(xc > 1.0);
+    for (int i = 0; i < 30; i++) {
+        sim_frame(&s, 25);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    EMB_CHECK(fabs(translate_x(&s, "a")) < 1e-6 && fabs(translate_x(&s, "d")) < 1e-6);
+    sim_close(&s);
+}
+
+/* Two rows alike whose styles come from one sharing slot, one of them in a color transition: its ::before inherits the animated
+ * color, and the other row's ::before is its own (the slot's pseudo-elements were made for another final style). */
+EMB_TEST(a_row_that_shares_the_style_of_an_animated_row_has_its_own_pseudo_elements)
+{
+    sim s;
+    sim_open(&s,
+             "<style>body{margin:0} ul{margin:0;padding:0} li{height:16px;color:rgb(0,0,0);transition:color .4s linear}"
+             " li.on{color:rgb(200,0,0)} li::before{content:'x'} ul.x li{padding-left:1px}</style>"
+             "<ul id=u><li>a</li><li>b</li></ul>");
+    /* the second row turns red and ends its transition */
+    (void)rig_js(&s.r, "document.querySelectorAll('li')[1].classList.add('on'); true");
+    sim_frame(&s, 16);
+    for (int i = 0; i < 24; i++) {
+        sim_frame(&s, 25);
+    }
+    /* the first row starts the same transition, and a change of the list restyles both rows in the same pass */
+    (void)rig_js(&s.r, "document.querySelectorAll('li')[0].classList.add('on'); document.getElementById('u').className='x'; true");
+    sim_frame(&s, 16);
+    EMB_CHECK(equals_full_build(&s));
+    (void)rig_js(&s.r, "getComputedStyle(document.querySelectorAll('li')[1], '::before').color");
+    EMB_CHECK(strcmp(s.r.res, "rgb(200, 0, 0)") == 0);
+    (void)rig_js(&s.r, "getComputedStyle(document.querySelectorAll('li')[0], '::before').color");
+    EMB_CHECK(strcmp(s.r.res, "rgb(200, 0, 0)") != 0);
+    for (int i = 0; i < 24; i++) {
+        sim_frame(&s, 25);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    sim_close(&s);
+}
+
+/* Two rows whose transforms moved along other axes go back to the same base at once: the sampled values differ only in the
+ * transform function, and each row keeps its own. */
+EMB_TEST(rows_that_differ_only_in_the_transform_function_keep_their_own_overlays)
+{
+    sim s;
+    sim_open(&s,
+             "<style>body{margin:0} ul{margin:0;padding:0} li{height:16px;transition:transform .4s linear}"
+             " li.x{transform:translateX(20px)} li.y{transform:translateY(20px)}</style>"
+             "<ul><li id=a>a</li><li id=b>b</li></ul>");
+    (void)rig_js(&s.r, "document.getElementById('a').className='x'; document.getElementById('b').className='y'; true");
+    sim_frame(&s, 16);
+    for (int i = 0; i < 4; i++) {
+        sim_frame(&s, 25);
+    }
+    (void)rig_js(&s.r, "document.getElementById('a').className=''; document.getElementById('b').className=''; true");
+    sim_frame(&s, 16);
+    EMB_CHECK(equals_full_build(&s));
+    (void)rig_js(&s.r, "getComputedStyle(document.getElementById('a')).transform");
+    EMB_CHECK(SDL_strstr(s.r.res, "translateX") != nullptr);
+    (void)rig_js(&s.r, "getComputedStyle(document.getElementById('b')).transform");
+    EMB_CHECK(SDL_strstr(s.r.res, "translateY") != nullptr);
+    for (int i = 0; i < 20; i++) {
+        sim_frame(&s, 25);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    sim_close(&s);
+}
+
+/* Rows alike but for their direction transition a logical property: the specs of a right-to-left row map it to another
+ * physical side, so the specs built for the row before are not its own. */
+EMB_TEST(rows_of_another_direction_build_their_own_transition_specs)
+{
+    sim s;
+    sim_open(&s,
+             "<style>body{margin:0} ul{margin:0;padding:0} li{height:16px;transition:margin-inline-start .4s linear}"
+             " li.on{margin-inline-start:40px}</style>"
+             "<ul><li id=a>a</li><li id=b dir=rtl>b</li></ul>");
+    (void)rig_js(&s.r, "for (const li of document.querySelectorAll('li')) li.className='on'; true");
+    sim_frame(&s, 16);
+    for (int i = 0; i < 4; i++) {
+        sim_frame(&s, 25);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    const double ml = num_of(&s, "parseFloat(getComputedStyle(document.getElementById('a')).marginLeft)");
+    const double mr = num_of(&s, "parseFloat(getComputedStyle(document.getElementById('b')).marginRight)");
+    EMB_CHECK(ml > 5.0 && ml < 35.0);
+    EMB_CHECK(mr > 5.0 && mr < 35.0);
+    for (int i = 0; i < 20; i++) {
+        sim_frame(&s, 25);
+        EMB_CHECK(equals_full_build(&s));
+    }
+    sim_close(&s);
+}
+
 EMB_TEST_MAIN()

@@ -80,6 +80,9 @@ void embi_style_sc_setup(embi_style_engine *e, const embi_docstate *ds, const em
     sc->ncands = 0;
     sc->ncw = 0;
     sc->unsafe = false;
+    sc->stateful = false;
+    sc->nuent = 0;
+    sc->uover = false;
     sc->sflags = 0;
     sc->vrefs = 0;
     sc->custom_passthrough = false;
@@ -118,16 +121,20 @@ void embi_style_mark_dirty(embi_style_engine *e, embi_document *doc)
     }
 }
 
+/* True when no element is in a user-action state: every rule that reads one reads it as false. */
+static bool states_idle(embi_style_engine *e)
+{
+    return e->hooks.state == nullptr || (e->state_idle != nullptr && e->state_idle(e->hooks.user));
+}
+
 /* Whether the element answers a user-action state (hover, active, focus, focus-visible, focus-within) through the selector
  * state hook: it is hovered, pressed or focused, or contains one of those. The sharing key does not carry the state, so such
- * an element is neither looked up in the sharing cache nor stored in it. Siblings share a key only under one parent, so
- * they see the same ancestors' states and the cache stays sound for everything else (W5d2). */
-static bool state_relevant(embi_style_engine *e, embi_element *el)
+ * an element is neither looked up in the sharing cache nor stored in it. The states of its ancestors are not in the key
+ * either: a slot whose gather looked at a rule that reads another element's state (embi_share_slot.stateful) is only taken
+ * while no element is in one (states_idle). */
+static bool state_relevant(embi_style_engine *e, embi_element *el, bool idle)
 {
-    if (e->hooks.state == nullptr) {
-        return false;
-    }
-    if (e->state_idle != nullptr && e->state_idle(e->hooks.user)) {
+    if (idle) {
         return false;
     }
     return e->hooks.state(e->hooks.user, el, EMBI_PC_HOVER) || e->hooks.state(e->hooks.user, el, EMBI_PC_ACTIVE) ||
@@ -153,32 +160,161 @@ static void pseudo_store(embi_style_engine *e, embi_docstate *ds, embi_element *
     embi_hashmap_put(&ds->pseudo, key, (uint64_t)(uintptr_t)owned);
 }
 
+static bool cand_same(const embi_cand *a, const embi_cand *b)
+{
+    return a->d == b->d && a->oset == b->oset && a->important == b->important && a->origin == b->origin && a->layer == b->layer &&
+           a->attr == b->attr && a->order == b->order && memcmp(&a->spec, &b->spec, sizeof a->spec) == 0;
+}
+
+bool embi_style_parent_equiv(const embi_style *a, const embi_style *b, uint64_t pmask)
+{
+    if (a == b) {
+        return true;
+    }
+    if (a == nullptr || b == nullptr || a->ihash != b->ihash || a->custom != b->custom) {
+        return false;
+    }
+    for (uint64_t m = embi_layout_get()->inherited_mask | pmask; m != 0; m &= m - 1) {
+        uint32_t g = (uint32_t)__builtin_ctzll(m);
+        if (a->groups[g] != b->groups[g]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint64_t mcache_tag(const embi_element *el)
+{
+    return ((uint64_t)el->base.name << 32) ^ ((uint64_t)el->base.extra << 16) ^ el->prefix;
+}
+
+/* The key of the matched-declarations cache: the candidates in cascade order, what every cascade reads of the parent (its
+ * inherited groups and custom map) and what else the cascade of an element (or of its pseudo-element pe) reads that is not in
+ * them. */
+static uint64_t mcache_hash(const embi_sctx *sc, const embi_element *el, uint8_t pe)
+{
+    uint64_t h = embi_style_mix(0x6d63u, sc->parent->ihash);
+    h = embi_style_mix(h, el->base.name);
+    h = embi_style_mix(h, el->base.extra);
+    h = embi_style_mix(h, el->prefix);
+    h = embi_style_mix(h, pe);
+    uint64_t rb = 0;
+    memcpy(&rb, &sc->root_px, sizeof rb);
+    h = embi_style_mix(h, rb);
+    for (uint32_t i = 0; i < sc->ncands; i++) {
+        const embi_cand *c = &sc->cands[i];
+        h = embi_style_mix(h, (uint64_t)(uintptr_t)c->d);
+        h = embi_style_mix(h, c->order);
+        h = embi_style_mix(h, (uint64_t)c->oset | ((uint64_t)c->layer << 8) | ((uint64_t)c->attr << 24) | ((uint64_t)c->important << 25));
+    }
+    return h;
+}
+
+static bool mcache_match(const embi_mcache_slot *m, const embi_sctx *sc, const embi_element *el, uint8_t pe, uint64_t hash)
+{
+    if (m->s == nullptr || m->hash != hash || m->n != sc->ncands || m->root_px != sc->root_px || m->pe != pe ||
+        m->tag != mcache_tag(el)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < m->n; i++) {
+        if (!cand_same(&m->c[i], &sc->cands[i])) {
+            return false;
+        }
+    }
+    return embi_style_parent_equiv(m->parent, sc->parent, m->pmask);
+}
+
+/* Sorts the gathered candidates (at most EMBI_MCACHE_MAXC, sc->parent set) and looks them up in the matched-declarations cache.
+ * Returns the style (a new reference) or nullptr; *slot and *hash are what mcache_put takes. */
+static embi_style *mcache_find(embi_style_engine *e, embi_sctx *sc, const embi_element *el, uint8_t pe, uint32_t *slot,
+                               uint64_t *hash)
+{
+    embi_style_cands_sort(sc);
+    *hash = mcache_hash(sc, el, pe);
+    *slot = (uint32_t)(*hash & (EMBI_MCACHE_SLOTS - 1u));
+    const embi_mcache_slot *m = &e->mcache[*slot];
+    if (!mcache_match(m, sc, el, pe, *hash)) {
+        return nullptr;
+    }
+    embi_style_ref(m->s);
+    e->mcache_hits++;
+    return (embi_style *)(uintptr_t)m->s;
+}
+
+/* Stores the style the cascade of the candidates gave (sc->pread and sc->vrefs as the cascade left them). */
+static void mcache_put(embi_style_engine *e, const embi_sctx *sc, const embi_element *el, uint8_t pe, uint32_t slot, uint64_t hash,
+                       const embi_style *s)
+{
+    embi_mcache_slot *m = &e->mcache[slot];
+    if (m->s != nullptr) {
+        embi_style_unref(e, m->s);
+        embi_style_unref(e, m->parent);
+    }
+    embi_style_ref(s);
+    embi_style_ref(sc->parent);
+    m->s = s;
+    m->parent = sc->parent;
+    m->pmask = sc->pread & ~embi_layout_get()->inherited_mask;
+    m->vread = sc->vrefs != 0;
+    m->hash = hash;
+    m->root_px = sc->root_px;
+    m->tag = mcache_tag(el);
+    m->pe = pe;
+    m->n = sc->ncands;
+    memcpy(m->c, sc->cands, sizeof(embi_cand) * sc->ncands);
+    e->mcache_misses++;
+}
+
 /* The style of a generated pseudo-element of el, or nullptr when it is not generated. The bloom
  * must hold el's ancestors only. Returns an owned style. *live: a change of the custom properties alone could change the
- * result (it is generated, or rules matched and their values read var()). */
+ * result (it is generated, or rules matched and their values read var()). *shared (when not nullptr) is cleared when the result
+ * depends on more than el's identity, its ancestors' identities and its style: its place among its siblings, an attribute or
+ * the sibling index read by a value, or another element's user-action state. */
 static const embi_style *compute_pseudo(embi_style_engine *e, embi_docstate *ds, embi_element *el,
-                                        const embi_style *el_style, embi_sel_pseudo pe, bool *live)
+                                        const embi_style *el_style, embi_sel_pseudo pe, bool *live, bool *shared)
 {
     embi_style_sc_setup(e, ds, el_style, false);
     embi_sctx *sc = &e->sc;
     embi_style_gather_all(e, sc, el, pe, &e->bloom);
     *live = false;
+    if (shared != nullptr && (sc->unsafe || sc->stateful)) {
+        *shared = false;
+    }
     if (sc->ncands == 0) {
         return nullptr;
     }
-    embi_style *s = embi_style_cascade_finish(e, sc);
+    /* The matched-declarations cache: the marker of each row of a list whose rows differ only in values a marker does not read
+     * is one cascade. */
+    uint32_t mslot = 0;
+    uint64_t mh = 0;
+    bool mshare = sc->ncands <= EMBI_MCACHE_MAXC && el_style != nullptr && !ds->verifying;
+    embi_style *s = mshare ? mcache_find(e, sc, el, (uint8_t)pe, &mslot, &mh) : nullptr;
+    bool vread = s != nullptr && e->mcache[mslot].vread;
+    if (s == nullptr) {
+        sc->unsafe = false;
+        s = embi_style_cascade_finish(e, sc);
+        vread = sc->vrefs != 0;
+        if (sc->unsafe) {
+            if (shared != nullptr) {
+                *shared = false;
+            }
+        } else if (mshare) {
+            mcache_put(e, sc, el, (uint8_t)pe, mslot, mh, s);
+        }
+    }
     if (pe == EMBI_PE_BEFORE || pe == EMBI_PE_AFTER) {
         const embi_value *content = embi_style_value(s, EMBI_PROP_content);
         bool none = content == nullptr ||
                     (content->kind == EMBI_V_KEYWORD &&
                      (content->kw == EMBI_KW_none || content->kw == EMBI_KW_normal));
         if (none) {
-            *live = sc->vrefs != 0; /* content: var(--icon) may not stay none */
+            *live = vread; /* content: var(--icon) may not stay none */
             embi_style_unref(e, s);
             return nullptr;
         }
     }
     *live = true;
+    ds->pe_seen |= 1u << pe; /* a style of this pseudo-element may be stored for some element (generate_pseudos) */
     return s;
 }
 
@@ -207,30 +343,48 @@ static bool shows_scrollbars(const embi_style *style)
 
 /* custom_only: the element's restyle only took its parent's new custom properties (embi_style_enter_custom_only), so the
  * same rules match its pseudo-elements: only those generated, or not generated by values that read var() (content:
- * var(--icon) can make a ::before appear), are computed again (ds->pmatch). */
-static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_element *el,
-                             const embi_style *style, bool custom_only)
+ * var(--icon) can make a ::before appear), are computed again (ds->pmatch).
+ *
+ * Sharing. from: the sharing-cache slot el's style came from, whose element (from->pel, styled earlier in this pass) had the
+ * same identity, ancestors and inputs. When that element's final style is el's (from->pfinal) and its pseudo-elements depended
+ * on nothing else (from->pok), el's are the same styles. own: the slot el's style was stored in, which learns el's
+ * pseudo-elements for the elements after it. */
+static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_element *el, const embi_style *style, bool custom_only,
+                             const embi_share_slot *from, embi_share_slot *own)
 {
     uint64_t was = 0;
     if (custom_only && !embi_hashmap_get(&ds->pmatch, (uint64_t)(uintptr_t)el, &was)) {
         return; /* none is generated, and the custom properties cannot change that */
     }
+    if (from != nullptr && (custom_only || !from->pok || from->pfinal != style)) {
+        from = nullptr;
+    }
     uint32_t live = 0; /* (ds->pmatch) */
+    uint32_t gen_mask = 0;
+    bool shared = true;
     static const embi_sel_pseudo gen_list[] = {EMBI_PE_BEFORE,          EMBI_PE_AFTER,        EMBI_PE_MARKER,
                                                EMBI_PE_FIRST_LETTER,    EMBI_PE_FIRST_LINE,   EMBI_PE_SLIDER_TRACK,
                                                EMBI_PE_SLIDER_THUMB,    EMBI_PE_SCROLLBAR,    EMBI_PE_SCROLLBAR_THUMB,
                                                EMBI_PE_SCROLLBAR_TRACK, EMBI_PE_SCROLLBAR_CORNER};
     embi_style_ua_ensure(e);
     uint32_t any = e->ua.pe_mask | e->user.pe_mask | ds->author.pe_mask;
-    /* With no pseudo-element style stored in this pass, there is no old entry to replace. */
+    /* With no pseudo-element style stored in this pass, there is no old entry to replace; and only the pseudo-elements some style
+     * was ever computed for (ds->pe_seen) can have one. */
     bool stored = embi_hashmap_len(&ds->pseudo) > 0;
     for (uint32_t i = 0; i < sizeof gen_list / sizeof gen_list[0]; i++) {
         embi_sel_pseudo pe = gen_list[i];
         uint64_t key = ((uint64_t)(uintptr_t)el << 4) | pe;
         uint64_t old = 0;
-        bool had = stored && embi_hashmap_get(&ds->pseudo, key, &old);
+        bool had = stored && (ds->pe_seen & (1u << pe)) != 0 && embi_hashmap_get(&ds->pseudo, key, &old);
         const embi_style *ps = nullptr;
-        if ((any & (1u << pe)) != 0 && (!custom_only || (was & (1u << pe)) != 0)) {
+        if (from != nullptr) {
+            uint64_t v = 0;
+            if ((from->pgen & (1u << pe)) != 0 &&
+                embi_hashmap_get(&ds->pseudo, ((uint64_t)(uintptr_t)from->pel << 4) | pe, &v)) {
+                ps = (const embi_style *)(uintptr_t)v;
+                embi_style_ref(ps);
+            }
+        } else if ((any & (1u << pe)) != 0 && (!custom_only || (was & (1u << pe)) != 0)) {
             bool gen = true;
             if (pe == EMBI_PE_MARKER) {
                 const embi_value *disp = embi_style_value(style, EMBI_PROP_display);
@@ -246,10 +400,11 @@ static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_eleme
             }
             if (gen) {
                 bool m = false;
-                ps = compute_pseudo(e, ds, el, style, pe, &m);
+                ps = compute_pseudo(e, ds, el, style, pe, &m, &shared);
                 live |= m ? 1u << pe : 0u;
             }
         }
+        gen_mask |= ps != nullptr ? 1u << pe : 0u;
         /* W6b: a pseudo-element style that is not the same object as before is a change (boxes hold the pointer). The
          * verifying pass compares by content. */
         if (had || ps != nullptr) {
@@ -289,6 +444,10 @@ static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_eleme
             pseudo_store(e, ds, el, pe, ps);
         }
     }
+    if (from != nullptr) {
+        live = from->plive;
+        e->pseudo_shared++;
+    }
     if (!custom_only) {
         if (live != 0) {
             embi_hashmap_put(&ds->pmatch, (uint64_t)(uintptr_t)el, live);
@@ -296,68 +455,80 @@ static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_eleme
             (void)embi_hashmap_remove(&ds->pmatch, (uint64_t)(uintptr_t)el);
         }
     }
+    if (own != nullptr && own->pel == el && !custom_only) {
+        if (own->pfinal != nullptr) {
+            embi_style_unref(e, own->pfinal);
+        }
+        embi_style_ref(style);
+        own->pfinal = style;
+        own->pok = shared;
+        own->pgen = gen_mask;
+        own->plive = live;
+    }
 }
 
 /* Computes the style of one element (the bloom holds its ancestors) and stores it in the element's
  * style slot. anc is the ancestor identity chain. Returns the borrowed style (owned by the slot). */
 static const embi_style *enter_tail(embi_style_engine *e, embi_docstate *ds, embi_element *el, const embi_style *parent,
-                                    bool is_root, const embi_style *style, bool custom_only);
+                                    bool is_root, const embi_style *style, bool custom_only, const embi_share_slot *from,
+                                    embi_share_slot *own);
 
-static bool cand_same(const embi_cand *a, const embi_cand *b)
+/* Whether the position-dependent entries a sharing slot's element looked at give el the same outcomes. */
+static bool share_uents_same(embi_style_engine *e, const embi_share_slot *z, embi_element *el)
 {
-    return a->d == b->d && a->oset == b->oset && a->important == b->important && a->origin == b->origin && a->layer == b->layer &&
-           a->attr == b->attr && a->order == b->order && memcmp(&a->spec, &b->spec, sizeof a->spec) == 0;
-}
-
-/* The key of the matched-declarations cache: the candidates in cascade order, the parent and what else the cascade of an element
- * reads that is not in them. */
-static uint64_t mcache_hash(const embi_sctx *sc, const embi_element *el)
-{
-    uint64_t h = embi_style_mix(0x6d63u, (uint64_t)(uintptr_t)sc->parent);
-    h = embi_style_mix(h, el->base.name);
-    h = embi_style_mix(h, el->base.extra);
-    h = embi_style_mix(h, el->prefix);
-    uint64_t rb = 0;
-    memcpy(&rb, &sc->root_px, sizeof rb);
-    h = embi_style_mix(h, rb);
-    for (uint32_t i = 0; i < sc->ncands; i++) {
-        const embi_cand *c = &sc->cands[i];
-        h = embi_style_mix(h, (uint64_t)(uintptr_t)c->d);
-        h = embi_style_mix(h, c->order);
-        h = embi_style_mix(h, (uint64_t)c->oset | ((uint64_t)c->layer << 8) | ((uint64_t)c->attr << 24) | ((uint64_t)c->important << 25));
-    }
-    return h;
-}
-
-static bool mcache_match(const embi_mcache_slot *m, const embi_sctx *sc, const embi_element *el, uint64_t hash)
-{
-    if (m->s == nullptr || m->hash != hash || m->parent != sc->parent || m->n != sc->ncands || m->root_px != sc->root_px ||
-        m->tag != (((uint64_t)el->base.name << 32) ^ ((uint64_t)el->base.extra << 16) ^ el->prefix)) {
-        return false;
-    }
-    for (uint32_t i = 0; i < m->n; i++) {
-        if (!cand_same(&m->c[i], &sc->cands[i])) {
+    for (uint32_t i = 0; i < z->nuent; i++) {
+        if (embi_sel_match(z->uent[i]->sel, el, EMBI_PE_NONE, &e->selctx, &e->bloom) != z->umatch[i]) {
             return false;
         }
     }
     return true;
 }
 
+static void share_slot_drop(embi_style_engine *e, embi_share_slot *z)
+{
+    if (z->s != nullptr) {
+        embi_style_unref(e, z->s);
+        embi_style_unref(e, z->parent);
+    }
+    if (z->pfinal != nullptr) {
+        embi_style_unref(e, z->pfinal);
+    }
+    memset(z, 0, sizeof *z);
+}
+
+void embi_style_share_clear(embi_style_engine *e)
+{
+    for (uint32_t i = 0; i < EMBI_STYLE_CACHE_SLOTS; i++) {
+        share_slot_drop(e, &e->cache[i]);
+    }
+}
+
 const embi_style *embi_style_enter_element(embi_style_engine *e, embi_docstate *ds, embi_element *el,
                                        const embi_style *parent, bool is_root, uint64_t anc,
                                        uint64_t ident)
 {
-    uint64_t key = embi_style_mix(embi_style_mix(ident, (uint64_t)(uintptr_t)parent), anc);
+    /* The parent enters the key by what every cascade reads of it; the slot's parent and pmask decide the rest. */
+    uint64_t key = embi_style_mix(embi_style_mix(ident, parent != nullptr ? parent->ihash : 0), anc);
     uint32_t slot = (uint32_t)(key & (EMBI_STYLE_CACHE_SLOTS - 1));
     const embi_style *style = nullptr;
-    bool relevant = !is_root && state_relevant(e, el);
+    const bool idle = states_idle(e);
+    bool relevant = !is_root && state_relevant(e, el, idle);
+    /* The verifying pass (EMBER_VERIFY_INCREMENTAL) is the reference: every element gets a cascade of its own, so the sharing
+     * caches are checked along with the partial restyle. */
+    const bool fresh = ds->verifying;
+    const embi_share_slot *from = nullptr;
+    embi_share_slot *own = nullptr;
 
-    if (!is_root && !relevant && e->cache[slot].s != nullptr && e->cache[slot].key == key) {
-        style = e->cache[slot].s;
+    const embi_share_slot *hz = &e->cache[slot];
+    if (!fresh && !is_root && !relevant && hz->s != nullptr && hz->key == key &&
+        (!hz->stateful || idle) && embi_style_parent_equiv(hz->parent, parent, hz->pmask) &&
+        share_uents_same(e, hz, el)) {
+        style = hz->s;
         embi_style_ref(style);
         e->cache_hits++;
+        from = hz;
     } else {
-        if (!is_root) {
+        if (!is_root && !fresh) {
             e->cache_misses++;
         }
         embi_style_sc_setup(e, ds, parent, is_root);
@@ -365,64 +536,55 @@ const embi_style *embi_style_enter_element(embi_style_engine *e, embi_docstate *
         embi_style_gather_all(e, sc, el, EMBI_PE_NONE, &e->bloom);
         embi_style_gather_hints(e, sc, el);
         embi_style_gather_attr(e, sc, el);
-        /* Candidates that are position-dependent make the element unsafe for the identity cache above, but the declarations that
-         * matched it decide its style whatever the selectors that matched them read. */
+        /* Candidates that are position-dependent make the element unsafe for the identity cache above unless their outcomes are
+         * kept with the slot (sc->uent), but the declarations that matched it decide its style whatever the selectors that matched
+         * them read. */
         const bool gather_unsafe = sc->unsafe;
-        embi_style *owned = nullptr;
+        bool value_unsafe = false;
+        uint64_t pmask = 0; /* the groups of the parent the cascade read, beyond the inherited ones */
         uint32_t mslot = 0;
         uint64_t mh = 0;
-        bool mshare = !is_root && !relevant && sc->ncands <= EMBI_MCACHE_MAXC && sc->parent != nullptr;
-        if (mshare) {
-            embi_style_cands_sort(sc);
-            mh = mcache_hash(sc, el);
-            mslot = (uint32_t)(mh & (EMBI_MCACHE_SLOTS - 1u));
-            if (mcache_match(&e->mcache[mslot], sc, el, mh)) {
-                owned = (embi_style *)(uintptr_t)e->mcache[mslot].s;
-                embi_style_ref(owned);
-                e->mcache_hits++;
-            }
-        }
-        if (owned == nullptr) {
+        bool mshare = !fresh && !is_root && !relevant && sc->ncands <= EMBI_MCACHE_MAXC && sc->parent != nullptr;
+        embi_style *owned = mshare ? mcache_find(e, sc, el, EMBI_PE_NONE, &mslot, &mh) : nullptr;
+        if (owned != nullptr) {
+            pmask = e->mcache[mslot].pmask;
+        } else {
             sc->unsafe = false;
             owned = embi_style_cascade_finish(e, sc);
-            const bool value_unsafe = sc->unsafe;
+            pmask = sc->pread & ~embi_layout_get()->inherited_mask;
+            value_unsafe = sc->unsafe;
             sc->unsafe = gather_unsafe || value_unsafe;
             if (mshare && !value_unsafe) {
-                embi_mcache_slot *m = &e->mcache[mslot];
-                if (m->s != nullptr) {
-                    embi_style_unref(e, m->s);
-                    embi_style_unref(e, m->parent);
-                }
-                embi_style_ref(owned);
-                embi_style_ref(sc->parent);
-                m->s = owned;
-                m->parent = sc->parent;
-                m->hash = mh;
-                m->root_px = sc->root_px;
-                m->tag = ((uint64_t)el->base.name << 32) ^ ((uint64_t)el->base.extra << 16) ^ el->prefix;
-                m->n = sc->ncands;
-                memcpy(m->c, sc->cands, sizeof(embi_cand) * sc->ncands);
-                e->mcache_misses++;
+                mcache_put(e, sc, el, EMBI_PE_NONE, mslot, mh, owned);
             }
         }
         style = owned;
-        if (!sc->unsafe && !is_root && !relevant) {
-            /* The slot takes its own reference. */
-            if (e->cache[slot].s != nullptr) {
-                embi_style_unref(e, e->cache[slot].s);
-            }
+        if (!fresh && !value_unsafe && !(gather_unsafe && sc->uover) && !is_root && !relevant) {
+            /* The slot takes its own references. */
+            embi_share_slot *z = &e->cache[slot];
+            share_slot_drop(e, z);
             embi_style_ref(owned);
-            e->cache[slot].key = key;
-            e->cache[slot].s = owned;
+            embi_style_ref(parent);
+            z->key = key;
+            z->s = owned;
+            z->parent = parent;
+            z->pmask = pmask;
+            z->stateful = sc->stateful;
+            z->nuent = sc->nuent;
+            memcpy(z->uent, sc->uent, sizeof(z->uent[0]) * sc->nuent);
+            memcpy(z->umatch, sc->umatch, sizeof(z->umatch[0]) * sc->nuent);
+            z->pel = el;
+            own = z;
         }
     }
-    return enter_tail(e, ds, el, parent, is_root, style, false);
+    return enter_tail(e, ds, el, parent, is_root, style, false, from, own);
 }
 
 /* The rest of an element's restyle once its base style is known (owned): the animations, the change record, the slot and
  * the pseudo-elements. */
 static const embi_style *enter_tail(embi_style_engine *e, embi_docstate *ds, embi_element *el, const embi_style *parent,
-                                    bool is_root, const embi_style *style, bool custom_only)
+                                    bool is_root, const embi_style *style, bool custom_only, const embi_share_slot *from,
+                                    embi_share_slot *own)
 {
     ds->restyled++;
     if (embi_arena_debug_poison_on()) {
@@ -440,7 +602,7 @@ static const embi_style *enter_tail(embi_style_engine *e, embi_docstate *ds, emb
     el_set_style(e, el, style);
     ds->pseudo_changed = false;
     ds->pseudo_cls = 0;
-    generate_pseudos(e, ds, el, style, custom_only);
+    generate_pseudos(e, ds, el, style, custom_only, from, own);
     if (ds->pseudo_changed) {
         embi_style_note_pseudo(ds, el, ds->pseudo_cls);
     }
@@ -469,7 +631,7 @@ const embi_style *embi_style_enter_custom_only(embi_style_engine *e, embi_docsta
     }
     const embi_style *style = embi_style_intern_flags(e, groups, parent->custom, old->flags, old->vrefs);
     ds->restyled_custom++;
-    return enter_tail(e, ds, el, parent, false, style, true);
+    return enter_tail(e, ds, el, parent, false, style, true, nullptr, nullptr);
 }
 
 static void clear_pseudos(embi_style_engine *e, embi_docstate *ds)
@@ -745,7 +907,7 @@ static const embi_style *compute_pseudo_chain(embi_style_engine *e, embi_docstat
         embi_bloom_push(&e->bloom, chain[i - 1]);
     }
     bool live = false;
-    const embi_style *ps = compute_pseudo(e, ds, el, el->style, pe, &live);
+    const embi_style *ps = compute_pseudo(e, ds, el, el->style, pe, &live, nullptr);
     for (uint32_t i = 0; i < depth; i++) {
         embi_bloom_pop(&e->bloom, chain[i]);
     }

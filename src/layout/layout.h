@@ -260,6 +260,12 @@ bool embi_layout_paint_dirty(embi_layout_engine *e, const embi_document *doc, ui
  * the element changed (its own paint is repeated alone whatever its style gives other boxes), else 0; bit 1 is set when the only
  * property that changed is color. Valid with those els. */
 const uint8_t *embi_layout_paint_dirty_colors(embi_layout_engine *e, const embi_document *doc);
+/* When embi_layout_paint_dirty is false only because stacking contexts changed in place (an element became or stopped being
+ * one, with the fragments of the same serial): true, with the elements whose paint changed (*els) and those whose contexts
+ * came or went (*stk), valid until the next layout. The list must be built again; its damage is what those painted before
+ * and paint now (their subtrees, for *stk). */
+bool embi_layout_paint_restacked(embi_layout_engine *e, const embi_document *doc, embi_element *const **els, uint32_t *n,
+                                 embi_element *const **stk, uint32_t *nstk);
 /* The paint module has painted: forget the dirty elements. */
 void embi_layout_paint_clean(embi_layout_engine *e, const embi_document *doc);
 /* The epoch of the document's shaped runs: it changes whenever a layout freed runs that a display list may name, and a layout

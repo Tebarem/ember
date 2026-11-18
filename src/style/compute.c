@@ -49,6 +49,8 @@ const embi_value *embi_style_parent_value(const embi_sctx *sc, uint16_t p)
 {
     uint16_t g = embi_layout_get()->gid[p];
     if (sc->parent != nullptr && g != EMBI_STYLE_NO_GROUP) {
+        /* the sharing caches key on what the cascade read of the parent (sc is the engine's scratch, never a const object) */
+        ((embi_sctx *)sc)->pread |= 1ull << g;
         return sc->parent->groups[g]->vals[embi_layout_get()->slot[p]];
     }
     return embi_style_initial_value(sc, p);
