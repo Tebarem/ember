@@ -463,10 +463,10 @@ static void pdirty_full(embi_lay_doc *ld)
     embi_vec_clear(&ld->pdirty_colors);
 }
 
-static void pdirty_push(embi_lay_doc *ld, embi_element *el, bool colors)
+static void pdirty_push(embi_lay_doc *ld, embi_element *el, bool colors, bool color_only)
 {
     embi_vec_push(&ld->pdirty, el);
-    embi_vec_push(&ld->pdirty_colors, (uint8_t)(colors ? 1u : 0u));
+    embi_vec_push(&ld->pdirty_colors, (uint8_t)(colors ? (color_only ? 3u : 1u) : 0u));
 }
 
 /* True when a transform property starting or ending on B (which makes B the containing block of its absolutely and fixed
@@ -666,13 +666,13 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
             }
             restacked = true;
         } else if (ch->cls == EMBI_SCH_PAINT && !ld->pover) {
-            pdirty_push(ld, ch->el, ch->colors);
+            pdirty_push(ld, ch->el, ch->colors, ch->color_only);
         }
     }
     /* CF1: an element whose paint-only attribute changed is painted again (its boxes and fragments stay) */
     for (uint32_t i = 0; i < d.norigins && !ld->pover; i++) {
         if (d.origins[i].bits == EMBI_ORIG_PAINT) {
-            pdirty_push(ld, d.origins[i].el, false);
+            pdirty_push(ld, d.origins[i].el, false, false);
         }
     }
     if (restacked && !restack) {

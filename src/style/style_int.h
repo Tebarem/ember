@@ -18,6 +18,8 @@
 #define EMBI_STYLE_MAX_GROUPS 64u
 #define EMBI_STYLE_NO_GROUP 0xFFFFu
 #define EMBI_STYLE_CACHE_SLOTS 512u
+#define EMBI_MCACHE_SLOTS 64u /* the matched-declarations cache */
+#define EMBI_MCACHE_MAXC 16u  /* most candidates of an element it holds */
 
 /* Origins, as cascade ranks (see embi_cand.oset). */
 enum {
@@ -229,6 +231,20 @@ typedef struct embi_sctx {
     uint32_t nsets;
 } embi_sctx;
 
+/* The matched-declarations cache: the style a cascade gave an element, found again by the declarations that matched it (in cascade
+ * order, with what orders them), the parent style and the tag, which decide everything the cascade reads (an element whose
+ * values read its attributes or its place among its siblings is not stored). The slot holds a reference on the style and on the
+ * parent style, so that neither address is used by another style while the slot stands. */
+typedef struct embi_mcache_slot {
+    const embi_style *s;
+    const embi_style *parent;
+    uint64_t hash;
+    uint64_t tag;
+    double root_px;
+    uint32_t n;
+    embi_cand c[EMBI_MCACHE_MAXC];
+} embi_mcache_slot;
+
 /* ------------------------------------------------------------------ documents */
 
 /* W6b: what the selectors of a set of rules can see of a change (inval.c). names maps (kind << 32 | lowercase atom)
@@ -365,6 +381,8 @@ struct embi_style_engine {
     embi_sctx sc;
     embi_bloom bloom;
     embi_share_slot cache[EMBI_STYLE_CACHE_SLOTS];
+    embi_mcache_slot mcache[EMBI_MCACHE_SLOTS];
+    uint64_t mcache_hits, mcache_misses;
     embi_css_sheet **font_sheets; /* sheets whose @font-face rules are registered */
     uint32_t nfont_sheets, capfont_sheets;
     embi_hashmap face_done;       /* @font-face rules (by address) whose face is registered or failed for good */

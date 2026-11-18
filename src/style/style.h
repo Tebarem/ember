@@ -178,6 +178,7 @@ typedef struct embi_style_stats {
     size_t bytes;        /* interned styles, groups and custom maps (not the element slots) */
     size_t arena_bytes;  /* the engine arena: declared and canonical values, cached declarations */
     uint64_t share_hits, share_misses; /* style sharing cache lookups of non-root elements */
+    uint64_t match_hits;               /* elements that took the style of the matched-declarations cache */
 } embi_style_stats;
 void embi_style_engine_stats(const embi_style_engine *e, embi_style_stats *out);
 
@@ -221,6 +222,7 @@ typedef struct embi_style_change {
                                   * change, the boxes of the pseudo-element then take its new style) */
     bool colors;                 /* cls is EMBI_SCH_PAINT and only color, background-color, border colors or outline-color
                                   * differ: what the element paints itself changes, nothing it gives to other boxes */
+    bool color_only;             /* colors, and the only property that differs is color */
 } embi_style_change;
 
 /* DOM changes layout has to look at, per element (the parent for child and text changes). */

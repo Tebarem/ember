@@ -3,6 +3,7 @@
  * generated pseudo elements, lifetime (live counts return to the baseline), removal, deep trees,
  * user sheets and environment changes.
  */
+#include <stdio.h>
 #include "emb_test.h"
 
 #include "base/base.h"
@@ -461,6 +462,89 @@ EMB_TEST(sharing_cache_hits_for_identical_siblings_only)
         value_of(eng, (embi_element *)c, "width", text, sizeof text);
         EMB_CHECK((strcmp(text, "5px") == 0) == (idx == 2));
     }
+    embi_style_forget_document(eng, doc2);
+    embi_document_free(doc2);
+
+    /* The same declarations under parents that differ give styles that differ in what is inherited. */
+    embi_document *doc3 = parse_doc(
+        "<div class=x1><p id=a class=k>1</p><p id=b class=k>2</p></div><div class=x2><p id=c class=k>3</p></div>");
+    embi_css_sheet *sheet3 = parse_css(
+        ".x1 { color: rgb(1, 1, 1); } .x2 { color: rgb(2, 2, 2); } .k:nth-child(-n+4) { height: 5px; }");
+    embi_css_sheet *sheets3[1] = {sheet3};
+    embi_document_set_author_sheets(eng, doc3, sheets3, 1);
+    embi_style_resolve_document(eng, doc3);
+    EMB_CHECK(value_of(eng, by_id(doc3, "b"), "color", text, sizeof text));
+    EMB_CHECK(strcmp(text, "rgb(1, 1, 1)") == 0);
+    EMB_CHECK(value_of(eng, by_id(doc3, "c"), "color", text, sizeof text));
+    EMB_CHECK(strcmp(text, "rgb(2, 2, 2)") == 0);
+    embi_style_forget_document(eng, doc3);
+    embi_document_free(doc3);
+    embi_css_sheet_unref(sheet3);
+    embi_css_sheet_unref(sheet);
+    embi_css_sheet_unref(sheet2);
+    embi_style_engine_destroy(eng);
+}
+
+/* Elements the selectors tell apart by place, whose matched declarations are the same, share a style; where the declarations
+ * differ, or a value reads the place or an attribute, they do not. */
+EMB_TEST(matched_declarations_share_only_what_the_cascade_gives_alike)
+{
+    embi_style_engine *eng = embi_style_engine_create(nullptr, nullptr, nullptr);
+    EMB_REQUIRE(eng != nullptr);
+    embi_document *doc = parse_doc(
+        "<div id=w><p id=a class=\"k s\">1</p><p id=b class=\"k s\">2</p><p id=c class=\"k s\">3</p><p id=d class=k>4</p>"
+        "<p id=e class=\"k q\" data-w=\"7px\">5</p><p id=f class=\"k q\" data-w=\"9px\">6</p><p id=g class=k style=\"color: rgb(4, 5, 6)\">7</p></div>");
+    embi_css_sheet *sheet = parse_css(
+        ".k:nth-child(-n+4) { color: rgb(1, 2, 3); } .k { height: 5px; } .s { margin-left: calc(sibling-index() * 1px); } .q { width: attr(data-w type(<length>), 3px); }");
+    embi_css_sheet *sheets[1] = {sheet};
+    embi_document_set_author_sheets(eng, doc, sheets, 1);
+    embi_style_stats s0 = {0};
+    embi_style_engine_stats(eng, &s0);
+    embi_style_resolve_document(eng, doc);
+    embi_style_stats s1 = {0};
+    embi_style_engine_stats(eng, &s1);
+    char text[64];
+    static const char *const ids[] = {"a", "b", "c", "d", "e", "f", "g"};
+    for (int i = 0; i < 7; i++) {
+        EMB_CHECK(value_of(eng, by_id(doc, ids[i]), "color", text, sizeof text));
+        const bool odd = i < 4;
+        if (i == 6) {
+            EMB_CHECK(strcmp(text, "rgb(4, 5, 6)") == 0);
+        } else {
+            EMB_CHECK(odd ? strcmp(text, "rgb(1, 2, 3)") == 0 : strcmp(text, "rgb(1, 2, 3)") != 0);
+        }
+        if (i < 3) {
+            EMB_CHECK(value_of(eng, by_id(doc, ids[i]), "margin-left", text, sizeof text));
+            char want[16];
+            snprintf(want, sizeof want, "%dpx", i + 1);
+            EMB_CHECK(strcmp(text, want) == 0);
+        }
+    }
+    EMB_CHECK(value_of(eng, by_id(doc, "e"), "width", text, sizeof text));
+    EMB_CHECK(strcmp(text, "7px") == 0);
+    EMB_CHECK(value_of(eng, by_id(doc, "f"), "width", text, sizeof text));
+    EMB_CHECK(strcmp(text, "9px") == 0);
+    embi_style_forget_document(eng, doc);
+    embi_document_free(doc);
+
+    /* Where nothing reads the place or an attribute, the siblings the selectors tell apart but the cascade does not share. */
+    embi_document *doc2 = parse_doc(
+        "<div id=w><p id=a class=k>1</p><p id=b class=k>2</p><p id=c class=k>3</p><p id=d class=k>4</p><p id=e class=k>5</p></div>");
+    embi_css_sheet *sheet2 = parse_css(".k:nth-child(odd) { color: rgb(1, 2, 3); } .k:nth-child(even) { color: rgb(1, 2, 3); } .k:nth-child(5) { width: 5px; }");
+    embi_css_sheet *sheets2[1] = {sheet2};
+    embi_document_set_author_sheets(eng, doc2, sheets2, 1);
+    embi_style_stats s2 = {0};
+    embi_style_engine_stats(eng, &s2);
+    embi_style_resolve_document(eng, doc2);
+    embi_style_stats s3 = {0};
+    embi_style_engine_stats(eng, &s3);
+    EMB_CHECK(s3.match_hits - s2.match_hits >= 2);
+    EMB_CHECK(value_of(eng, by_id(doc2, "d"), "width", text, sizeof text));
+    EMB_CHECK(strcmp(text, "5px") != 0);
+    EMB_CHECK(value_of(eng, by_id(doc2, "e"), "width", text, sizeof text));
+    EMB_CHECK(strcmp(text, "5px") == 0);
+    EMB_CHECK(value_of(eng, by_id(doc2, "e"), "color", text, sizeof text));
+    EMB_CHECK(strcmp(text, "rgb(1, 2, 3)") == 0);
     embi_style_forget_document(eng, doc2);
     embi_document_free(doc2);
     embi_css_sheet_unref(sheet);
