@@ -573,6 +573,47 @@ static void emit_decorations(embi_pst *p, const embi_frag *f, const embi_box *b,
     }
 }
 
+void embi_thash_sync(embi_thash *t, const void *doc, uint64_t serial, uint64_t epoch)
+{
+    if (t->ents != nullptr && t->doc == doc && t->serial == serial && t->epoch == epoch) {
+        return;
+    }
+    if (t->ents == nullptr) {
+        t->ents = embi_alloc((size_t)EMBI_THASH_SIZE * sizeof *t->ents);
+    }
+    memset(t->ents, 0, (size_t)EMBI_THASH_SIZE * sizeof *t->ents);
+    t->doc = doc;
+    t->serial = serial;
+    t->epoch = epoch;
+}
+
+void embi_thash_free(embi_thash *t)
+{
+    if (t->ents != nullptr) {
+        embi_free(t->ents, (size_t)EMBI_THASH_SIZE * sizeof *t->ents);
+    }
+    memset(t, 0, sizeof *t);
+}
+
+uint64_t embi_thash_get(embi_thash *t, const void *run, uint32_t lo, uint32_t hi)
+{
+    if (t == nullptr || t->ents == nullptr || run == nullptr) {
+        return embi_tshim_content_hash((const embi_lay_shaped *)run, lo, hi);
+    }
+    const uint64_t k = embi_hash64((uint64_t)(uintptr_t)run ^ ((uint64_t)lo << 40) ^ ((uint64_t)hi << 20));
+    embi_thash_ent *e = &t->ents[k & (EMBI_THASH_SIZE - 1u)];
+    if (e->run == run && e->lo == lo && e->hi == hi) {
+        t->hits++;
+        return e->h;
+    }
+    t->misses++;
+    e->run = run;
+    e->lo = lo;
+    e->hi = hi;
+    e->h = embi_tshim_content_hash((const embi_lay_shaped *)run, lo, hi);
+    return e->h;
+}
+
 /* One text item: the run's bytes [tb, te) with their baseline origin moved by (dx, dy). */
 static void emit_text_item(embi_pst *p, const float rect[4], uint32_t ri, uint32_t tb, uint32_t te, float baseline,
                            uint32_t color, uint32_t xf, uint32_t clip, float dx, float dy)
@@ -584,7 +625,7 @@ static void emit_text_item(embi_pst *p, const float rect[4], uint32_t ri, uint32
     it->aux = ri;
     it->aux2 = te;
     it->aux3 = tb;
-    embi_ditem_set_chash(it, embi_tshim_content_hash((const embi_lay_shaped *)p->d->runs.data[ri], tb, te));
+    embi_ditem_set_chash(it, embi_thash_get(p->thash, p->d->runs.data[ri], tb, te));
     it->f[0] = rect[0] + dx;
     it->f[1] = baseline + dy;
     it->colors[0] = color;

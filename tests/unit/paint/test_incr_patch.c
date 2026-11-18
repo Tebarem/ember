@@ -424,10 +424,10 @@ EMB_TEST(the_damage_of_a_context_rebuild_covers_the_difference_of_the_lists)
     ph_free(&h);
 }
 
-/* Rows that are stacking contexts (a transform) get an opacity group and move, all at once: the list is built whole, and the
+/* Rows that are stacking contexts (a transform) get an opacity group and move, all at once: they are built in one pass, and the
  * damage is still what the rows covered before and cover after. A transform written otherwise with the same matrix builds the
- * rows again as they were (with the whole list too: they are most of it): no damage at all. */
-EMB_TEST(rows_built_with_the_whole_list_keep_the_damage_of_their_contexts)
+ * rows again as they were: no damage at all. */
+EMB_TEST(rows_built_in_one_pass_keep_the_damage_of_their_contexts)
 {
     ph h = ph_make("<style>body{margin:0;font:14px sans-serif} ul{margin:0;padding:0;list-style:none}"
                    "ul{width:150px} li{height:20px;background:#eef;transform:translateX(0)} .m li{opacity:.5;transform:translateY(100px)}"
@@ -442,7 +442,7 @@ EMB_TEST(rows_built_with_the_whole_list_keep_the_damage_of_their_contexts)
     uint32_t cur = 0;
     embi_paint_document_incr(c, &lists[cur], h.eng, h.doc, &cfg, false);
     const char *steps[] = {"m", "", "q"};
-    const uint32_t modes[] = {EMBI_PM_FULL, EMBI_PM_FULL, EMBI_PM_FULL};
+    const uint32_t modes[] = {EMBI_PM_REBUILD, EMBI_PM_REBUILD, EMBI_PM_REBUILD};
     for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
         copy_list(&before, &lists[cur], lists[cur].items.len);
         set_class(&h, "u", steps[i]);

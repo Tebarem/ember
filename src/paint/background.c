@@ -725,8 +725,65 @@ static uint32_t edge_rgba(const embi_color *a, const embi_color *b, uint8_t ispa
  * are contiguous at *first, and *count is their number. wmax is the largest gradient position that can be seen (in the
  * units of the positions; the part of a gap outside [0, wmax] is not sampled, which keeps a gradient with huge
  * positions exact). False when the gradient has no color stop. */
+static bool grad_stops_expand(embi_pst *p, const embi_gradient *g, const embi_style *s, float ref, float fs, float wmax,
+                              float opa, uint32_t *first, uint32_t *count);
+
+/* Whether the stops of g depend on the gradient, the style (its colors), ref, wmax and opa alone: its positions are percentages,
+ * angles, px or left out (another length may resolve against the box, its font or its container). */
+static bool grad_cacheable(const embi_gradient *g)
+{
+    for (uint32_t i = 0; i < g->nstops; i++) {
+        for (int j = 0; j < 2; j++) {
+            const embi_value *v = &g->stops[i].pos[j];
+            if (v->kind != EMBI_V_NONE && v->kind != EMBI_V_PERCENT && v->kind != EMBI_V_ANGLE &&
+                !(v->kind == EMBI_V_LENGTH && v->unit == EMBI_U_PX)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* grad_stops_expand, once per build for the boxes that paint the same gradient with the same style and size (the rows of a
+ * list): the stops the first expanded to are kept in the scratch of the build and copied for the others. The gradient and
+ * the style are the key by address, so only a gradient that the style owns is kept (owned): one made for the call (the
+ * one-stop gradient of a color in a cross-fade(), on the stack) may sit where another was. */
 static bool grad_stops(embi_pst *p, const embi_gradient *g, const embi_style *s, float ref, float fs, float wmax,
-                       float opa, uint32_t *first, uint32_t *count)
+                       float opa, bool owned, uint32_t *first, uint32_t *count)
+{
+    embi_pscratch *sc = p->sc;
+    if (!owned || sc == nullptr || g->nstops == 0 || !grad_cacheable(g)) {
+        return grad_stops_expand(p, g, s, ref, fs, wmax, opa, first, count);
+    }
+    embi_dl *d = p->d;
+    for (uint32_t i = sc->grads.len; i > 0; i--) {
+        const embi_gcache *k = &sc->grads.data[i - 1];
+        if (k->g == g && k->s == s && k->ref == ref && k->wmax == wmax && k->opa == opa) {
+            *first = d->stops.len;
+            *count = k->n;
+            for (uint32_t j = 0; j < k->n; j++) {
+                embi_vec_push(&d->stops, sc->gstops.data[k->at + j]);
+            }
+            return k->n > 0;
+        }
+    }
+    if (!grad_stops_expand(p, g, s, ref, fs, wmax, opa, first, count)) {
+        return false;
+    }
+    if (sc->grads.len >= 64u) {
+        embi_vec_clear(&sc->grads);
+        embi_vec_clear(&sc->gstops);
+    }
+    embi_gcache k = {g, s, ref, wmax, opa, sc->gstops.len, *count};
+    embi_vec_push(&sc->grads, k);
+    for (uint32_t j = 0; j < *count; j++) {
+        embi_vec_push(&sc->gstops, d->stops.data[*first + j]);
+    }
+    return true;
+}
+
+static bool grad_stops_expand(embi_pst *p, const embi_gradient *g, const embi_style *s, float ref, float fs, float wmax,
+                              float opa, uint32_t *first, uint32_t *count)
 {
     if (g->nstops == 0) {
         return false;
@@ -1004,7 +1061,7 @@ static uint32_t xfade_parts(const embi_pst *p, const embi_image *im, xpart *part
 
 /* Paints one gradient layer over its tiles. span is the part of the clip area that the tiles cover (x, y, w, h); t
  * are the tile grids; lclip is the layer's clip. */
-static void gradient_layer(embi_pst *p, const embi_gradient *g, const embi_style *s, const tiles1 *tx,
+static void gradient_layer(embi_pst *p, const embi_gradient *g, bool owned, const embi_style *s, const tiles1 *tx,
                            const tiles1 *ty, const float span[4], float fs, float opa, uint32_t xf, uint32_t lclip)
 {
     float tile[4] = {tx->first, ty->first, tx->size, ty->size};
@@ -1026,7 +1083,7 @@ static void gradient_layer(embi_pst *p, const embi_gradient *g, const embi_style
     }
     uint32_t first = 0, n = 0;
     if (tx->mode == BR_NO && ty->mode == BR_NO) {
-        if (grad_stops(p, g, s, ref, fs, wmax, opa, &first, &n)) {
+        if (grad_stops(p, g, s, ref, fs, wmax, opa, owned, &first, &n)) {
             embi_pb_gradient_at(p, kind, tile, geo, first, n, g->repeating, xf, lclip);
         }
         return;
@@ -1036,7 +1093,7 @@ static void gradient_layer(embi_pst *p, const embi_gradient *g, const embi_style
         (fabsf(geo[2] - geo[0]) <= 1e-3f || fabsf(geo[3] - geo[1]) <= 1e-3f)) {
         /* An axis-aligned line: the tile is exactly one period of the line, so the stops that run from 0 to 1 repeat
          * over the whole span with the repeat flag. */
-        if (grad_stops(p, g, s, ref, fs, wmax, opa, &first, &n)) {
+        if (grad_stops(p, g, s, ref, fs, wmax, opa, owned, &first, &n)) {
             const embi_dstop *st = &p->d->stops.data[first];
             if (st[0].offset == 0.0f && st[n - 1].offset == 1.0f) {
                 embi_pb_gradient_at(p, kind, span, geo, first, n, true, xf, lclip);
@@ -1055,7 +1112,7 @@ static void gradient_layer(embi_pst *p, const embi_gradient *g, const embi_style
     if (total == 0) {
         return;
     }
-    if (n == 0 && !grad_stops(p, g, s, ref, fs, wmax, opa, &first, &n)) {
+    if (n == 0 && !grad_stops(p, g, s, ref, fs, wmax, opa, owned, &first, &n)) {
         return;
     }
     if (total > TILE_CAP) {
@@ -1180,7 +1237,8 @@ static void xfade_draw(embi_pst *p, const embi_style *s, const xpart *parts, uin
             continue;
         }
         if (x->img == nullptr || x->img->kind == EMBI_IMG_GRADIENT) {
-            gradient_layer(p, x->img != nullptr ? x->img->grad : &x->g, s, tx, ty, span, fs, x->opa, xf, lclip);
+            gradient_layer(p, x->img != nullptr ? x->img->grad : &x->g, x->img != nullptr, s, tx, ty, span, fs, x->opa, xf,
+                           lclip);
             continue;
         }
         uint32_t a = (uint32_t)(x->opa * 255.0f + 0.5f);
@@ -1435,7 +1493,7 @@ static bool paint_layer(embi_pst *p, const embi_frag *f, const embi_style *s, co
                 embi_pb_image_tile(p, im->url, span, first, size, step, nullptr, WHITE_RGBA, nearest, xf, lclip);
             }
         } else {
-            gradient_layer(p, im->grad, s, &tx, &ty, span, fs, 1.0f, xf, lclip);
+            gradient_layer(p, im->grad, true, s, &tx, &ty, span, fs, 1.0f, xf, lclip);
         }
     }
     return true;
@@ -1701,7 +1759,7 @@ static void content_gradient(embi_pst *p, const embi_frag *f, const embi_gradien
     p->bg_s = s;
     tiles1 tx = axis_tiles(BR_NO, cb[0], cb[2], cb[0], cb[2]);
     tiles1 ty = axis_tiles(BR_NO, cb[1], cb[3], cb[1], cb[3]);
-    gradient_layer(p, g, s, &tx, &ty, cb, embi_pb_fontsize(s), 1.0f, xf, clip);
+    gradient_layer(p, g, false, s, &tx, &ty, cb, embi_pb_fontsize(s), 1.0f, xf, clip);
 }
 
 void embi_pb_replaced(embi_pst *p, const embi_frag *f, const embi_box *b, const embi_style *s, const float bb[4],
@@ -1944,5 +2002,5 @@ bool embi_pb_grad_prepare(embi_pst *p, const embi_gradient *g, const embi_style 
             wmax = 1.0e9f;
         }
     }
-    return grad_stops(p, g, s, ref, fs, wmax, 1.0f, first, n);
+    return grad_stops(p, g, s, ref, fs, wmax, 1.0f, true, first, n);
 }

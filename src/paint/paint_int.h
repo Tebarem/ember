@@ -56,6 +56,11 @@ typedef struct embi_pctx_rec {
     /* the stop, run, shadow and scroll container entries it made, in the same way: a context built again in the same size writes over them */
     uint32_t st_lo, st_hi, rn_lo, rn_hi, sh_lo, sh_hi, sc_lo, sc_hi;
     uint8_t flags;
+    /* paint/incr.c: the bounds of what the context paints (its items and those of what it nests, page px) when bbv is 1, none
+     * painted when it is 2, not known when it is 0 (a build makes it 0; the cache forgets it when the items or the entries they
+     * name change) */
+    uint8_t bbv;
+    float bb[4];
 } embi_pctx_rec;
 enum {
     EMBI_PCF_PLAIN = 1u, /* painted by paint_ctx as a plain 2D context (no 3D plane, no foreignObject, not the root's) */
@@ -91,7 +96,10 @@ typedef struct embi_prec {
     float lx, ly, baseline;  /* TEXT: the line origin and the baseline */
     uint8_t kind;            /* EMBI_PR_* */
     uint8_t flags;           /* EMBI_PRF_* */
+    uint8_t ibv;             /* paint/incr.c: the bounds of the call's items (ib, page px) are known (1), it has none (2), or
+                              * they are not known (0, as a build makes them) */
     uint32_t next;           /* the next record of the same element + 1 (the element index of the cache), 0 ends the chain */
+    float ib[4];
 } embi_prec;
 typedef EMBI_VEC(embi_prec) embi_prec_vec;
 
@@ -116,6 +124,12 @@ typedef struct embi_pers {
 
 /* The scratch the walk keeps across builds (the vectors and maps embi_paint_end used to free). */
 typedef EMBI_VEC(embi_pers) embi_pers_vec;
+/* The stops a gradient expanded to (background.c grad_stops), kept for the rest of the build: n stops from at in the pool. */
+typedef struct embi_gcache {
+    const void *g, *s;
+    float ref, wmax, opa;
+    uint32_t at, n;
+} embi_gcache;
 typedef struct embi_pscratch {
     embi_pent_vec pend;
     embi_pers_vec pers;
@@ -124,8 +138,32 @@ typedef struct embi_pscratch {
     embi_pent_vec units;
     embi_u64_vec keys;
     embi_hashmap sibs, sibs_done, scr;
+    EMBI_VEC(embi_gcache) grads; /* the gradients expanded by the build under way (emptied when a build begins) */
+    EMBI_VEC(embi_dstop) gstops;
 } embi_pscratch;
 void embi_pscratch_free(embi_pscratch *s);
+
+/* The content hashes of text items (embi_tshim_content_hash of a run's bytes [lo, hi)), kept by the incremental cache across
+ * the builds of one layout: the hash walks every glyph of the bytes, and the same text is painted again and again. The
+ * entries are good while the runs are those of the layout they were taken from: the owner empties the table when the document,
+ * the layout's serial or its run epoch changes (embi_thash_sync). */
+typedef struct embi_thash_ent {
+    const void *run;
+    uint32_t lo, hi;
+    uint64_t h;
+} embi_thash_ent;
+typedef struct embi_thash {
+    embi_thash_ent *ents; /* direct-mapped, EMBI_THASH_SIZE entries (run nullptr: empty) */
+    const void *doc;
+    uint64_t serial, epoch;
+    uint64_t hits, misses;
+} embi_thash;
+enum { EMBI_THASH_SIZE = 4096 };
+/* Empties the table unless it is for doc at this layout serial and run epoch. */
+void embi_thash_sync(embi_thash *t, const void *doc, uint64_t serial, uint64_t epoch);
+void embi_thash_free(embi_thash *t);
+/* The content hash of the bytes [lo, hi) of run, from the table when it has it. t may be nullptr. */
+uint64_t embi_thash_get(embi_thash *t, const void *run, uint32_t lo, uint32_t hi);
 
 struct embi_p3ctx;
 
@@ -199,6 +237,7 @@ typedef struct embi_pst {
     embi_ctlc *ctlc;              /* shaped control text kept across lists, or nullptr (the list then owns the runs) */
     uint64_t run_epoch;           /* the layout's run epoch the build is for */
     embi_pscratch *sc;            /* the scratch of the walk kept by the caller across builds, or nullptr */
+    embi_thash *thash;            /* the content hashes of text kept by the caller, or nullptr */
 } embi_pst;
 
 /* W6b: the setup of embi_paint_document, split so that paint/incr.c can build one stacking context again. begin fills p

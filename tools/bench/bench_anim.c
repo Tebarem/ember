@@ -393,9 +393,9 @@ static int scenario(SDL_GPUDevice *dev, const char *name, const char *html, size
             SDL_snprintf(type, sizeof type, "%s%s", restyled > 0 ? "restyle+" : "", pm_name(v->dbg.pmode));
             double cpu = st.frame_cpu_ms;
             printf("  frame %3d: cpu %.3f = script %.3f + style/layout %.3f (%u) + obs %.3f + dl %.3f [%s, rebuilt %u, items %u] + "
-                   "damage %.3f + record %.3f, restyled %u%s%s\n",
+                   "damage %.3f + record %.3f (%u items), restyled %u%s%s\n",
                    i, cpu, v->dbg.frame_ms, v->dbg.update_ms, v->dbg.layouts, v->dbg.obs_ms, v->dbg.paint_ms,
-                   pm_name(v->dbg.pmode), v->dbg.prebuilt, v->dbg.pitems, st.damage_ms, st.record_ms, restyled,
+                   pm_name(v->dbg.pmode), v->dbg.prebuilt, v->dbg.pitems, st.damage_ms, st.record_ms, st.items_recorded, restyled,
                    why[0] != '\0' ? ", refused: " : "", why);
             bk_add(&bk, type, cpu, v, &st);
             for (uint32_t w = 0; w < EMBI_PW_COUNT; w++) {

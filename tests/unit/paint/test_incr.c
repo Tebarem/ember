@@ -614,10 +614,10 @@ static void toggle_rows(ph *h, int from, int to, bool on)
     rows_class(h, from, to, on ? "done" : "");
 }
 
-/* Most rows of a list change together: their contexts hold most of the list, and one build of the whole list replaces rebuilding
- * them one by one. The damage is still the rows' (none on the header or the footer) and covers the diff. A few rows that change
- * are rebuilt in place. */
-EMB_TEST(many_rows_that_change_together_build_the_list_once_with_their_damage)
+/* Most rows of a list change together: their contexts are built in one pass and the rest of the list is copied, instead of
+ * splicing them one by one. The damage is still the rows' (none on the header or the footer) and covers the diff. A few rows
+ * that change are rebuilt in place. */
+EMB_TEST(many_rows_that_change_together_are_built_in_one_pass_with_their_damage)
 {
     embi_incr_set_verify(2);
     const uint32_t fails0 = embi_incr_verify_failures();
@@ -641,7 +641,7 @@ EMB_TEST(many_rows_that_change_together_build_the_list_once_with_their_damage)
         pair_paint(&h, c, &p, true);
         embi_paint_cache_info_take(c, &info);
         EMB_CHECK(embi_paint_cache_last_incremental(c));
-        EMB_CHECK_EQ_INT((int)info.mode, EMBI_PM_FULL);
+        EMB_CHECK_EQ_INT((int)info.mode, EMBI_PM_REBUILD);
         EMB_CHECK_EQ_INT((int)info.patch_items, 0); /* the spans of the rows are built with them, not patched first */
         EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
         EMB_CHECK_EQ_INT(pair_damage(c, &p, rows), 0);
@@ -653,7 +653,7 @@ EMB_TEST(many_rows_that_change_together_build_the_list_once_with_their_damage)
         pair_paint(&h, c, &p, true);
         embi_paint_cache_info_take(c, &info);
         EMB_CHECK(embi_paint_cache_last_incremental(c));
-        EMB_CHECK_EQ_INT((int)info.mode, EMBI_PM_FULL);
+        EMB_CHECK_EQ_INT((int)info.mode, EMBI_PM_REBUILD);
         EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
         EMB_CHECK_EQ_INT(pair_damage(c, &p, rows), 0);
     }
@@ -924,6 +924,60 @@ EMB_TEST(a_context_under_a_perspective_is_not_built_again_alone)
     embi_paint_cache_free(c);
 }
 
+/* A color change in a context under a perspective, which a patch can replace: the records of the context name the transform
+ * the walk of the parent made (with the perspective in it), so the patch paints with the perspective, and the list equals a
+ * full build. A rotation about Y makes a plane, and the list is built in full; a 2D transform under the perspective (no plane)
+ * is patched, with the damage of the element. */
+EMB_TEST(a_color_patched_under_a_perspective_keeps_the_perspective)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    embi_paint_cache *c = embi_paint_cache_create();
+    pair p;
+    pair_open(&p);
+    {
+        ph h = ph_make("<div id=p><div id=k><span id=s>turned</span></div></div><div id=big>big</div>",
+                       " div{padding:4px;width:120px} #big{height:200px;background-color:#ddd}"
+                       " #p{perspective:300px} #k{transform:rotateY(30deg);background-color:#cfc} #s.c{color:#c00}");
+        pair_paint(&h, c, &p, false);
+        EMB_CHECK(p.l[p.cur].planes.len > 0);
+        for (int i = 0; i < 2; i++) {
+            set_class(&h, "s", i == 0 ? "c" : "");
+            (void)embi_layout_document(h.eng, h.doc);
+            pair_paint(&h, c, &p, true);
+            EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+            EMB_CHECK(p.l[p.cur].planes.len > 0);
+        }
+        ph_free(&h);
+    }
+    {
+        ph h = ph_make("<div id=p><div id=k><span id=s>turned</span></div></div><div id=big>big</div>",
+                       " div{padding:4px;width:120px} #big{height:200px;background-color:#ddd}"
+                       " #p{perspective:300px} #k{transform:rotate(10deg) translateX(20px);background-color:#cfc}"
+                       " #s.c{color:#c00}");
+        pair_paint(&h, c, &p, false);
+        EMB_CHECK(p.l[p.cur].planes.len == 0);
+        float lim[4];
+        box_lim(&h, "k", 30.0f, 0.0f, lim);
+        for (int i = 0; i < 2; i++) {
+            set_class(&h, "s", i == 0 ? "c" : "");
+            (void)embi_layout_document(h.eng, h.doc);
+            pair_paint(&h, c, &p, true);
+            embi_paint_info info;
+            embi_paint_cache_info_take(c, &info);
+            EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+            EMB_CHECK(embi_paint_cache_last_incremental(c));
+            EMB_CHECK_EQ_INT((int)info.mode, EMBI_PM_PATCH);
+            EMB_CHECK_EQ_INT(pair_damage(c, &p, lim), 0);
+        }
+        ph_free(&h);
+    }
+    EMB_CHECK(embi_incr_verify_failures() == fails0);
+    embi_incr_set_verify(0);
+    pair_free(&p);
+    embi_paint_cache_free(c);
+}
+
 /* Most rows of a list change their transforms at once under a perspective: their contexts are built with the whole list, which
  * now has planes, and the damage is left to the diff of the lists (a full redraw), not taken from the rows' bounds. A few rows
  * are not built again alone, without the perspective of the list. */
@@ -1058,6 +1112,39 @@ EMB_TEST(an_element_whose_second_record_cannot_be_planned_keeps_none_of_its_edit
     EMB_CHECK(embi_incr_verify_failures() == fails0);
     embi_incr_set_verify(0);
     embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* The cache keeps the content hash of each text item it painted for the layout it painted (the hash walks the glyphs of the
+ * text): text that changes is laid out again, and its items get the hashes of their new text, not those of runs that were at
+ * the same place before. The lists equal full builds, which hash every item. */
+EMB_TEST(text_that_changes_gets_the_hash_of_its_new_text)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    ph h = ph_make("<p id=a>first text</p><p id=b>other words</p><div id=k>kept line</div>", " p{margin:2px}");
+    embi_paint_cache *c = embi_paint_cache_create();
+    pair p;
+    pair_open(&p);
+    pair_paint(&h, c, &p, false);
+    static const char *const texts[] = {"first test", "first text", "frist text", "first text", "lines of other text"};
+    for (int i = 0; i < 10; i++) {
+        const char *t = texts[i % 5];
+        embi_element *el = ph_id(&h, (i & 1) == 0 ? "a" : "b");
+        EMB_REQUIRE(embi_text_content_set(&el->base, embi_dstr_from_utf8(h.doc->slab, S(t))) == EMBI_DOM_OK);
+        (void)embi_layout_document(h.eng, h.doc);
+        pair_paint(&h, c, &p, true);
+        EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+        /* and a paint-only change after it, which builds from the cache over the same layout */
+        set_class(&h, "k", (i & 1) == 0 ? "x" : "");
+        (void)embi_layout_document(h.eng, h.doc);
+        pair_paint(&h, c, &p, true);
+        EMB_REQUIRE(equals_full(&h, &p.l[p.cur]));
+    }
+    EMB_CHECK(embi_incr_verify_failures() == fails0);
+    embi_incr_set_verify(0);
+    pair_free(&p);
     embi_paint_cache_free(c);
     ph_free(&h);
 }
