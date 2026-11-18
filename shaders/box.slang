@@ -42,7 +42,7 @@
 // slot to the fragment shader, which samples that slot. A frame of up to 12 textures is one draw.
 //
 // Output is premultiplied. The pipeline blends ONE, ONE_MINUS_SRC_ALPHA.
-//! vs: samplers=0 storage_textures=0 storage_buffers=5 uniform_buffers=0
+//! vs: samplers=0 storage_textures=0 storage_buffers=6 uniform_buffers=0
 //! fs: samplers=12 storage_textures=0 storage_buffers=8 uniform_buffers=0
 
 #include "lib/paint.slang"
@@ -57,6 +57,10 @@ EMB_VS_SSBO(gVsTexLut, 3);
 // The border buffer again (the fragment stage has it too): the vertex shader reads the image records
 // of EMBI_PRIM_IMAGE_REC prims for their texture id.
 EMB_VS_SSBO(gVsBorders, 4);
+// The run tables of a retained scene's batches (src/gpu/scene.h): two words per run, the instance of the draw at which the
+// run starts and its first prim in the scene's prim buffer. Words 12 and 13 of the lookup table give the batch's first run
+// and its run count; a count of 0 (a plain frame) means instance i is prim i.
+EMB_VS_SSBO(gVsRuns, 5);
 
 // The Slug blob buffer (src/gpu/slug.c). Fragment storage slot 6, after the six shared slots of
 // paint.slang. Every batch binds it, even one without outlines.
@@ -154,10 +158,33 @@ uint primTexId(Prim p)
 }
 
 
+// The prim instance iid of the batch draws: a binary search of the batch's run table for the last run that starts at or
+// before iid.
+uint primOf(uint iid)
+{
+    const uint2 table = gVsTexLut.Load2(48u);
+    if (table.y == 0u) {
+        return iid;
+    }
+    uint lo = table.x;
+    uint hi = table.x + table.y;
+    while (hi - lo > 1u) {
+        const uint mid = (lo + hi) / 2u;
+        if (gVsRuns.Load(mid * 8u) <= iid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    const uint2 run = gVsRuns.Load2(lo * 8u);
+    return run.y + (iid - run.x);
+}
+
 [shader("vertex")]
 VSOut vsMain(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 {
-    Prim p = loadPrim(gVsPrims, iid);
+    const uint pi = primOf(iid);
+    Prim p = loadPrim(gVsPrims, pi);
     Xform x = loadXform(gVsXforms, p.xform);
     FrameParams fr = loadFrame(gVsFrame, 0);
     const uint c = vid % 6u;
@@ -165,7 +192,7 @@ VSOut vsMain(uint vid : SV_VertexID, uint iid : SV_InstanceID)
                                  (c == 2u || c == 3u || c == 5u) ? 1.0 : 0.0);
 
     VSOut o;
-    o.prim = iid;
+    o.prim = pi;
     o.em = float2(0.0, 0.0);
     o.foot = float2(0.0, 0.0);
     o.local = float2(0.0, 0.0);

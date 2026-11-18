@@ -47,6 +47,7 @@ typedef struct embi_slug_entry {
     uint32_t offset;
     uint32_t nh;
     uint32_t nv;
+    uint32_t id; /* the blob's handle for embi_slug_pin (stable while the blob is cached or pinned) */
 } embi_slug_entry;
 
 /* Counters for tests and tuning. */
@@ -63,6 +64,8 @@ typedef struct embi_slug_stats {
 typedef struct embi_slug embi_slug;
 
 [[nodiscard]] embi_slug *embi_slug_create(SDL_GPUDevice *dev);
+/* Tests: the bytes the buffer may reach (0 or EMBI_SLUG_MAX_BYTES and more: the default), so that a full cache can be met. */
+void embi_slug_set_limit(embi_slug *s, uint32_t bytes);
 void embi_slug_destroy(embi_slug *s);
 
 /* Starts a frame: advances the frame stamp used by LRU eviction and the quarantine, and evicts
@@ -82,6 +85,15 @@ void embi_slug_begin_frame(embi_slug *s);
 /* Removes the blob for key, if it is cached. Its range is reused after the quarantine, so a
  * prim already recorded in this frame still reads valid data. */
 void embi_slug_drop(embi_slug *s, uint64_t key);
+
+/* Pins the blob of a handle (embi_slug_entry.id) so it is never evicted, however long no frame reads it: the retained
+ * scene (scene.h) draws a chunk's outline prims again without asking for their blobs. Pins count; embi_slug_unpin
+ * undoes one. A pinned blob that embi_slug_drop removes leaves the index at once (its key may be built again) but keeps its
+ * range until the last unpin. An unpinned blob is the most recently used one, so the quarantine runs from there. */
+void embi_slug_pin(embi_slug *s, uint32_t id);
+void embi_slug_unpin(embi_slug *s, uint32_t id);
+/* Pinned blobs (tests). */
+[[nodiscard]] uint32_t embi_slug_pinned(const embi_slug *s);
 
 /* Writes the blobs staged since the last upload into the slug buffer, growing the buffer first
  * when the used range needs it (the old contents are copied over). Records its copies into cmd.

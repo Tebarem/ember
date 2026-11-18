@@ -39,6 +39,8 @@ typedef struct embi_slug_ent {
     uint32_t nv;
     uint32_t prev; /* LRU neighbors: prev is more recent, next is less recent */
     uint32_t next;
+    uint32_t pins;  /* embi_slug_pin count: a pinned entry is not in the LRU list and is never evicted */
+    bool doomed;    /* dropped while pinned: out of the index, released at the last unpin */
 } embi_slug_ent;
 
 /* A free range below hwm. release is the frame that freed it (the range is reusable
@@ -67,6 +69,7 @@ typedef struct embi_slug_cbox {
 
 struct embi_slug {
     SDL_GPUDevice *dev;
+    uint32_t limit; /* bytes the buffer may reach (0: EMBI_SLUG_MAX_BYTES; tests lower it) */
     uint64_t frame;
     embi_hashmap index; /* key -> entry number */
     EMBI_VEC(embi_slug_ent) ents;
@@ -84,6 +87,7 @@ struct embi_slug {
     uint64_t evictions;
     uint64_t full_misses;
     uint64_t last_full_log;
+    uint32_t pinned;
     uint32_t uploaded;
     int fault_step;
 
@@ -197,7 +201,7 @@ static bool embi_slug_alloc(embi_slug *s, uint32_t bytes, uint32_t *offset)
         }
         return true;
     }
-    if ((uint64_t)s->hwm + bytes > EMBI_SLUG_MAX_BYTES) {
+    if ((uint64_t)s->hwm + bytes > (s->limit != 0 ? s->limit : EMBI_SLUG_MAX_BYTES)) {
         return false;
     }
     *offset = s->hwm;
@@ -218,9 +222,16 @@ static void embi_slug_release_ent(embi_slug *s, uint32_t i)
     const uint64_t last_read = e->last_use;
     const uint32_t offset = e->offset;
     const uint32_t bytes = e->bytes;
-    embi_hashmap_remove(&s->index, key);
+    const bool linked = e->pins == 0 && !e->doomed;
+    if (!e->doomed) {
+        embi_hashmap_remove_if(&s->index, key, i);
+    }
     embi_slug_free_range(s, offset, bytes, last_read);
-    embi_slug_lru_unlink(s, i);
+    if (linked) {
+        embi_slug_lru_unlink(s, i);
+    }
+    embi_vec_at(&s->ents, i).pins = 0;
+    embi_vec_at(&s->ents, i).doomed = false;
     embi_vec_push(&s->free_ents, i);
     s->live_bytes -= bytes;
     s->live_blobs--;
@@ -498,12 +509,58 @@ void embi_slug_drop(embi_slug *s, uint64_t key)
     }
     uint64_t found = 0;
     if (embi_hashmap_get(&s->index, key, &found)) {
+        embi_slug_ent *e = &embi_vec_at(&s->ents, (uint32_t)found);
+        if (e->pins > 0) {
+            /* A live chunk still draws it: out of the index now, the range stays until the last unpin. */
+            embi_hashmap_remove(&s->index, key);
+            e->doomed = true;
+            return;
+        }
         embi_slug_release_ent(s, (uint32_t)found);
     }
 }
 
-static void embi_slug_fill_out(const embi_slug_ent *e, embi_slug_entry *out)
+void embi_slug_pin(embi_slug *s, uint32_t id)
 {
+    if (s == nullptr || id >= s->ents.len) {
+        return;
+    }
+    embi_slug_ent *e = &embi_vec_at(&s->ents, id);
+    if (e->pins++ == 0) {
+        if (!e->doomed) {
+            embi_slug_lru_unlink(s, id);
+        }
+        s->pinned++;
+    }
+}
+
+void embi_slug_unpin(embi_slug *s, uint32_t id)
+{
+    if (s == nullptr || id >= s->ents.len) {
+        return;
+    }
+    embi_slug_ent *e = &embi_vec_at(&s->ents, id);
+    if (e->pins == 0 || --e->pins > 0) {
+        return;
+    }
+    s->pinned--;
+    /* The last frame that read it may still be in flight: it is the most recent blob, and its quarantine starts now. */
+    e->last_use = s->frame;
+    if (e->doomed) {
+        embi_slug_release_ent(s, id);
+        return;
+    }
+    embi_slug_lru_push(s, id);
+}
+
+uint32_t embi_slug_pinned(const embi_slug *s)
+{
+    return s != nullptr ? s->pinned : 0;
+}
+
+static void embi_slug_fill_out(const embi_slug_ent *e, uint32_t id, embi_slug_entry *out)
+{
+    out->id = id;
     for (int i = 0; i < 4; i++) {
         out->box[i] = e->box[i];
     }
@@ -524,10 +581,12 @@ bool embi_slug_get(embi_slug *s, uint64_t key, const embi_qcurve *curves, uint32
         embi_slug_ent *e = &embi_vec_at(&s->ents, i);
         if (e->last_use != s->frame) {
             e->last_use = s->frame;
-            embi_slug_lru_unlink(s, i);
-            embi_slug_lru_push(s, i);
+            if (e->pins == 0) {
+                embi_slug_lru_unlink(s, i);
+                embi_slug_lru_push(s, i);
+            }
         }
-        embi_slug_fill_out(e, out);
+        embi_slug_fill_out(e, i, out);
         return true;
     }
 
@@ -614,13 +673,13 @@ bool embi_slug_get(embi_slug *s, uint64_t key, const embi_qcurve *curves, uint32
         embi_slug_copy *last = &embi_vec_at(&s->copies, s->copies.len - 1);
         if (last->dst + last->bytes == offset && last->src + last->bytes == src) {
             last->bytes += bytes;
-            embi_slug_fill_out(e, out);
+            embi_slug_fill_out(e, idx, out);
             return true;
         }
     }
     const embi_slug_copy c = {.dst = offset, .src = src, .bytes = bytes};
     embi_vec_push(&s->copies, c);
-    embi_slug_fill_out(e, out);
+    embi_slug_fill_out(e, idx, out);
     return true;
 }
 
@@ -805,6 +864,13 @@ bool embi_slug_upload(embi_slug *s, SDL_GPUCommandBuffer *cmd)
 SDL_GPUBuffer *embi_slug_buffer(const embi_slug *s)
 {
     return s->buf;
+}
+
+void embi_slug_set_limit(embi_slug *s, uint32_t bytes)
+{
+    if (s != nullptr) {
+        s->limit = bytes < EMBI_SLUG_MAX_BYTES ? bytes : 0;
+    }
 }
 
 embi_slug_stats embi_slug_get_stats(const embi_slug *s)

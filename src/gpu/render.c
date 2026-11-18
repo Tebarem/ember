@@ -8,7 +8,7 @@
 #include <SDL3/SDL_stdinc.h>
 
 #include "gpu/atlas.h"
-
+#include "gpu/scene.h"
 #include "gpu/slug.h"
 
 #include "ember_shaders/box.h"
@@ -66,7 +66,6 @@
 #define EMBI_RENDER_MAX_GRADIENTS (1u << 20) /* 32 MiB of gradient records */
 #define EMBI_RENDER_MAX_STOPS (1u << 22)     /* 32 MiB of stops */
 #define EMBI_RENDER_MAX_TEXS EMBI_TEX_ID_MAX /* distinct textures (atlas, solo pages, layers) per frame: the id is 16 bits */
-#define EMBI_NO_TEX UINT32_MAX               /* a prim or batch that samples no texture */
 
 /* Largest byte size each storage buffer can reach, from the element caps above. Each is at most
  * 2^27, the smallest maxStorageBufferRange Vulkan guarantees. */
@@ -100,32 +99,27 @@ typedef struct embi_gbuf {
 /* R4c: the ubershader with the destination-in blend (out = dst * src.a), for the composite of a mask layer. */
 #define EMBI_PIPE_DSTIN 3u
 
-/* Words of a batch's texture lookup table (shaders/box.slang gVsTexLut): one per bound slot, padded to 16. */
+/* Words of a batch's texture lookup table (shaders/box.slang gVsTexLut): one per bound slot, padded to 16. Words 12 and
+ * 13 are the batch's run table (scene frames): the first entry in the run buffer and the count; 0 runs means instance i is
+ * prim i of the batch's own prim buffer (plain frames). */
 #define EMBI_LUT_WORDS 16u
+#define EMBI_LUT_RUN0 12u
+#define EMBI_LUT_NRUN 13u
 static_assert(EMBI_DRAW_TEXS <= EMBI_LUT_WORDS, "the lookup table holds a word per bound slot");
 
 typedef struct embi_batch {
-    uint32_t first;
-    uint32_t count;
+    uint32_t first; /* plain frames: the first prim; scene frames: the first entry of the frame's run table */
+    uint32_t count; /* instances */
+    uint32_t nrun;  /* scene frames: the entries of the run table */
     uint32_t texs[EMBI_DRAW_TEXS]; /* the window: the frame texture ids bound at slots 0..ntex-1 */
     uint8_t ntex;
     uint8_t pipe; /* EMBI_PIPE_* */
 } embi_batch;
 
-/* A texture a frame samples. A solo page or a layer is its own texture (tex). The atlas array
- * (atlas) is named by its atlas and resolved when the frame ends, so a growth of the array during
- * the frame does not leave a stale texture in the frame. */
-typedef struct embi_tex_ref {
-    SDL_GPUTexture *tex;
-    embi_atlas *atlas;
-    embi_atlas *owner; /* the atlas whose staged uploads the frame flushes before it draws (shared or solo page) */
-} embi_tex_ref;
-
-/* Per prim, parallel to the prim array: the pipeline, and the texture slot the prim samples. */
-typedef struct embi_ptag {
-    uint32_t tex; /* index into the frame's texture list, or EMBI_NO_TEX */
-    uint8_t pipe; /* EMBI_PIPE_* */
-} embi_ptag;
+/* A texture a frame samples (embi_tex_ref, gpu/scene.h): a solo page or a layer is its own texture (tex). The atlas array
+ * (atlas) is named by its atlas and resolved when the frame ends, so a growth of the array during the frame does not leave
+ * a stale texture in the frame. Per prim, parallel to the prim array, an embi_ptag holds the pipeline (EMBI_PIPE_*) and
+ * the texture slot the prim samples (an index into the frame's texture list, or EMBI_NO_TEX). */
 
 struct embi_frame {
     embi_renderer *r;
@@ -158,6 +152,18 @@ struct embi_frame {
     EMBI_VEC(embi_gradient) gradients;
     EMBI_VEC(embi_stop) stops;
     EMBI_VEC(embi_tex_ref) texs; /* textures this frame samples; image prims index them */
+
+    /* Scene frames (embi_frame_begin_scene): what is recorded goes into chunks of the scene, and the frame draws the chunks
+     * it lists. The capture in progress starts at these marks (its records are the tails of the arrays above). */
+    embi_scene *scene;
+    bool scene_failed;         /* the scene could not take a chunk, or its outlines did not upload: nothing is drawn */
+    bool cap_keyed;            /* embi_frame_chunk_begin is open */
+    bool cap_dropped;          /* a recorder left something out of the capture (a full cache, a failed upload): the
+                                * chunk is drawn this frame only, and recorded again by the next one */
+    bool next_volatile;        /* the chunk about to be recorded has a key this frame already lists with another check */
+    uint32_t cap_p, cap_x, cap_c, cap_b, cap_g, cap_s;
+    EMBI_VEC(uint32_t) cap_slugs; /* the slug blobs the capture's outline prims read */
+    EMBI_VEC(uint32_t) order;     /* the chunks the frame draws, in paint order */
 };
 
 struct embi_renderer {
@@ -173,6 +179,7 @@ struct embi_renderer {
     bool clear_failed;                        /* the region clear pipeline could not be made: not retried */
     bool clear_fault;                         /* test hook: making it fails */
     bool warmed;                              /* embi_renderer_warm ran once */
+    bool warm_scene;                          /* embi_renderer_warm_scene: the warm-up makes the scene too */
     bool lcd_failed;                          /* making them failed once: not retried */
     SDL_GPUGraphicsPipeline *dstin_pipeline;  /* R4c: destination-in blend; made on first use */
     bool dstin_failed;
@@ -198,6 +205,11 @@ struct embi_renderer {
     EMBI_VEC(embi_gbuf) prim_bufs; /* one per batch */
     EMBI_VEC(embi_gbuf) lut_bufs;  /* one per batch: its texture lookup table (64 bytes) */
     EMBI_VEC(embi_batch) batches;
+
+    embi_scene *scene;   /* the retained scene, made on first use (embi_renderer_scene) */
+    bool scene_failed;   /* the last scene frame could not be drawn from the scene (it drew nothing) */
+    embi_gbuf run_buf;   /* scene frames: the run tables of the batches (vertex storage slot 5) */
+    EMBI_VEC(uint32_t) runs; /* scene frames: the run tables, two words per run (first instance, first prim) */
 
     uint32_t last_draws;
     uint32_t last_batches; /* batches and prims of the last frame that drew (instrumentation) */
@@ -566,6 +578,7 @@ embi_renderer *embi_renderer_create(embi_gpu *g, SDL_GPUTextureFormat target_for
 #define EMBI_WARM_BORDERS 128u
 #define EMBI_WARM_GRADIENTS 64u
 #define EMBI_WARM_STOPS 256u
+#define EMBI_WARM_RUN_BYTES 4096u /* a scene frame's run tables */
 
 /* The replacing pipeline of the region clear: made once, and a failure is remembered. */
 static bool embi_clear_make(embi_renderer *r)
@@ -677,6 +690,12 @@ static int SDLCALL embi_warm_main(void *arg)
         ok = embi_upload_ensure(r, total);
     }
     SDL_AddAtomicInt(c, (int)embi_slug_prewarm(r->slug));
+    if (r->warm_scene && r->scene == nullptr) {
+        /* The scene and its GPU buffers (embi_renderer_scene waits for this thread before handing the scene out). */
+        r->scene = embi_scene_create(r->slug);
+        (void)embi_scene_gpu_ensure(r->scene, dev, c);
+        (void)embi_gbuf_ensure(c, dev, &r->run_buf, EMBI_WARM_RUN_BYTES, EMBI_MAXB_PRIMS);
+    }
     return 0; /* a failure here is left for embi_frame_end to meet and report */
 }
 
@@ -695,6 +714,21 @@ void embi_renderer_warm(embi_renderer *r)
     r->warm_thread = SDL_CreateThread(embi_warm_main, "ember-gpu-warm", r);
     if (r->warm_thread == nullptr) {
         (void)embi_warm_main(r); /* no thread: the same work, here */
+    }
+}
+
+void embi_renderer_warm_scene(embi_renderer *r)
+{
+    if (r != nullptr && r->warm_thread == nullptr && !r->warmed) {
+        r->warm_scene = true;
+    }
+}
+
+void embi_renderer_settle(embi_renderer *r)
+{
+    if (r != nullptr) {
+        embi_renderer_warm_wait(r);
+        embi_clear_wait(r);
     }
 }
 
@@ -783,7 +817,12 @@ void embi_renderer_destroy(embi_renderer *r)
     if (r->dstin_pipeline != nullptr) {
         SDL_ReleaseGPUGraphicsPipeline(dev, r->dstin_pipeline);
     }
+    embi_scene_destroy(r->scene, dev);
+    embi_gbuf_release(dev, &r->run_buf);
+    embi_vec_free(&r->runs);
     embi_slug_destroy(r->slug);
+    embi_vec_free(&r->frame.cap_slugs);
+    embi_vec_free(&r->frame.order);
     embi_vec_free(&r->frame.prims);
     embi_vec_free(&r->frame.tags);
     embi_vec_free(&r->frame.xforms);
@@ -873,7 +912,18 @@ static void embi_frame_reset(embi_frame *f)
     embi_vec_push(&f->clips, ((embi_clip){0}));
     embi_vec_push(&f->clip_depth, 0u);
 
-    if (f->region) {
+    f->cap_keyed = false;
+    f->cap_dropped = false;
+    f->next_volatile = false;
+    f->scene_failed = false;
+    f->cap_p = f->prims.len;
+    f->cap_x = f->xforms.len;
+    f->cap_c = f->clips.len;
+    f->cap_b = f->cap_g = f->cap_s = 0;
+    embi_vec_clear(&f->cap_slugs);
+    embi_vec_clear(&f->order);
+
+    if (f->region && f->scene == nullptr) { /* a scene frame adds its clear when it ends */
         const float s = f->scale;
         embi_prim clear = {0};
         clear.rect[0] = ((float)f->damage.x - 1.0f) / s;
@@ -890,7 +940,7 @@ static void embi_frame_reset(embi_frame *f)
 }
 
 static embi_frame *embi_frame_open(embi_renderer *r, uint32_t width_px, uint32_t height_px,
-                                   float device_scale, bool region, embi_dev_rect damage)
+                                   float device_scale, bool region, embi_dev_rect damage, embi_scene *scene)
 {
     if (r == nullptr || r->frame_open) {
         embi_log_error("render: embi_frame_begin: renderer missing or a frame is already open");
@@ -907,7 +957,13 @@ static embi_frame *embi_frame_open(embi_renderer *r, uint32_t width_px, uint32_t
     f->scale = device_scale;
     f->region = region;
     f->damage = damage;
+    f->scene = scene;
+    f->cap_x = 0; /* no dedup floor while the sentinels are pushed */
     embi_frame_reset(f);
+    if (scene != nullptr) {
+        embi_scene_set_identity(scene, &embi_vec_at(&f->xforms, 0));
+        embi_scene_frame_start(scene);
+    }
 
     embi_slug_begin_frame(r->slug);
     r->frame_open = true;
@@ -918,13 +974,12 @@ embi_frame *embi_frame_begin(embi_renderer *r, uint32_t width_px, uint32_t heigh
                              float device_scale)
 {
     const embi_dev_rect none = {0, 0, 0, 0};
-    return embi_frame_open(r, width_px, height_px, device_scale, false, none);
+    return embi_frame_open(r, width_px, height_px, device_scale, false, none, nullptr);
 }
 
-embi_frame *embi_frame_begin_region(embi_renderer *r, uint32_t width_px, uint32_t height_px,
-                                    float device_scale, embi_dev_rect damage)
+/* The damage clipped to a target of width_px x height_px, in 64-bit so no sum can wrap. */
+static embi_dev_rect embi_damage_clip(uint32_t width_px, uint32_t height_px, embi_dev_rect damage)
 {
-    /* Clip the damage to the target, in 64-bit so no sum can wrap. */
     const int64_t x0 = damage.x < 0 ? 0 : (int64_t)damage.x;
     const int64_t y0 = damage.y < 0 ? 0 : (int64_t)damage.y;
     const int64_t x1 = (int64_t)damage.x + (int64_t)damage.w;
@@ -941,7 +996,14 @@ embi_frame *embi_frame_begin_region(embi_renderer *r, uint32_t width_px, uint32_
         d.x = (int32_t)x0;
         d.y = (int32_t)y0;
     }
-    return embi_frame_open(r, width_px, height_px, device_scale, true, d);
+    return d;
+}
+
+embi_frame *embi_frame_begin_region(embi_renderer *r, uint32_t width_px, uint32_t height_px,
+                                    float device_scale, embi_dev_rect damage)
+{
+    return embi_frame_open(r, width_px, height_px, device_scale, true, embi_damage_clip(width_px, height_px, damage),
+                           nullptr);
 }
 
 uint32_t embi_frame_xform(embi_frame *f, const float m[6])
@@ -980,8 +1042,8 @@ uint32_t embi_frame_xform(embi_frame *f, const float m[6])
     if (f->xforms.len > 0 && SDL_memcmp(&embi_vec_at(&f->xforms, 0), &x, sizeof x) == 0) {
         return 0;
     }
-    /* Dedup against the most recent entry. */
-    if (f->xforms.len > 1 &&
+    /* Dedup against the most recent entry (of the capture in progress, in a scene frame). */
+    if (f->xforms.len > 1 && f->xforms.len - 1u >= f->cap_x &&
         SDL_memcmp(&embi_vec_at(&f->xforms, f->xforms.len - 1), &x, sizeof x) == 0) {
         return f->xforms.len - 1;
     }
@@ -1265,7 +1327,7 @@ static void embi_frame_push_prim(embi_frame *f, const embi_prim *p, uint32_t tex
 static bool embi_region_culled(const embi_frame *f, float x, float y, float w, float h,
                                uint32_t xform)
 {
-    if (!f->region) {
+    if (!f->region || f->scene != nullptr) { /* a chunk is complete: the scene draws it whatever the damage */
         return false;
     }
     const float *m = embi_vec_at(&f->xforms, xform).m;
@@ -1853,9 +1915,13 @@ static void embi_frame_outline(embi_frame *f, uint64_t key, const embi_qcurve *c
 
     embi_slug_entry ent;
     if (!embi_slug_get(f->r->slug, key, curves, curves != nullptr ? n : 0, &ent)) {
+        f->cap_dropped = true; /* the cache is full: the glyph is left out of this frame only */
         return;
     }
-    if (f->region) {
+    if (f->scene != nullptr) {
+        embi_vec_push(&f->cap_slugs, ent.id); /* the chunk pins it */
+    }
+    if (f->region && f->scene == nullptr) {
         /* Bounds of the outline in local px: its em box mapped through to_local. */
         const float x0 = ent.box[0];
         const float y0 = ent.box[1];
@@ -2097,10 +2163,17 @@ static SDL_GPUTexture *embi_batch_texture(const embi_renderer *r, uint32_t slot)
     return tex != nullptr ? tex : r->blank;
 }
 
+static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target, bool clear,
+                                 uint32_t clear_rgba);
+
 void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target, bool clear,
                     uint32_t clear_rgba)
 {
     embi_renderer *r = f->r;
+    if (f->scene != nullptr) {
+        embi_frame_end_scene(f, cmd, target, clear, clear_rgba);
+        return;
+    }
     embi_renderer_warm_wait(r); /* the buffers below are the thread's until it is done */
     if (!embi_aux_make(r)) {
         embi_log_error("render: the sampler or the blank texture could not be made: %s", SDL_GetError());
@@ -2265,6 +2338,8 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
         for (uint32_t k = 0; k < b->ntex; k++) {
             lut[k] = b->texs[k];
         }
+        lut[EMBI_LUT_RUN0] = 0;
+        lut[EMBI_LUT_NRUN] = 0; /* no run table: instance i is prim i of the batch's buffer */
         SDL_memcpy(mapped + off_luts + (size_t)i * sizeof lut, lut, sizeof lut);
     }
     SDL_UnmapGPUTransferBuffer(dev, r->upload);
@@ -2397,9 +2472,9 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
             ts[k].sampler = r->sampler;
         }
         SDL_BindGPUFragmentSamplers(pass, 0, ts, EMBI_DRAW_TEXS);
-        SDL_GPUBuffer *vs_bufs[5] = {r->prim_bufs.data[i].buf, r->xform_buf.buf, r->frame_buf.buf,
-                                     r->lut_bufs.data[i].buf, r->border_buf.buf};
-        SDL_BindGPUVertexStorageBuffers(pass, 0, vs_bufs, 5);
+        SDL_GPUBuffer *vs_bufs[6] = {r->prim_bufs.data[i].buf, r->xform_buf.buf, r->frame_buf.buf,
+                                     r->lut_bufs.data[i].buf, r->border_buf.buf, r->slug_dummy.buf};
+        SDL_BindGPUVertexStorageBuffers(pass, 0, vs_bufs, 6);
         /* An LCD batch is drawn once per color channel; the others once. */
         const bool lcd = b->pipe == EMBI_PIPE_LCD;
         const bool three = lcd && r->lcd_pipeline[0] != nullptr;
@@ -2434,4 +2509,499 @@ void embi_frame_set_blend(embi_frame *f, embi_blend blend)
     if (f != nullptr) {
         f->blend_pipe = blend == EMBI_BLEND_DSTIN ? EMBI_PIPE_DSTIN : EMBI_PIPE_BOX;
     }
+}
+
+/* Retained scene ----------------------------------------------------------- */
+
+embi_scene *embi_renderer_scene(embi_renderer *r)
+{
+    if (r == nullptr) {
+        return nullptr;
+    }
+    embi_renderer_warm_wait(r); /* the warm-up may be making it */
+    if (r->scene == nullptr) {
+        r->scene = embi_scene_create(r->slug);
+    }
+    return r->scene;
+}
+
+embi_frame *embi_frame_begin_scene(embi_renderer *r, uint32_t width_px, uint32_t height_px, float device_scale, bool region,
+                                   embi_dev_rect damage)
+{
+    embi_scene *sc = embi_renderer_scene(r);
+    const embi_dev_rect none = {0, 0, 0, 0};
+    return embi_frame_open(r, width_px, height_px, device_scale, region,
+                           region ? embi_damage_clip(width_px, height_px, damage) : none, sc);
+}
+
+/* Starts a capture at the current ends of the arrays. The frame's caches that hand out earlier indices (the degenerate
+ * transform, the clip folds) are forgotten, so the capture's records only name each other, xform 0 and clip 0. */
+static void embi_cap_mark(embi_frame *f)
+{
+    f->cap_p = f->prims.len;
+    f->cap_x = f->xforms.len;
+    f->cap_c = f->clips.len;
+    f->cap_b = f->borders.len;
+    f->cap_g = f->gradients.len;
+    f->cap_s = f->stops.len;
+    f->degenerate_xform = 0;
+    for (int i = 0; i < 4; i++) {
+        f->fold_parent[i] = 0;
+        f->fold_result[i] = 0;
+    }
+    f->cap_dropped = false;
+    embi_vec_clear(&f->cap_slugs);
+}
+
+/* Ends the capture in progress: its records become a chunk of the scene (key 0: volatile; a volatile capture with no prims
+ * makes none), listed in the frame's order, and the arrays go back to the marks. */
+static void embi_cap_take(embi_frame *f, uint64_t key, uint64_t check, const int32_t bounds[4])
+{
+    if (f->cap_dropped || f->overflow) {
+        key = 0; /* incomplete: never kept, so the next frame records it again (as a frame without the scene would) */
+    }
+    const uint32_t np = f->prims.len - f->cap_p;
+    if (np > 0 || key != 0) {
+        const embi_scene_capture cap = {
+            .prims = f->prims.data + f->cap_p,
+            .tags = f->tags.data + f->cap_p,
+            .np = np,
+            .xforms = f->xforms.data + f->cap_x,
+            .nx = f->xforms.len - f->cap_x,
+            .x0 = f->cap_x,
+            .clips = f->clips.data + f->cap_c,
+            .nc = f->clips.len - f->cap_c,
+            .c0 = f->cap_c,
+            .borders = f->borders.data + f->cap_b,
+            .nb = f->borders.len - f->cap_b,
+            .b0 = f->cap_b,
+            .grads = f->gradients.data + f->cap_g,
+            .ng = f->gradients.len - f->cap_g,
+            .g0 = f->cap_g,
+            .stops = f->stops.data + f->cap_s,
+            .ns = f->stops.len - f->cap_s,
+            .s0 = f->cap_s,
+            .texs = f->texs.data,
+            .ntexs = f->texs.len,
+            .slugs = f->cap_slugs.data,
+            .nslugs = f->cap_slugs.len,
+        };
+        const uint32_t id = embi_scene_add(f->scene, &cap, key, check, bounds);
+        if (id == EMBI_SCENE_NONE) {
+            embi_log_error("render: the retained scene is full; the frame is drawn again without it and the scene is rebuilt");
+            f->overflow = true;
+            f->scene_failed = true;
+        } else {
+            embi_vec_push(&f->order, id);
+        }
+    }
+    f->prims.len = f->cap_p;
+    f->tags.len = f->cap_p;
+    f->xforms.len = f->cap_x;
+    if (f->xstill.len > f->cap_x) {
+        f->xstill.len = f->cap_x;
+    }
+    f->clips.len = f->cap_c;
+    f->clip_depth.len = f->cap_c;
+    f->borders.len = f->cap_b;
+    f->gradients.len = f->cap_g;
+    f->stops.len = f->cap_s;
+    embi_cap_mark(f);
+}
+
+bool embi_frame_chunk_use(embi_frame *f, uint64_t key, uint64_t check)
+{
+    if (f == nullptr || f->scene == nullptr || f->cap_keyed) {
+        return false;
+    }
+    embi_cap_take(f, 0, 0, nullptr);
+    f->next_volatile = false;
+    const uint32_t id = embi_scene_lookup(f->scene, key);
+    if (id == EMBI_SCENE_NONE) {
+        return false;
+    }
+    if (f->scene->chunks.data[id].check != check) {
+        /* What the key does not cover changed (an image's region): recorded again. A chunk this frame already lists stays
+         * (its prims are drawn by this frame); the new recording is then drawn this frame only. */
+        bool listed = false;
+        for (uint32_t i = 0; i < f->order.len && !listed; i++) {
+            listed = f->order.data[i] == id;
+        }
+        if (listed) {
+            f->next_volatile = true;
+        } else {
+            embi_scene_drop(f->scene, id);
+        }
+        return false;
+    }
+    embi_vec_push(&f->order, id);
+    return true;
+}
+
+void embi_frame_chunk_begin(embi_frame *f)
+{
+    if (f == nullptr || f->scene == nullptr || f->cap_keyed) {
+        return;
+    }
+    embi_cap_take(f, 0, 0, nullptr);
+    f->cap_keyed = true;
+}
+
+void embi_frame_chunk_end(embi_frame *f, uint64_t key, uint64_t check, const int32_t bounds[4])
+{
+    if (f == nullptr || f->scene == nullptr || !f->cap_keyed) {
+        return;
+    }
+    f->cap_keyed = false;
+    const bool vol = f->next_volatile;
+    f->next_volatile = false;
+    embi_cap_take(f, vol ? 0u : key != 0 ? key : 1u, check, bounds);
+}
+
+void embi_frame_chunk_touch(embi_frame *f, uint64_t key)
+{
+    if (f != nullptr && f->scene != nullptr) {
+        (void)embi_scene_lookup(f->scene, key);
+    }
+}
+
+void embi_frame_note_dropped(embi_frame *f)
+{
+    if (f != nullptr) {
+        f->cap_dropped = true;
+    }
+}
+
+embi_slug *embi_renderer_slug(embi_renderer *r)
+{
+    return r != nullptr ? r->slug : nullptr;
+}
+
+bool embi_renderer_scene_failed(const embi_renderer *r)
+{
+    return r != nullptr && r->scene_failed;
+}
+
+/* The texture of a scene texture id, resolved now (the blank array for none). */
+static SDL_GPUTexture *embi_scene_batch_texture(const embi_renderer *r, uint32_t id)
+{
+    const embi_tex_ref *t = id == EMBI_NO_TEX ? nullptr : embi_scene_texture(r->scene, id);
+    if (t == nullptr) {
+        return r->blank;
+    }
+    SDL_GPUTexture *tex = t->atlas != nullptr ? embi_atlas_texture(t->atlas) : t->tex;
+    return tex != nullptr ? tex : r->blank;
+}
+
+/* Groups the runs of the frame's chunks into batches: a batch ends where the pipeline changes or a run's textures do not fit
+ * the window. Each batch's run table (first instance, first prim per run) goes into r->runs. */
+static void embi_scene_build_batches(embi_renderer *r, const embi_frame *f)
+{
+    embi_vec_clear(&r->batches);
+    embi_vec_clear(&r->runs);
+    const embi_scene *sc = f->scene;
+    for (uint32_t o = 0; o < f->order.len; o++) {
+        const embi_scene_chunk *c = &sc->chunks.data[f->order.data[o]];
+        for (uint32_t k = 0; k < c->nruns; k++) {
+            const embi_scene_run *run = &c->runs[k];
+            if (run->count == 0) {
+                continue;
+            }
+            embi_batch *b = r->batches.len > 0 ? &r->batches.data[r->batches.len - 1] : nullptr;
+            bool cut = b == nullptr || b->pipe != run->pipe;
+            if (!cut) {
+                uint32_t extra = 0;
+                for (uint32_t t = 0; t < run->ntex; t++) {
+                    extra += embi_batch_has_tex(b, run->texs[t]) ? 0u : 1u;
+                }
+                cut = b->ntex + extra > EMBI_DRAW_TEXS;
+            }
+            if (cut) {
+                const embi_batch nb = {.first = r->runs.len / 2u, .count = 0, .nrun = 0, .ntex = 0, .pipe = run->pipe};
+                embi_vec_push(&r->batches, nb);
+                b = &r->batches.data[r->batches.len - 1];
+            }
+            for (uint32_t t = 0; t < run->ntex; t++) {
+                if (!embi_batch_has_tex(b, run->texs[t])) {
+                    b->texs[b->ntex++] = run->texs[t];
+                }
+            }
+            embi_vec_push(&r->runs, b->count);
+            embi_vec_push(&r->runs, run->first);
+            b->count += run->count;
+            b->nrun++;
+        }
+    }
+}
+
+static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target, bool clear,
+                                 uint32_t clear_rgba)
+{
+    embi_renderer *r = f->r;
+    embi_scene *sc = f->scene;
+    embi_renderer_warm_wait(r);
+    if (f->cap_keyed) {
+        f->cap_keyed = false; /* a chunk left open is drawn as a volatile one */
+    }
+    embi_cap_take(f, 0, 0, nullptr);
+    r->frame_open = false;
+    r->last_draws = 0;
+    r->scene_failed = f->scene_failed;
+    if (f->scene_failed) {
+        /* Nothing is drawn, not even the clear of the damage: the caller draws the frame again without the scene. */
+        embi_vec_clear(&f->order);
+        return;
+    }
+    if (!embi_aux_make(r) || cmd == nullptr || target == nullptr) {
+        embi_log_error("render: embi_frame_end: no command buffer, target, sampler or blank texture");
+        return;
+    }
+    if (f->region && !embi_clear_pipeline_ensure(r)) {
+        return;
+    }
+    SDL_GPUDevice *dev = r->dev;
+    if (f->overflow) {
+        embi_vec_clear(&f->order); /* an empty frame rather than a partial one (still cleared when asked) */
+    }
+    if (f->region && (f->damage.w <= 0 || f->damage.h <= 0)) {
+        (void)embi_slug_upload(r->slug, cmd);
+        return;
+    }
+    if (f->region && clear) {
+        /* The clear of the damage (plus a 1 px margin) goes first: an opaque color is a plain fill of the main batch, a
+         * transparent one needs the replacing pipeline. */
+        const float s = f->scale;
+        embi_prim p = {0};
+        p.rect[0] = ((float)f->damage.x - 1.0f) / s;
+        p.rect[1] = ((float)f->damage.y - 1.0f) / s;
+        p.rect[2] = ((float)f->damage.w + 2.0f) / s;
+        p.rect[3] = ((float)f->damage.h + 2.0f) / s;
+        p.kind = EMBI_PRIM_FILL;
+        p.color = clear_rgba;
+        const embi_ptag tag = {.tex = EMBI_NO_TEX, .pipe = (clear_rgba >> 24) == 255u ? EMBI_PIPE_BOX : EMBI_PIPE_CLEAR};
+        const embi_scene_capture cap = {.prims = &p, .tags = &tag, .np = 1};
+        const uint32_t id = embi_scene_add(sc, &cap, 0, 0, nullptr);
+        if (id == EMBI_SCENE_NONE) {
+            /* Without the clear the chunks would draw over the old pixels: the caller draws the frame again without the
+             * scene, as for a chunk that could not be added. */
+            embi_log_error("render: the scene has no room for the clear of the damage; the frame is drawn again without it");
+            f->scene_failed = true;
+            r->scene_failed = true;
+            embi_vec_clear(&f->order);
+            return;
+        }
+        embi_vec_push(&f->order, 0u);
+        SDL_memmove(f->order.data + 1, f->order.data, (size_t)(f->order.len - 1u) * sizeof(uint32_t));
+        f->order.data[0] = id;
+    }
+
+    if (!embi_slug_upload(r->slug, cmd)) {
+        /* The blobs did not reach the GPU, so the chunks' outline prims cannot draw: nothing is drawn, and the scene is
+         * rebuilt so that no chunk keeps prims that point at blobs that were never written. */
+        embi_log_error("render: outline upload failed; the scene frame is dropped");
+        embi_scene_clear(sc);
+        r->scene_failed = true;
+        return;
+    }
+    embi_scene_build_batches(r, f);
+    const uint32_t nb = r->batches.len;
+    uint32_t pipes = 0;
+    for (uint32_t i = 0; i < nb; i++) {
+        pipes |= 1u << r->batches.data[i].pipe;
+    }
+
+    bool ok = embi_scene_gpu_ensure(sc, dev, &r->buffer_creates);
+    for (uint32_t i = 0; i < nb && ok; i++) {
+        if (i >= r->lut_bufs.len) {
+            const embi_gbuf zero = {0};
+            embi_vec_push(&r->lut_bufs, zero);
+        }
+        ok = embi_gbuf_ensure(&r->buffer_creates, dev, &r->lut_bufs.data[i], EMBI_LUT_WORDS * sizeof(uint32_t),
+                              EMBI_LUT_WORDS * sizeof(uint32_t));
+    }
+    const size_t run_bytes = (size_t)r->runs.len * sizeof(uint32_t);
+    ok = ok && embi_gbuf_ensure(&r->buffer_creates, dev, &r->run_buf, run_bytes, EMBI_MAXB_PRIMS);
+    ok = ok && embi_gbuf_ensure(&r->buffer_creates, dev, &r->frame_buf, sizeof(embi_frame_params), 256);
+    ok = ok && embi_gbuf_ensure(&r->buffer_creates, dev, &r->slug_dummy, 16, 16);
+    for (int i = 0; i < 3; i++) {
+        ok = ok && embi_gbuf_ensure(&r->buffer_creates, dev, &r->chan_buf[i], 16, 16);
+    }
+    const size_t off_scene = 0;
+    const size_t off_runs = embi_align16(off_scene + (ok ? embi_scene_dirty_bytes(sc) : 0));
+    const size_t off_frame = embi_align16(off_runs + run_bytes);
+    const size_t off_chan = embi_align16(off_frame + sizeof(embi_frame_params));
+    const size_t off_luts = off_chan + 3u * 16u;
+    const size_t total = off_luts + (size_t)nb * EMBI_LUT_WORDS * sizeof(uint32_t);
+    ok = ok && embi_upload_ensure(r, total);
+    if (!ok) {
+        embi_log_error("render: embi_frame_end: scene buffer setup failed, frame dropped");
+        return;
+    }
+    size_t base = 0;
+    uint8_t *mapped = embi_upload_map(r, total, &base);
+    if (mapped == nullptr) {
+        embi_log_error("render: SDL_MapGPUTransferBuffer failed: %s", SDL_GetError());
+        return;
+    }
+    embi_scene_gpu_write(sc, mapped + off_scene, base + off_scene);
+    if (run_bytes > 0) {
+        SDL_memcpy(mapped + off_runs, r->runs.data, run_bytes);
+    }
+    const embi_frame_params fp = {.viewport = {(float)f->w, (float)f->h}, .pad = {0.0f, 0.0f}};
+    SDL_memcpy(mapped + off_frame, &fp, sizeof fp);
+    {
+        const float side = f->text_aa == EMBI_TEXT_AA_LCD_BGR ? -1.0f : 1.0f;
+        for (uint32_t c = 0; c < 3u; c++) {
+            const float chan[4] = {side * ((float)c - 1.0f) / 3.0f, 0.0f, 0.0f, 0.0f};
+            SDL_memcpy(mapped + off_chan + 16u * c, chan, sizeof chan);
+        }
+    }
+    for (uint32_t i = 0; i < nb; i++) {
+        const embi_batch *b = &r->batches.data[i];
+        uint32_t lut[EMBI_LUT_WORDS];
+        for (uint32_t k = 0; k < EMBI_LUT_WORDS; k++) {
+            lut[k] = UINT32_MAX;
+        }
+        for (uint32_t k = 0; k < b->ntex; k++) {
+            lut[k] = b->texs[k];
+        }
+        lut[EMBI_LUT_RUN0] = b->first;
+        lut[EMBI_LUT_NRUN] = b->nrun;
+        lut[14] = 0;
+        lut[15] = 0;
+        SDL_memcpy(mapped + off_luts + (size_t)i * sizeof lut, lut, sizeof lut);
+    }
+    SDL_UnmapGPUTransferBuffer(dev, r->upload);
+
+    /* Staged uploads and growth copies of the atlases the batches sample, before the copies and the pass. */
+    for (uint32_t i = 0; i < nb; i++) {
+        const embi_batch *b = &r->batches.data[i];
+        for (uint32_t k = 0; k < b->ntex; k++) {
+            const embi_tex_ref *t = embi_scene_texture(sc, b->texs[k]);
+            if (t != nullptr && t->owner != nullptr && !embi_atlas_flush(t->owner, cmd)) {
+                embi_log_error("render: embi_frame_end: an atlas upload or growth copy failed");
+            }
+        }
+    }
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(cmd);
+    if (cp == nullptr) {
+        embi_log_error("render: SDL_BeginGPUCopyPass failed: %s", SDL_GetError());
+        embi_scene_dirty_all(sc); /* the writes above never reach the GPU */
+        return;
+    }
+    embi_scene_gpu_upload(sc, cp, r->upload);
+    const struct {
+        SDL_GPUBuffer *buf;
+        size_t off;
+        size_t bytes;
+    } segs[] = {
+        {r->run_buf.buf, off_runs, run_bytes},
+        {r->frame_buf.buf, off_frame, sizeof(embi_frame_params)},
+        {r->chan_buf[0].buf, off_chan, 16u},
+        {r->chan_buf[1].buf, off_chan + 16u, 16u},
+        {r->chan_buf[2].buf, off_chan + 32u, 16u},
+    };
+    for (size_t i = 0; i < sizeof segs / sizeof segs[0]; i++) {
+        if (segs[i].bytes == 0) {
+            continue;
+        }
+        const SDL_GPUTransferBufferLocation src = {.transfer_buffer = r->upload, .offset = (Uint32)(base + segs[i].off)};
+        const SDL_GPUBufferRegion dst = {.buffer = segs[i].buf, .offset = 0, .size = (Uint32)segs[i].bytes};
+        SDL_UploadToGPUBuffer(cp, &src, &dst, false);
+    }
+    for (uint32_t i = 0; i < nb; i++) {
+        const SDL_GPUTransferBufferLocation src = {
+            .transfer_buffer = r->upload,
+            .offset = (Uint32)(base + off_luts + (size_t)i * EMBI_LUT_WORDS * sizeof(uint32_t)),
+        };
+        const SDL_GPUBufferRegion dst = {
+            .buffer = r->lut_bufs.data[i].buf,
+            .offset = 0,
+            .size = EMBI_LUT_WORDS * sizeof(uint32_t),
+        };
+        SDL_UploadToGPUBuffer(cp, &src, &dst, false);
+    }
+    SDL_EndGPUCopyPass(cp);
+
+    if ((pipes & (1u << EMBI_PIPE_LCD)) != 0u && r->lcd_pipeline[0] == nullptr && !r->lcd_failed) {
+        if (!embi_make_lcd_pipelines(r)) {
+            r->lcd_failed = true;
+            embi_log_error("render: LCD text pipelines failed; LCD text draws with one pass");
+        }
+    }
+    if ((pipes & (1u << EMBI_PIPE_DSTIN)) != 0u && r->dstin_pipeline == nullptr && !r->dstin_failed) {
+        r->dstin_pipeline = embi_make_dstin_pipeline(r);
+        if (r->dstin_pipeline == nullptr) {
+            r->dstin_failed = true;
+        }
+    }
+
+    const float a = (float)((clear_rgba >> 24) & 255u) / 255.0f;
+    const SDL_GPUColorTargetInfo color = {
+        .texture = target,
+        .clear_color = {.r = (float)(clear_rgba & 255u) / 255.0f * a,
+                        .g = (float)((clear_rgba >> 8) & 255u) / 255.0f * a,
+                        .b = (float)((clear_rgba >> 16) & 255u) / 255.0f * a,
+                        .a = a},
+        .load_op = (clear && !f->region) ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
+        .store_op = SDL_GPU_STOREOP_STORE,
+    };
+    SDL_GPURenderPass *pass = embi_gpu_begin_render_pass(cmd, &color, 1, nullptr);
+    if (pass == nullptr) {
+        embi_log_error("render: SDL_BeginGPURenderPass failed: %s", SDL_GetError());
+        return;
+    }
+    if (f->region) {
+        const SDL_Rect sr = {f->damage.x, f->damage.y, f->damage.w, f->damage.h};
+        SDL_SetGPUScissor(pass, &sr);
+    }
+    SDL_GPUBuffer *slug_buf = embi_slug_buffer(r->slug);
+    if (slug_buf == nullptr) {
+        slug_buf = r->slug_dummy.buf;
+    }
+    SDL_GPUBuffer *sprims = embi_scene_buffer(sc, EMBI_SB_PRIMS);
+    SDL_GPUBuffer *sxf = embi_scene_buffer(sc, EMBI_SB_XFORMS);
+    SDL_GPUBuffer *sbd = embi_scene_buffer(sc, EMBI_SB_BORDERS);
+    uint32_t draws = 0;
+    uint32_t prims = 0;
+    SDL_GPUGraphicsPipeline *bound = nullptr;
+    for (uint32_t i = 0; i < nb; i++) {
+        const embi_batch *b = &r->batches.data[i];
+        SDL_GPUTextureSamplerBinding ts[EMBI_DRAW_TEXS];
+        for (uint32_t k = 0; k < EMBI_DRAW_TEXS; k++) {
+            ts[k].texture = embi_scene_batch_texture(r, k < b->ntex ? b->texs[k] : EMBI_NO_TEX);
+            ts[k].sampler = r->sampler;
+        }
+        SDL_BindGPUFragmentSamplers(pass, 0, ts, EMBI_DRAW_TEXS);
+        SDL_GPUBuffer *vs_bufs[6] = {sprims, sxf, r->frame_buf.buf, r->lut_bufs.data[i].buf, sbd, r->run_buf.buf};
+        SDL_BindGPUVertexStorageBuffers(pass, 0, vs_bufs, 6);
+        const bool three = b->pipe == EMBI_PIPE_LCD && r->lcd_pipeline[0] != nullptr;
+        const uint32_t passes = three ? 3u : 1u;
+        for (uint32_t c = 0; c < passes; c++) {
+            SDL_GPUGraphicsPipeline *pl = b->pipe == EMBI_PIPE_CLEAR ? r->clear_pipeline
+                                          : three                   ? r->lcd_pipeline[c]
+                                          : b->pipe == EMBI_PIPE_DSTIN && r->dstin_pipeline != nullptr ? r->dstin_pipeline
+                                                                    : r->pipeline;
+            if (pl != bound) {
+                SDL_BindGPUGraphicsPipeline(pass, pl);
+                bound = pl;
+            }
+            SDL_GPUBuffer *fs_bufs[8] = {sprims,
+                                         sxf,
+                                         embi_scene_buffer(sc, EMBI_SB_CLIPS),
+                                         sbd,
+                                         embi_scene_buffer(sc, EMBI_SB_GRADIENTS),
+                                         embi_scene_buffer(sc, EMBI_SB_STOPS),
+                                         slug_buf,
+                                         r->chan_buf[three ? c : 1].buf};
+            SDL_BindGPUFragmentStorageBuffers(pass, 0, fs_bufs, 8);
+            embi_gpu_draw(pass, 6, b->count, 0, 0);
+            draws++;
+        }
+        prims += b->count;
+    }
+    SDL_EndGPURenderPass(pass);
+    r->last_draws = draws;
+    r->last_batches = nb;
+    r->last_prims = prims;
 }

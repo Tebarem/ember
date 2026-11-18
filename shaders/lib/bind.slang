@@ -8,8 +8,9 @@
 //
 // Vertex stage (no textures, no uniform buffers): storage buffers, SDL slot k = register k.
 //   0 prims, 1 transforms, 2 frame params (one element), 3 texture lookup table (16 words:
-//   the texture id of each bound slot, see EMBI_DRAW_TEXS), 4 borders (the VS reads the image
-//   records of EMBI_PRIM_IMAGE_REC prims to find their texture id).
+//   the texture id of each bound slot, see EMBI_DRAW_TEXS, then the batch's run table: first run
+//   and count), 4 borders (the VS reads the image records of EMBI_PRIM_IMAGE_REC prims to find
+//   their texture id), 5 run tables (retained scene batches, see box.slang primOf).
 //   SPIR-V set 0 binding k, DXIL t<k> space0, MSL buffer(k). The three targets agree.
 //
 // Fragment stage: SDL puts the sampled textures first (EMBI_DRAW_TEXS = 12 of them, one shared
