@@ -109,6 +109,8 @@ typedef struct embi_frag {
         struct {
             uint8_t inl;         /* BOX: 1 for the piece of an inline box (allocated without ov) */
             uint8_t cut;         /* BOX, not inl: EMBI_CUT_*, the sides where a multi-column container cut the box (multicol.c) */
+            uint8_t logged;      /* BOX and LINE: 1 while the final pass of a layout run has kept its earlier record (lcache.c) */
+            uint8_t lcmark;      /* BOX and LINE: 1 only while the layout cache reclaims fragments (lcache.c lc_reclaim) */
         };
     };
     /* ---- end of the TEXT tier (48 bytes) ---- */

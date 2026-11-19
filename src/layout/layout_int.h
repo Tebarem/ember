@@ -224,9 +224,30 @@ typedef struct embi_reb_old {
     uint64_t rec;
 } embi_reb_old;
 
+/* The out-of-flow records of one layout run that the layout cache keeps (lcache.c). */
+struct embi_lc_seg {
+    uint32_t *idx;      /* the records in order: indices in pool (position.c) */
+    size_t idx_bytes;
+    uint32_t n;
+    void *pool;         /* the distinct records */
+    size_t pool_bytes;
+    size_t pool_rec;    /* the bytes of one record */
+    uint32_t npool;
+    uint32_t *map;      /* npool indices + 1 in the pool of run map_run (embi_lay_pos_push_saved), or nullptr */
+    uint32_t map_run;
+    uint32_t run;       /* the run that made them */
+};
+
 typedef struct embi_lay_doc {
     embi_document *doc;
     bool scrolled;                     /* a scroll offset was set on a fragment (the relayout keeps them: layout.c, W5d2) */
+    /* The scroll offsets found in the fragments by the last layout call (layout.c keeps_collect), while the fragments and
+     * their offsets are the ones it read: no layout rebuilt them (fserial), no offset was set (scroll_epoch). */
+    void *keep_v;
+    uint32_t keep_n, keep_cap;
+    uint64_t keep_fserial, keep_sepoch;
+    const embi_frag *keep_icb;
+    uint32_t keep_walks; /* the calls that had to walk the fragments for them (a count for the tests) */
     embi_lay_pool pool;                /* tents and analyses (see embi_lay_pool) */
     embi_lay_ssum *stab;               /* open-addressed table by style pointer (position.c); emptied with the box tree */
     uint32_t stab_n, stab_cnt;
@@ -236,6 +257,7 @@ typedef struct embi_lay_doc {
     embi_arena ba;   /* boxes and the strings of the box tree */
     embi_arena fa;   /* fragments */
     embi_frag *free_frag;  /* recycled fragments (block.c): an intrusive list through `next` */
+    embi_frag *free_inl, *free_line, *free_text; /* ... of the smaller tiers (the layout cache recycles them) */
     const embi_fmet *mtab[EMBI_MET_SLOTS]; /* interned metrics records of the fragments (embi_lay_met), emptied per layout */
     embi_fext *free_ext;   /* recycled side records, linked through `ext` of the record's sticky field */
     uint32_t frag_allocs;  /* fragments taken from the arena or the free list in the last layout */
@@ -337,15 +359,33 @@ typedef struct embi_lay_doc {
     embi_hashmap lcf;    /* embi_frag * -> index + 1 in lcv of the entry whose layout made the fragment */
     EMBI_VEC(struct embi_lc_ent) lcv;
     EMBI_VEC(struct embi_excl_rect) lcr; /* the exclusion rectangles of the keys */
-    EMBI_VEC(struct embi_lc_bs) lcs;     /* the state of the boxes below each entry (fragment pointers, gutter flags) */
+    EMBI_VEC(struct embi_lc_bs) lcs;     /* the fragment pointers of the boxes below each entry */
+    EMBI_VEC(struct embi_lc_gs) lcg;     /* the gutter flags of the scroll containers below each entry */
     EMBI_VEC(struct embi_lc_ref) lcref;  /* the fragments of other entries inside each entry's fragment tree */
-    EMBI_VEC(uint16_t) lct;              /* the gutter flags of the boxes below the layouts in progress, as they started */
+    EMBI_VEC(uint16_t) lct;              /* the gutter flags of the scroll containers below the layouts in progress, as they started */
+    EMBI_VEC(uint32_t) lcstk;            /* the entries left to visit in a walk up the references */
     uint32_t lc_serial;                  /* the last serial given to an entry */
     uint32_t lc_hits, lc_misses;         /* in the last layout run */
     uint32_t lc_xhits;                   /* ... of which gave back a layout of an earlier run */
+    uint32_t lc_rput;                    /* ... the fragment records the hits wrote back in it */
+    uint32_t lc_rvisit;                  /* ... the references their write-backs visited (a count for the tests) */
+    uint32_t lc_compacts;                /* the times the entries' arrays were compacted (a count for the tests) */
+    uint32_t lc_evicted;                 /* the entries removed by the compactions for their age (a count for the tests) */
+    uint32_t lc_freed;                   /* the fragments of ended entries put on the free lists (a count for the tests) */
+    uint32_t lc_graves_kept;             /* the trees of ended entries left in the arena (a count for the tests) */
+    uint32_t lc_live_states, lc_live_refs, lc_live_ents; /* lcs.len, lcref.len and lcv.len after the last compaction */
+    uint32_t lc_age[8];                  /* lc_serial when each of the last runs started (by run number, lcache.c) */
+    EMBI_VEC(struct embi_lc_grave) lcgrave; /* the trees of the entries that ended since the last run started */
     bool lc_keep;        /* the entries outlive the run: the next layout of the kept tree may reuse them (lcache.c) */
     uint32_t lc_run;     /* the number of the run (an entry made in an earlier one needs EMBI_LC_XRUN to be reused) */
     size_t lc_fa_base;   /* bytes of the fragment arena after the last run that started it empty */
+    EMBI_VEC(struct embi_lc_seg) lcseg;  /* the out-of-flow records of the last runs, oldest first (lcache.c) */
+    /* The final pass of a run whose entries are kept changes fragments in place (the relative offsets, the out-of-flow boxes
+     * it appends, the overflow that grows with them): ulog holds the records of those fragments as they were before it, and
+     * the next run of the kept tree puts them back before it reads an entry (lcache.c). So every fragment an entry reaches is
+     * as the entry's layout left it, whatever the final passes did since. */
+    bool ulog_on;                        /* the final pass of this run logs what it changes */
+    EMBI_VEC(struct embi_lc_undo) ulog;
 } embi_lay_doc;
 
 struct embi_layout_engine {
@@ -399,6 +439,9 @@ typedef struct embi_lctx {
     } cq[EMBI_CQ_DEPTH];
     uint32_t ncq;
     const embi_box *span_k; /* multicol.c: the plain block being laid out in the flow of a multi-column container; its flow is given span_w */
+    /* The multi-column containers whose content is being laid out (block.c). The cut into columns (multicol.c) then moves,
+     * relinks and resizes the fragments that those layouts made, below their tops: the layout cache keeps none of them. */
+    uint32_t mcflow;
     float span_w;
     bool no_pseudo;  /* the document has no generated (pseudo-element) styles: the box build skips the lookups */
     uint32_t bdepth; /* element nesting depth while the box tree is built */
@@ -1084,11 +1127,52 @@ bool embi_lay_lc_keepable(const embi_lay_doc *ld, size_t fa_used);
  * subtree, those of the boxes below b too (b's subtree is about to be built again). */
 void embi_lay_lc_dirty(embi_lay_doc *ld, const embi_box *b);
 void embi_lay_lc_dirty_subtree(embi_lay_doc *ld, const embi_box *b);
+/* The memory the layout cache of a document holds (lcache.c), in bytes: its arrays and maps as allocated, the out-of-flow
+ * records it keeps and the undo log of the last final pass. The fragments its entries hold are in the fragment arena. */
+typedef struct embi_lc_mem {
+    uint32_t entries;      /* entries holding a layout */
+    size_t ents;           /* the entries */
+    size_t states;         /* the box states and gutter flags of their subtrees */
+    size_t refs;           /* their references */
+    size_t maps;           /* the maps by box and by fragment, the key rectangles and the work arrays */
+    size_t seg;            /* the out-of-flow records of earlier runs */
+    size_t ulog;           /* the undo log */
+    size_t total;
+} embi_lc_mem;
+void embi_lay_lc_mem(const embi_lay_doc *ld, embi_lc_mem *out);
 /* Test switch: enables or disables the layout cache (overrides EMBER_NO_LAYOUT_CACHE). */
 void embi_lay_set_cache_enabled(bool on);
 bool embi_lay_cache_enabled(void);
-/* position.c: the out-of-flow records [from, to) of this layout are made again (a cached layout that made them). */
+/* Test switch: the bytes of out-of-flow records of earlier runs the cache keeps (0: the default, LC_SEG_BYTES_MAX). */
+void embi_lay_lc_set_seg_budget(size_t bytes);
+/* Test switch: the box states past twice the live ones at which the entries are compacted (0: the default, LC_COMPACT_MIN). */
+void embi_lay_lc_set_compact_min(uint32_t states);
+/* position.c: the out-of-flow records [from, to) of this layout are made again (a cached layout of this layout that made
+ * them); records [from, to) of an earlier layout, kept by embi_lay_lc_keep_pos, are made again in this one. */
 void embi_lay_pos_replay(embi_lctx *c, uint32_t from, uint32_t to);
+void embi_lay_pos_push_saved(embi_lctx *c, struct embi_lc_seg *g, uint32_t from, uint32_t to);
+/* lcache.c: the final pass of a run whose entries are kept hands over the arrays of its out-of-flow records (g: map unset),
+ * which the entries made in the run index; they are freed when the cache no longer keeps them. */
+void embi_lay_lc_keep_pos(embi_lay_doc *ld, const struct embi_lc_seg *g);
+/* lcache.c: the final pass is about to change the fragment f in place (position.c); its record is kept for the next run
+ * (ld->ulog). A box or line fragment is kept once per pass (logged); a text fragment, which has no room for the flag, each
+ * time (the oldest record is the one put back). */
+void embi_lay_lc_touch(embi_lay_doc *ld, embi_frag *f);
+/* ... and the final pass is about to change the extension record of f (a z-index): it is kept too, each time. */
+void embi_lay_lc_touch_ext(embi_lay_doc *ld, embi_frag *f);
+static inline void embi_lay_lc_touch_if(embi_lay_doc *ld, embi_frag *f)
+{
+    if (ld->ulog_on && (f->kind == EMBI_FK_TEXT || f->logged == 0)) {
+        embi_lay_lc_touch(ld, f);
+    }
+}
+/* lcache.c: the record of the fragment f was changed outside a layout run (a scroll offset set on it): the entries whose
+ * trees hold it below their top write their records back on their next hit. */
+void embi_lay_lc_wrote(embi_lay_doc *ld, const embi_frag *f);
+/* lcache.c: no entry is known to hold its records any more (after a partial relayout, which changes fragments in place). */
+void embi_lay_lc_unclean_all(embi_lay_doc *ld);
+/* block.c: puts the one fragment f (and its side record) on the free list of its tier; f->box is not read. */
+void embi_lay_frag_recycle(embi_lay_doc *ld, embi_frag *f);
 /* block.c: puts the fragment tree rooted at f on the free lists of the document. */
 void embi_lay_release_frags(embi_lay_doc *ld, embi_frag *f);
 

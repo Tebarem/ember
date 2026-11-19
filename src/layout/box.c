@@ -3321,5 +3321,10 @@ bool embi_lay_rebuild_element(embi_lctx *c, embi_element *el, embi_box *old)
         k->next = nb;
     }
     el->box = nb;
+    /* A block inside an inline element splits it, and the inline's first box is the block when the inline starts with it
+     * (split_inline): the inline elements around it point to the new box as well. */
+    for (embi_node *p = el->base.parent; p != nullptr && embi_is_element(p) && embi_as_element(p)->box == old; p = p->parent) {
+        embi_as_element(p)->box = nb;
+    }
     return true;
 }
