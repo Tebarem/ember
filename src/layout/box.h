@@ -115,6 +115,9 @@ enum {
 /* tflags of a form control (never a table box): the control has a text baseline of its own, the one of its text centred in
  * the content box (a text field, a drop-down select), where the other controls align on their bottom margin edge. */
 #define EMBI_TF_CTLBASE 0x10u
+/* tflags of a text box (never a table box): the layout made it in the fragment arena (an ellipsis, a hyphen), as a part of the
+ * text of its parent; no box tree holds it (embi_lay_doc.ltb). */
+#define EMBI_TF_LTB 0x20u
 
 /* The box record is 72 bytes, and a text box 64 (W3p). The fields of a text run (text, lt, text_len, in
  * TEXT and MARKER boxes) share the bytes of the fields of the other boxes (first, frag, min_c, max_c), which

@@ -235,6 +235,10 @@ typedef struct embi_lay_doc {
     uint32_t ifc_depth;
     embi_arena ba;   /* boxes and the strings of the box tree */
     embi_arena fa;   /* fragments */
+    /* The boxes a layout makes in fa (the ellipses of text-overflow and of a line clamp, the hyphens at soft hyphens), each
+     * with the box of the tree whose style it took: no box tree holds them, so the style refresh of a kept tree (incr.c) finds
+     * them here. Emptied when fa is rewound. */
+    EMBI_VEC(struct { struct embi_box *box; const struct embi_box *owner; }) ltb;
     embi_frag *free_frag;  /* recycled fragments (block.c): an intrusive list through `next` */
     const embi_fmet *mtab[EMBI_MET_SLOTS]; /* interned metrics records of the fragments (embi_lay_met), emptied per layout */
     embi_fext *free_ext;   /* recycled side records, linked through `ext` of the record's sticky field */

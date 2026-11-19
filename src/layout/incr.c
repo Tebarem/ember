@@ -144,6 +144,19 @@ static bool refresh_element(embi_style_engine *se, const embi_style_change *ch)
     return true;
 }
 
+/* The boxes the layout made in the fragment arena (ellipses, hyphens: embi_lay_doc.ltb) take the style their owner box has now:
+ * the refresh above does not reach them, and the style they had is freed when the grave is released. A box whose owner was
+ * built again belongs to fragments that are laid out again too. */
+static void refresh_layout_boxes(embi_lay_doc *ld)
+{
+    for (uint32_t i = 0; i < ld->ltb.len; i++) {
+        const embi_box *o = ld->ltb.data[i].owner;
+        if (o != nullptr && o->style != nullptr && ld->ltb.data[i].box->style != o->style) {
+            ld->ltb.data[i].box->style = o->style;
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ the layout context */
 
 /* A layout context for the work outside layout_run (surgery builds boxes, the partial relayout lays them out): what
@@ -696,6 +709,7 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
             pdirty_push(ld, ch->el, ch->colors, ch->color_only);
         }
     }
+    refresh_layout_boxes(ld);
     /* CF1: an element whose paint-only attribute changed is painted again (its boxes and fragments stay) */
     for (uint32_t i = 0; i < d.norigins && !ld->pover; i++) {
         if (d.origins[i].bits == EMBI_ORIG_PAINT) {

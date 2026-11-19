@@ -704,6 +704,9 @@ void embi_inval_children(embi_docstate *ds, embi_node *parent, embi_node *fa, em
     if (parent->type != EMBI_NODE_ELEMENT) {
         if (parent->type == EMBI_NODE_DOCUMENT) {
             ds->full = true; /* the top level changed */
+            /* No element records it: the root element that left and came back has a style of its own again, which the boxes
+             * kept from before do not hold. The consumers of the change set start from a full build. */
+            ds->lost = true;
         }
         return;
     }
