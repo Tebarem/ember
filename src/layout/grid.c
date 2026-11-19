@@ -643,12 +643,19 @@ static bool lay_at(embi_lctx *c, embi_box *k, float avail, float cbw, float cbh,
     embi_box *sb = c->force_box;
     float sw = c->force_w, sh = c->force_h;
     bool swset = c->force_wset, shset = c->force_hset, shn = c->force_hnone;
+    /* The flags that qualify the forced sizes are for the box that set them: a flex item's soft height (flex.c) does not
+     * make the stretched row of a grid item inside it indefinite. */
+    bool shsoft = c->force_hsoft, snomm = c->force_nominmaxw;
+    const embi_box *shraw = c->hraw_box;
     c->force_box = k;
     c->force_wset = fw;
     c->force_w = w;
     c->force_hset = fh;
     c->force_h = h;
     c->force_hnone = hnone;
+    c->force_hsoft = false;
+    c->force_nominmaxw = false;
+    c->hraw_box = nullptr;
     embi_lay_clear_frags(c, k);
     memset(r, 0, sizeof *r);
     embi_lay_box(c, k, &cs, r);
@@ -658,6 +665,9 @@ static bool lay_at(embi_lctx *c, embi_box *k, float avail, float cbw, float cbh,
     c->force_wset = swset;
     c->force_hset = shset;
     c->force_hnone = shn;
+    c->force_hsoft = shsoft;
+    c->force_nominmaxw = snomm;
+    c->hraw_box = shraw;
     return r->frag != nullptr;
 }
 

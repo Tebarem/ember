@@ -1074,6 +1074,7 @@ bool embi_lay_partial(embi_layout_engine *e, embi_lay_doc *ld, embi_document *do
         return false;
     }
     ld->lc_on = false; /* the layout cache (lcache.c) is for whole runs */
+    embi_lay_lc_unclean_all(ld); /* the fragments change in place here */
     pst s;
     memset(&s, 0, sizeof s);
     s.e = e;

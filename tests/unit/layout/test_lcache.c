@@ -304,8 +304,8 @@ EMB_TEST(scrollbar_gutters_appear_and_go)
  * template and the right panel's width change, and the boxes of the grid items are kept (a box rebuilt in a grid takes the
  * rebuild up to the nearest block, the body). The cache's entries outlive the layout run while the box tree is kept: the
  * header, and the right panel when its width comes back to an earlier one, are given back from an earlier run. The rows
- * that are relatively positioned or hold absolutely positioned boxes are moved by the final pass of each run, so an entry
- * above them serves only its own run. */
+ * that are relatively positioned or hold absolutely positioned boxes are moved by the final pass of each run in place: the
+ * cache puts their fragments back before the next run reads an entry (test_lcache_runs.c). */
 static const char *k_split =
     "<style>:root{--lw:180px;--rw:220px} html,body{height:100%;margin:0} body{display:flex;flex-direction:column;font-size:13px} "
     "header{display:flex;gap:6px;padding:4px} header .sp{flex:1} "

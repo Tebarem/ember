@@ -246,11 +246,16 @@ static void doc_drop_tree(embi_lay_doc *ld)
 static void doc_reset(embi_lay_doc *ld, bool keep_frags)
 {
     if (!keep_frags) {
+        /* The free lists and the interned metrics records are in the arena: they go with it. While it is kept they stay
+         * (the layout cache puts the fragments of the entries that ended on the free lists, lcache.c). */
         embi_lay_rewind(&ld->fa);
+        ld->free_frag = nullptr;
+        ld->free_inl = nullptr;
+        ld->free_line = nullptr;
+        ld->free_text = nullptr;
+        ld->free_ext = nullptr;
+        memset(ld->mtab, 0, sizeof ld->mtab);
     }
-    ld->free_frag = nullptr;
-    ld->free_ext = nullptr;
-    memset(ld->mtab, 0, sizeof ld->mtab);
     ld->icb = nullptr;
     ld->tgen++;
     embi_lay_incr_records_reset(ld); /* W6b: the fragments they describe are gone */
@@ -285,6 +290,7 @@ static void doc_destroy(embi_lay_doc *ld)
     embi_arena_free(&ld->fa);
     embi_lay_incr_records_free(ld);
     embi_lay_lc_free(ld);
+    SDL_free(ld->keep_v);
     embi_free(ld, sizeof *ld);
 }
 
@@ -426,6 +432,7 @@ void embi_layout_frag_set_scroll(embi_layout_engine *e, const embi_document *doc
     if (ld == nullptr || f == nullptr) {
         return;
     }
+    embi_lay_lc_wrote(ld, f); /* (the extension record may be made here too) */
     embi_fext *x = embi_lay_frag_ext(ld, f);
     if (x != nullptr) {
         if (x->sx != sx || x->sy != sy) {
@@ -894,12 +901,48 @@ static void keeps_collect(lay_keeps *k, const embi_frag *f)
     }
 }
 
+/* The offsets of the fragments of ld: those the last call found while they are still the same (a run of layout calls that
+ * do not rebuild the fragments, as the reads of a script between two changes are, finds them once), else found again and
+ * kept for the next call. */
+static void keeps_found(lay_keeps *k, embi_lay_doc *ld)
+{
+    if (ld->keep_icb == ld->icb && ld->keep_fserial == ld->fserial && ld->keep_sepoch == ld->scroll_epoch) {
+        const lay_keep *v = ld->keep_v;
+        for (uint32_t i = 0; i < ld->keep_n; i++) {
+            keeps_push(k, v[i].el, v[i].pe, v[i].sx, v[i].sy);
+        }
+        return;
+    }
+    uint32_t n0 = k->n;
+    ld->keep_walks++;
+    keeps_collect(k, ld->icb);
+    uint32_t n = k->n - n0;
+    if (n > ld->keep_cap) {
+        void *nv = SDL_malloc(n * sizeof(lay_keep));
+        if (nv == nullptr) {
+            ld->keep_icb = nullptr;
+            return;
+        }
+        SDL_free(ld->keep_v);
+        ld->keep_v = nv;
+        ld->keep_cap = n;
+    }
+    if (n > 0) {
+        SDL_memcpy(ld->keep_v, k->v + n0, n * sizeof(lay_keep));
+    }
+    ld->keep_n = n;
+    ld->keep_icb = ld->icb;
+    ld->keep_fserial = ld->fserial;
+    ld->keep_sepoch = ld->scroll_epoch;
+}
+
 static void keeps_apply(embi_layout_engine *e, embi_document *doc, embi_lay_doc *ld, const lay_keeps *k, embi_frag *f,
                         bool top)
 {
     if (top) {
         for (uint32_t i = 0; i < k->n; i++) {
             if (k->v[i].el == nullptr) {
+                embi_lay_lc_wrote(ld, f);
                 embi_fext *x = embi_lay_frag_ext(ld, f);
                 if (x != nullptr) {
                     /* Clamp to the new scroll range, as a browser does after layout (embi_scroll_max_root). */
@@ -924,6 +967,7 @@ static void keeps_apply(embi_layout_engine *e, embi_document *doc, embi_lay_doc 
                     }
                     float sx = k->v[i].sx < 0.0f ? 0.0f : (k->v[i].sx > mx ? mx : k->v[i].sx);
                     float sy = k->v[i].sy < 0.0f ? 0.0f : (k->v[i].sy > my ? my : k->v[i].sy);
+                    embi_lay_lc_wrote(ld, c);
                     embi_fext *x = embi_lay_frag_ext(ld, c);
                     if (x != nullptr) {
                         x->sx = sx;
@@ -1011,7 +1055,7 @@ bool embi_layout_document(embi_layout_engine *e, embi_document *doc)
         if (isx != 0.0f || isy != 0.0f) {
             keeps_push(&keep, nullptr, 0, isx, isy);
         }
-        keeps_collect(&keep, oi);
+        keeps_found(&keep, old);
         old->scrolled = false; /* the flag describes the new layout: keeps_apply sets it again for each offset it gives */
     }
     bool ok = layout_document_run(e, doc);

@@ -95,6 +95,13 @@ embi_frag *embi_lay_new_frag(embi_lctx *c, embi_box *b, uint8_t kind)
         c->ld->free_frag = f->next;
         c->ld->frag_reused++;
         memset(f, 0, sizeof *f);
+    } else if (tier != EMBI_FSZ_FULL &&
+               *(tier == EMBI_FSZ_INLINE ? &c->ld->free_inl : tier == EMBI_FSZ_LINE ? &c->ld->free_line : &c->ld->free_text) != nullptr) {
+        embi_frag **fl = tier == EMBI_FSZ_INLINE ? &c->ld->free_inl : tier == EMBI_FSZ_LINE ? &c->ld->free_line : &c->ld->free_text;
+        f = *fl;
+        *fl = f->next;
+        c->ld->frag_reused++;
+        memset(f, 0, tier);
     } else {
 #ifdef EMBI_LAY_ASAN
         /* Sanitizer builds allocate the whole record and poison what lies past the tier. */
@@ -1117,6 +1124,24 @@ static float block_width(embi_lctx *c, embi_box *b, const embi_cs *cs, float edg
     return cw;
 }
 
+void embi_lay_frag_recycle(embi_lay_doc *ld, embi_frag *f)
+{
+    if ((f->flags & EMBI_FF_TABLE) != 0) {
+        return; /* a table fragment's record is larger (embi_tfrag): left in the arena */
+    }
+    embi_fext *x = embi_frag_ext(f);
+    if (x != nullptr) {
+        x->sticky = (struct embi_sticky *)ld->free_ext;
+        ld->free_ext = x;
+    }
+    embi_frag **fl = f->kind == EMBI_FK_TEXT ? &ld->free_text
+                     : f->kind == EMBI_FK_LINE ? &ld->free_line
+                     : f->inl != 0            ? &ld->free_inl
+                                              : &ld->free_frag;
+    f->next = *fl;
+    *fl = f;
+}
+
 /* Puts the fragments of the tree rooted at f on the free list of the document. */
 static void frag_release(embi_lay_doc *ld, embi_frag *f)
 {
@@ -1506,6 +1531,7 @@ static void block_pass(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *
         memset(&mci, 0, sizeof mci);
         embi_lay_mc_geom(c, b, cw, &mci.g);
         cw_in = mci.g.colw;
+        c->mcflow++; /* (until the cut below) */
     }
     float ch = 0;
     float bl1 = NAN, bl2 = NAN;
@@ -1585,6 +1611,9 @@ static void block_pass(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *
         if (!isnan(bl1)) {
             bl2 = bl1;
         }
+    }
+    if (mc) {
+        c->mcflow--;
     }
 
     /* The padding-end edges are part of the scrollable overflow (in the inline and block axes). */

@@ -70,12 +70,16 @@ typedef struct embi_icache_ent {
 } embi_icache_ent;
 
 struct embi_pos {
-    EMBI_VEC(embi_pos_rec) recs;
-    /* box -> index in recs of its last record. Kept current as records are pushed, also while the
-     * records are being placed (a placed box's layout pushes more). Allocation failure aborts in
-     * the base allocator (embi_oom), so a put never fails for memory: its false result only means
-     * that the key was already there and its value was replaced. */
+    /* The records in order, as indices in pool: a layout given back by the layout cache makes the records of the layout it
+     * gives back again, which copies their indices (the same box is often given back several times in a run). */
+    EMBI_VEC(uint32_t) recs;
+    EMBI_VEC(embi_pos_rec) pool;
+    /* box -> index in recs of its last record. Built when the placement starts (the layouts before only push records:
+     * a hit of the layout cache copies a whole range), then kept current as the placed boxes' layouts push more.
+     * Allocation failure aborts in the base allocator (embi_oom), so a put never fails for memory: its false result only
+     * means that the key was already there and its value was replaced. */
     embi_hashmap last;
+    bool placing;
     EMBI_VEC(embi_icache_ent) ic;
     embi_hashmap icmap; /* inline box -> index in ic */
     bool ic_ready;      /* ic covers the fragments placed so far (built on first use) */
@@ -604,20 +608,81 @@ void embi_lay_abspos_at(embi_lctx *c, embi_box *k, embi_box *sbox, float sx, flo
         memcpy(r.cb, cb, sizeof r.cb);
     }
     uint32_t idx = p->recs.len;
-    embi_vec_push(&p->recs, r);
-    (void)embi_hashmap_put(&p->last, (uint64_t)(uintptr_t)k, idx);
+    embi_vec_push(&p->pool, r);
+    embi_vec_push(&p->recs, p->pool.len - 1u);
+    if (p->placing) {
+        (void)embi_hashmap_put(&p->last, (uint64_t)(uintptr_t)k, idx);
+    }
+}
+
+static embi_pos_rec *rec_at(struct embi_pos *p, uint32_t i) {
+    return &p->pool.data[p->recs.data[i]];
+}
+
+/* Appends the record indices [from, to) of src (the records' own indices included). */
+static void pos_append(struct embi_pos *p, const uint32_t *src, uint32_t from, uint32_t to) {
+    uint32_t n = to - from, at = p->recs.len;
+    const bool self = src == p->recs.data;
+    embi_vec_reserve(&p->recs, at + n);
+    if (self) {
+        src = p->recs.data; /* moved by the reserve */
+    }
+    memcpy(p->recs.data + at, src + from, (size_t)n * sizeof *src);
+    p->recs.len = at + n;
+    if (p->placing) {
+        for (uint32_t i = at; i < at + n; i++) {
+            (void)embi_hashmap_put(&p->last, (uint64_t)(uintptr_t)rec_at(p, i)->box, i);
+        }
+    }
 }
 
 void embi_lay_pos_replay(embi_lctx *c, uint32_t from, uint32_t to) {
     struct embi_pos *p = c->pos;
-    if (p == nullptr || to > p->recs.len) {
+    if (p == nullptr || to > p->recs.len || from >= to) {
         return;
     }
+    pos_append(p, p->recs.data, from, to);
+}
+
+void embi_lay_pos_push_saved(embi_lctx *c, struct embi_lc_seg *g, uint32_t from, uint32_t to) {
+    if (from >= to || to > g->n) {
+        return;
+    }
+    if (c->pos == nullptr) {
+        c->pos = embi_calloc(1, sizeof *c->pos);
+        if (c->pos == nullptr) {
+            return;
+        }
+    }
+    struct embi_pos *p = c->pos;
+    /* Each record of that run comes into this run's pool once (g->map: its index here, + 1, in run g->map_run). */
+    if (g->map == nullptr || g->map_run != c->ld->lc_run) {
+        if (g->map == nullptr) {
+            g->map = embi_calloc(g->npool, sizeof *g->map);
+            if (g->map == nullptr) {
+                return;
+            }
+        } else {
+            memset(g->map, 0, (size_t)g->npool * sizeof *g->map);
+        }
+        g->map_run = c->ld->lc_run;
+    }
+    const uint32_t *gi = g->idx;
+    const embi_pos_rec *gr = g->pool;
+    uint32_t at = p->recs.len;
+    embi_vec_reserve(&p->recs, at + (to - from));
     for (uint32_t i = from; i < to; i++) {
-        embi_pos_rec r = p->recs.data[i];
-        uint32_t idx = p->recs.len;
-        embi_vec_push(&p->recs, r);
-        (void)embi_hashmap_put(&p->last, (uint64_t)(uintptr_t)r.box, idx);
+        uint32_t q = gi[i];
+        if (g->map[q] == 0) {
+            embi_vec_push(&p->pool, gr[q]);
+            g->map[q] = p->pool.len;
+        }
+        p->recs.data[p->recs.len++] = g->map[q] - 1u;
+    }
+    if (p->placing) {
+        for (uint32_t i = at; i < p->recs.len; i++) {
+            (void)embi_hashmap_put(&p->last, (uint64_t)(uintptr_t)rec_at(p, i)->box, i);
+        }
     }
 }
 
@@ -625,10 +690,10 @@ void embi_lay_abspos_flex(embi_lctx *c, embi_box *k, embi_box *sbox, const float
                           const float frac[2], const bool flip[2]) {
     embi_lay_abspos_at(c, k, sbox, 0.0f, 0.0f, nullptr);
     struct embi_pos *p = c->pos;
-    if (p == nullptr || p->recs.len == 0 || p->recs.data[p->recs.len - 1].box != k) {
+    if (p == nullptr || p->recs.len == 0 || rec_at(p, p->recs.len - 1)->box != k) {
         return;
     }
-    embi_pos_rec *r = &p->recs.data[p->recs.len - 1];
+    embi_pos_rec *r = rec_at(p, p->recs.len - 1); /* (just made: no other index points to it) */
     r->flex = true;
     memcpy(r->fcont, cont, sizeof r->fcont);
     memcpy(r->ffrac, frac, sizeof r->ffrac);
@@ -637,10 +702,10 @@ void embi_lay_abspos_flex(embi_lctx *c, embi_box *k, embi_box *sbox, const float
 
 void embi_lay_abspos_flip(embi_lctx *c, const embi_box *k) {
     struct embi_pos *p = c->pos;
-    if (p == nullptr || p->recs.len == 0 || p->recs.data[p->recs.len - 1].box != k) {
+    if (p == nullptr || p->recs.len == 0 || rec_at(p, p->recs.len - 1)->box != k) {
         return;
     }
-    p->recs.data[p->recs.len - 1].sflip = true;
+    rec_at(p, p->recs.len - 1)->sflip = true;
 }
 
 void embi_lay_abspos_grid(embi_lctx *c, embi_box *k, embi_box *sbox, const float cb[4]) {
@@ -917,47 +982,53 @@ static void set_flags(const embi_lctx *c, embi_frag *f) {
     const embi_box *b = f->box;
     uint8_t keep = f->flags & (EMBI_FF_SCROLL | EMBI_FF_CLIP | EMBI_FF_DEF_H | EMBI_FF_TABLE |
                                 EMBI_FF_HIDE_EMPTY | EMBI_FF_EXT);
-    embi_fext *x0 = embi_frag_ext(f);
-    if (x0 != nullptr) {
-        x0->z_index = 0;
-    }
-    if (b == nullptr || !has_style(b) || (b->flags2 & EMBI_BF2_PPFLAGS0) != 0) {
-        f->flags = keep;
-        return;
-    }
-    bool inl = b->kind == EMBI_BK_INLINE;
-    bool zset = false;
-    const embi_lay_ssum sm = *embi_lay_ssum_of(c, eff_style(c, b));
-    uint16_t pos = sm.pos;
-    bool in_flex_grid = b->parent != nullptr &&
-                        (b->parent->kind == EMBI_BK_FLEX || b->parent->kind == EMBI_BK_GRID);
-    bool zauto = sm.zauto;
-    if (!zauto && (is_positioned(pos) || in_flex_grid)) {
-        int32_t zi = sm.zi;
-        if (zi != 0) {
-            embi_fext *x = embi_lay_frag_ext(c->ld, f);
-            if (x != nullptr) {
-                x->z_index = zi;
-            }
-            zset = true;
+    const bool plain = b == nullptr || !has_style(b) || (b->flags2 & EMBI_BF2_PPFLAGS0) != 0;
+    int32_t zi = 0;
+    bool st = false, cbf = false;
+    if (!plain) {
+        bool inl = b->kind == EMBI_BK_INLINE;
+        const embi_lay_ssum sm = *embi_lay_ssum_of(c, eff_style(c, b));
+        uint16_t pos = sm.pos;
+        bool in_flex_grid = b->parent != nullptr &&
+                            (b->parent->kind == EMBI_BK_FLEX || b->parent->kind == EMBI_BK_GRID);
+        bool zauto = sm.zauto;
+        if (!zauto && (is_positioned(pos) || in_flex_grid)) {
+            zi = sm.zi;
+        }
+        st = (b->flags & EMBI_BF_ROOT) != 0 || pos == EMBI_KW_fixed || pos == EMBI_KW_sticky ||
+             (is_positioned(pos) && !zauto) || (in_flex_grid && !zauto);
+        st = st || sm.st_common;
+        /* Inline boxes (non-replaced) take the properties that apply to them: transform, perspective, and the
+         * containment and size properties do not apply to them. */
+        if (!inl) {
+            st = st || sm.st_block;
+        }
+        cbf = !inl && sm.cb_block;
+        if ((b->flags2 & EMBI_BF2_SVGFO) != 0) {
+            st = cbf = true; /* R4c: a foreignObject box is painted as a context by the SVG walk */
         }
     }
-
-    bool st = (b->flags & EMBI_BF_ROOT) != 0 || pos == EMBI_KW_fixed || pos == EMBI_KW_sticky ||
-              (is_positioned(pos) && !zauto) || (in_flex_grid && !zauto);
-    st = st || sm.st_common;
-    /* Inline boxes (non-replaced) take the properties that apply to them: transform, perspective, and the
-     * containment and size properties do not apply to them. */
-    if (!inl) {
-        st = st || sm.st_block;
+    const uint8_t add = (uint8_t)((st ? EMBI_FF_STACKING : 0) | (cbf ? EMBI_FF_CB_FIXED : 0));
+    embi_fext *x = embi_frag_ext(f);
+    const bool mk = zi != 0 && x == nullptr; /* the side record is made for the z-index */
+    if (c->ld->ulog_on) {
+        /* what this changes is put back before the next run of a kept tree (lcache.c) */
+        if (mk || (uint8_t)(keep | add) != f->flags) {
+            embi_lay_lc_touch_if(c->ld, f);
+        }
+        if (x != nullptr && x->z_index != zi) {
+            embi_lay_lc_touch_ext(c->ld, f);
+        }
     }
-    bool cbf = !inl && sm.cb_block;
-    if ((b->flags2 & EMBI_BF2_SVGFO) != 0) {
-        st = cbf = true; /* R4c: a foreignObject box is painted as a context by the SVG walk */
+    if (mk) {
+        x = embi_lay_frag_ext(c->ld, f);
+    }
+    if (x != nullptr) {
+        x->z_index = zi;
     }
     /* The side record may have been made above (z-index): its flag is not in keep. */
-    f->flags = keep | (f->flags & EMBI_FF_EXT) | (st ? EMBI_FF_STACKING : 0) | (cbf ? EMBI_FF_CB_FIXED : 0);
-    if (!st && !cbf && !zset) {
+    f->flags = (uint8_t)(keep | (f->flags & EMBI_FF_EXT) | add);
+    if (!plain && !st && !cbf && zi == 0) {
         ((embi_box *)(uintptr_t)b)->flags2 |= EMBI_BF2_PPFLAGS0;
     }
 }
@@ -973,9 +1044,11 @@ static void prep_node(const embi_lctx *c, embi_frag *k) {
         float dx = 0, dy = 0;
         frag_shift(c, k->box, &dx, &dy);
         if (dx != 0 || dy != 0) {
+            embi_lay_lc_touch_if(c->ld, k);
             k->x += dx;
             k->y += dy;
             for (embi_frag *p = k; p->parent != nullptr; p = p->parent) {
+                embi_lay_lc_touch_if(c->ld, p->parent);
                 embi_lay_ov_add_child(p->parent, p);
             }
         }
@@ -1004,8 +1077,9 @@ bool embi_lay_restack(const embi_lctx *c, embi_box *b) {
     embi_frag *f = b->frag;
     if (f == nullptr || f->box != b || f->kind != EMBI_FK_BOX || f->inl != 0 ||
         (b->kind != EMBI_BK_BLOCK && b->kind != EMBI_BK_FLEX && b->kind != EMBI_BK_GRID) ||
-        (b->flags & (EMBI_BF_INLINE_LEVEL | EMBI_BF_ATOMIC | EMBI_BF_REPLACED)) != 0) {
-        return false;
+        (b->flags & (EMBI_BF_INLINE_LEVEL | EMBI_BF_ATOMIC | EMBI_BF_REPLACED)) != 0 ||
+        (b->tflags & EMBI_TF_SPLIT) != 0) {
+        return false; /* (a box cut into columns has a fragment per column: multicol.c) */
     }
     b->flags2 &= (uint16_t)~EMBI_BF2_PPFLAGS0;
     set_flags(c, f);
@@ -1022,6 +1096,7 @@ void embi_lay_pos_discard(embi_lctx *c) {
         embi_hashmap_free(&p->last);
         embi_hashmap_free(&p->icmap);
         embi_vec_free(&p->recs);
+        embi_vec_free(&p->pool);
         embi_vec_free(&p->ic);
         embi_free(p, sizeof *p);
         c->pos = nullptr;
@@ -1421,25 +1496,42 @@ static void place_one(embi_lctx *c, const embi_pos_rec *r, embi_frag *icb) {
     f->x = x;
     f->y = y;
     embi_lay_frag_set_mg(c->ld, f, mlv, mtv, mrv, mbv);
+    embi_lay_lc_touch_if(c->ld, F);
+    if (F->last != nullptr) {
+        embi_lay_lc_touch_if(c->ld, F->last); /* its next sibling is set */
+    }
     embi_lay_frag_append(F, f);
     embi_lay_ov_add_child(F, f);
     for (embi_frag *q = F; q->parent != nullptr; q = q->parent) {
+        embi_lay_lc_touch_if(c->ld, q->parent);
         embi_lay_ov_add_child(q->parent, q);
     }
 }
 
 void embi_lay_position_finish(embi_lctx *c, embi_frag *icb) {
     struct embi_pos *p = c->pos;
-    c->ld->lc_on = false; /* the fragments change in place from here on: nothing is given back from the layout cache */
+    /* The fragments of the flow change in place from here on (relative offsets, the out-of-flow boxes appended, the overflow
+     * that grows with them). The entries of this run outlive it: what this pass changes is put back before the next run
+     * (lcache.c). */
+    const bool lc = c->ld->lc_on;
+    c->ld->lc_on = false;
+    c->ld->ulog_on = c->ld->lc_keep;
     /* The flow's relative offsets and stacking flags come first: the static positions and
      * containing blocks that the placement reads are then in their final frames. */
     prep_node(c, icb);
+    /* An out-of-flow box is laid out with the layout cache: what it gives back is the subtree of that box, which no part of
+     * this pass has changed yet (a box is placed once, and its subtree gets its final pass after its layout). */
+    c->ld->lc_on = lc;
     if (p != nullptr) {
         /* The records are placed in order. A record whose box has a later record is a layout that
-         * was replaced: it is skipped (the map is kept current as records are pushed, so this also
-         * holds for the records that a placed box's layout pushes). */
+         * was replaced: it is skipped (the map is kept current from here on as records are pushed, so
+         * this also holds for the records that a placed box's layout pushes). */
         for (uint32_t i = 0; i < p->recs.len; i++) {
-            embi_pos_rec r = p->recs.data[i];
+            (void)embi_hashmap_put(&p->last, (uint64_t)(uintptr_t)rec_at(p, i)->box, i);
+        }
+        p->placing = true;
+        for (uint32_t i = 0; i < p->recs.len; i++) {
+            embi_pos_rec r = *rec_at(p, i);
             uint64_t j = 0;
             if (embi_hashmap_get(&p->last, (uint64_t)(uintptr_t)r.box, &j) && j != i) {
                 continue;
@@ -1447,13 +1539,31 @@ void embi_lay_position_finish(embi_lctx *c, embi_frag *icb) {
             place_one(c, &r, icb);
         }
     }
+    c->ld->lc_on = false;
     if (c->ld->has_sticky) {
         walk_sticky(c, icb, icb);
     }
+    c->ld->ulog_on = false;
     if (p != nullptr) {
         embi_hashmap_free(&p->last);
         embi_hashmap_free(&p->icmap);
+        if (c->ld->lc_keep && p->recs.len > 0) {
+            /* The entries made in this run index these records (placement only appended to them). */
+            struct embi_lc_seg g;
+            memset(&g, 0, sizeof g);
+            g.idx = p->recs.data;
+            g.n = p->recs.len;
+            g.idx_bytes = (size_t)p->recs.cap * sizeof *p->recs.data;
+            g.pool = p->pool.data;
+            g.npool = p->pool.len;
+            g.pool_bytes = (size_t)p->pool.cap * sizeof *p->pool.data;
+            g.pool_rec = sizeof *p->pool.data;
+            embi_lay_lc_keep_pos(c->ld, &g);
+            memset(&p->recs, 0, sizeof p->recs);
+            memset(&p->pool, 0, sizeof p->pool);
+        }
         embi_vec_free(&p->recs);
+        embi_vec_free(&p->pool);
         embi_vec_free(&p->ic);
         embi_free(p, sizeof *p);
         c->pos = nullptr;

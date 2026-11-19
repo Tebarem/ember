@@ -1293,4 +1293,68 @@ EMB_TEST(edits_inside_columns_match_a_fresh_layout)
     lh_free(&h);
 }
 
+/* The rectangles of every element (embi_layout_client_rects, which reads the element's box) equal those of the reference. */
+static bool rects_match_fresh(lh *a, const char *html, const char *what)
+{
+    ref r = ref_make(a, html);
+    bool same = true;
+    embi_node *ta = &a->doc->base, *tb = &r.doc->base;
+    embi_node *na = embi_next_in_tree(ta, ta), *nb = embi_next_in_tree(tb, tb);
+    for (; same && na != nullptr && nb != nullptr; na = embi_next_in_tree(ta, na), nb = embi_next_in_tree(tb, nb)) {
+        if (!embi_is_element(na) || !embi_is_element(nb)) {
+            continue;
+        }
+        embi_rectf ra[8], rb[8];
+        uint32_t ka = embi_layout_client_rects(a->eng, embi_as_element(na), ra, 8);
+        uint32_t kb = embi_layout_client_rects(r.eng, embi_as_element(nb), rb, 8);
+        same = ka == kb;
+        for (uint32_t i = 0; same && i < ka && i < 8; i++) {
+            same = ra[i].x == rb[i].x && ra[i].y == rb[i].y && ra[i].w == rb[i].w && ra[i].h == rb[i].h;
+        }
+        if (!same) {
+            embi_str n = embi_atom_str(na->name);
+            printf("  after %s the rectangles of <%.*s> differ: %u (%g,%g %gx%g) against %u (%g,%g %gx%g)\n", what, (int)n.len,
+                   n.ptr, ka, ka ? (double)ra[0].x : 0.0, ka ? (double)ra[0].y : 0.0, ka ? (double)ra[0].w : 0.0,
+                   ka ? (double)ra[0].h : 0.0, kb, kb ? (double)rb[0].x : 0.0, kb ? (double)rb[0].y : 0.0,
+                   kb ? (double)rb[0].w : 0.0, kb ? (double)rb[0].h : 0.0);
+        }
+    }
+    ref_free(&r);
+    return same;
+}
+
+static void bii_step(lh *h, const char *page, const char *id, const char *cls, const char *what)
+{
+    set_attr(h, by_id(h, id), "class", cls);
+    (void)relayout(h, page, what);
+    EMB_CHECK(rects_match_fresh(h, page, what));
+}
+
+/* Block-in-inline: a block shown, changed or hidden below an inline element, which the block splits. */
+EMB_TEST(a_block_changing_inside_an_inline_splits_it_again)
+{
+    static const char *pages[] = {
+        "<style>.hid{display:none} .li{display:list-item;margin-left:20px} .blk{display:block;height:15px} .tall{display:block;height:40px}"
+        " #top{width:300px;font:16px/20px sans-serif}</style>"
+        "<div id=top><span id=s><li id=li class=hid>item</li> middle <div id=d class=blk>block</div> after</span><p>tail</p></div>",
+        "<style>.hid{display:none} .li{display:list-item;margin-left:20px} .blk{display:block;height:15px} .tall{display:block;height:40px}"
+        " #top{width:300px;font:16px/20px sans-serif}</style>"
+        "<div id=top><span id=s><div id=d class=blk>block</div> middle <li id=li class=hid>item</li> after</span><p>tail</p></div>",
+        "<style>.hid{display:none} .li{display:list-item;margin-left:20px} .blk{display:block;height:15px} .tall{display:block;height:40px}"
+        " #top{width:300px;font:16px/20px sans-serif} #s{padding:0 3px;border:1px solid}</style>"
+        "<div id=top>x <span id=s><div id=d class=blk>block</div><li id=li class=hid>item</li></span> y</div>",
+    };
+    for (uint32_t i = 0; i < sizeof pages / sizeof pages[0]; i++) {
+        lh h = lh_make(pages[i], "");
+        EMB_CHECK(matches_fresh(&h, pages[i]));
+        bii_step(&h, pages[i], "li", "li", "the item shown");
+        bii_step(&h, pages[i], "d", "tall", "the block made taller");
+        bii_step(&h, pages[i], "li", "tall", "the item made a taller block");
+        bii_step(&h, pages[i], "d", "hid", "the block hidden");
+        bii_step(&h, pages[i], "li", "hid", "the item hidden");
+        bii_step(&h, pages[i], "d", "blk", "the block shown");
+        lh_free(&h);
+    }
+}
+
 EMB_TEST_MAIN()
