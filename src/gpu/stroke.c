@@ -15,6 +15,9 @@
 #define EMBI_STROKE_DOT_OK 0.92f
 /* A piece that turns by less than this is not split any further for being tight. */
 #define EMBI_STROKE_DOT_SMALL 0.99875f
+/* A tight piece is flattened without splitting it for its turn when its chord deviates from the curve by at most this
+ * fraction of the tolerance (a chord of the flattening deviates by a quarter of it). */
+#define EMBI_STROKE_COARSE 0.25
 /* The radius of curvature must stay above 1 / TIGHT half-widths for a piece to be a ribbon. */
 #define EMBI_STROKE_TIGHT 0.8f
 
@@ -491,7 +494,11 @@ static void embi_stroke_quad_piece(embi_stroker *S, const embi_dq *q, double ta,
         }
     }
     const bool small = dot >= (double)EMBI_STROKE_DOT_SMALL;
-    if (depth < EMBI_STROKE_MAX_DEPTH && !(tight && small)) {
+    /* A tight piece that a single chord follows to a fraction of the tolerance is flattened whole, however much it
+     * turns: its round wedges join the true tangents to the chord. Splitting it down to a few degrees would make a
+     * stroke wider than the radius of a small circle hundreds of pieces, each a rectangle and a wedge. */
+    const bool coarse = h * h * SDL_sqrt(q->ex * q->ex + q->ey * q->ey) <= 2.0 * tol * (double)EMBI_STROKE_COARSE;
+    if (depth < EMBI_STROKE_MAX_DEPTH && !(tight && (small || coarse))) {
         const double tmid = (ta + tb) * 0.5;
         embi_stroke_quad_piece(S, q, ta, tmid, depth + 1);
         embi_stroke_quad_piece(S, q, tmid, tb, depth + 1);

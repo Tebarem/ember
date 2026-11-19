@@ -526,6 +526,43 @@ EMB_TEST(stroke_cusp_and_tight_curves)
     }
 }
 
+/* A round stroke wider than the radius of a small circle (a dot of an icon: radius 0.6, width 1.4, at the tolerance of the
+ * renderer's icons) is a disc. Its tight pieces are flattened whole when one chord follows them closely, not split down to a
+ * few degrees each: the outline stays a few hundred curves (the Slug coverage loops over a band's curves per pixel), and
+ * covers what the distance field says. */
+EMB_TEST(stroke_wider_than_a_small_circle_stays_small_and_exact)
+{
+    const float radii[] = {0.6f, 1.0f, 2.5f};
+    const float tols[] = {0.2f, 0.16f, 1.0f / 64.0f};
+    for (uint32_t ri = 0; ri < sizeof radii / sizeof *radii; ri++) {
+        for (uint32_t ti = 0; ti < sizeof tols / sizeof *tols; ti++) {
+            const float r = radii[ri];
+            embi_path *p = embi_path_create(0.0f);
+            embi_path_move_to(p, 20.0f + r, 20.0f);
+            EMB_CHECK(embi_path_arc_to(p, r, r, 0.0f, false, true, 20.0f - r, 20.0f));
+            EMB_CHECK(embi_path_arc_to(p, r, r, 0.0f, false, true, 20.0f + r, 20.0f));
+            embi_path_close(p);
+            embi_stroke_style st = {.width = 1.4f, .cap = EMBI_CAP_ROUND, .join = EMBI_JOIN_ROUND};
+            embi_path *out = embi_path_stroke(p, &st, tols[ti]);
+            EMB_REQUIRE(out != nullptr);
+            uint32_t nin = 0, nout = 0;
+            (void)embi_path_segments(p, &nin);
+            (void)embi_path_segments(out, &nout);
+            if (tols[ti] >= 0.1f) {
+                /* Counted: 1956 curves before the tight pieces were flattened whole (the circle of 0.6). */
+                EMB_CHECK(nout <= 24u * nin + 64u);
+            }
+            const int bad = compare_round(p, out, 0.7f, 20.0f - r - 2.5f, 17.0f, 20.0f + r + 2.5f, 23.0f, 0.03f, 0.03f);
+            if (bad != 0) {
+                SDL_Log("circle r %g tolerance %g: %u curves in, %u out, %d bad", r, tols[ti], nin, nout, bad);
+            }
+            EMB_CHECK_EQ_INT(bad, 0);
+            embi_path_destroy(out);
+            embi_path_destroy(p);
+        }
+    }
+}
+
 /* A cubic whose control points lie on its chord, past the ends (a node editor's wire between two sockets at one
  * height): the curve goes forward, back and forward along one line. The stroke is the union of the swept width, so
  * every point of the line the curve covers is inside, wherever the doubling back falls. */

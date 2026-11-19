@@ -140,6 +140,8 @@ struct embi_frame {
     uint8_t blend_pipe;       /* R4c: the pipeline new prims are tagged with (EMBI_PIPE_BOX or EMBI_PIPE_DSTIN) */
     uint32_t dstin_prims;     /* R4c: prims recorded with the destination-in blend */
     embi_dev_rect damage;     /* region frames: clipped to the target, device px */
+    embi_dev_rect rects[EMBI_REGION_RECTS]; /* region frames: the disjoint parts of damage that are drawn (embi_frame_region_rects) */
+    uint32_t nrects;          /* 0: all of damage */
 
     EMBI_VEC(embi_prim) prims;
     EMBI_VEC(embi_ptag) tags; /* per prim: pipeline and texture slot (parallel to prims) */
@@ -963,6 +965,7 @@ static embi_frame *embi_frame_open(embi_renderer *r, uint32_t width_px, uint32_t
     f->scale = device_scale;
     f->region = region;
     f->damage = damage;
+    f->nrects = 0;
     f->scene = scene;
     f->cap_x = 0; /* no dedup floor while the sentinels are pushed */
     embi_frame_reset(f);
@@ -1018,6 +1021,17 @@ embi_frame *embi_frame_begin_region(embi_renderer *r, uint32_t width_px, uint32_
 {
     return embi_frame_open(r, width_px, height_px, device_scale, true, embi_damage_clip(width_px, height_px, damage),
                            nullptr);
+}
+
+void embi_frame_region_rects(embi_frame *f, const embi_dev_rect *rects, uint32_t n)
+{
+    if (f == nullptr || !f->region || rects == nullptr || n < 2u || n > EMBI_REGION_RECTS) {
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        f->rects[i] = rects[i];
+    }
+    f->nrects = n;
 }
 
 uint32_t embi_frame_xform(embi_frame *f, const float m[6])
@@ -2558,6 +2572,7 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
         const SDL_Rect sr = {f->damage.x, f->damage.y, f->damage.w, f->damage.h};
         SDL_SetGPUScissor(pass, &sr);
     }
+    const uint32_t nscissor = f->region && f->nrects >= 2u ? f->nrects : 1u; /* the draws of each batch */
     /* The slug buffer is bound in every batch. Until a blob exists the dummy stands in for it. */
     SDL_GPUBuffer *slug_buf = embi_slug_buffer(r->slug);
     if (slug_buf == nullptr) {
@@ -2603,8 +2618,14 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
                                          r->gradient_buf.buf,      r->stop_buf.buf,
                                          slug_buf,                 r->chan_buf[three ? c : 1].buf};
             SDL_BindGPUFragmentStorageBuffers(pass, 0, fs_bufs, 8);
-            embi_gpu_draw(pass, 6, b->count, 0, 0);
-            draws++;
+            for (uint32_t k = 0; k < nscissor; k++) {
+                if (nscissor > 1u) {
+                    const SDL_Rect sr = {f->rects[k].x, f->rects[k].y, f->rects[k].w, f->rects[k].h};
+                    SDL_SetGPUScissor(pass, &sr);
+                }
+                embi_gpu_draw(pass, 6, b->count, 0, 0);
+                draws++;
+            }
         }
     }
     SDL_EndGPURenderPass(pass);
@@ -3081,6 +3102,7 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         const SDL_Rect sr = {f->damage.x, f->damage.y, f->damage.w, f->damage.h};
         SDL_SetGPUScissor(pass, &sr);
     }
+    const uint32_t nscissor = f->region && f->nrects >= 2u ? f->nrects : 1u; /* the draws of each batch */
     SDL_GPUBuffer *slug_buf = embi_slug_buffer(r->slug);
     if (slug_buf == nullptr) {
         slug_buf = r->slug_dummy.buf;
@@ -3127,8 +3149,14 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
                                          slug_buf,
                                          r->chan_buf[three ? c : 1].buf};
             SDL_BindGPUFragmentStorageBuffers(pass, 0, fs_bufs, 8);
-            embi_gpu_draw(pass, 6, b->count, 0, 0);
-            draws++;
+            for (uint32_t k = 0; k < nscissor; k++) {
+                if (nscissor > 1u) {
+                    const SDL_Rect sr = {f->rects[k].x, f->rects[k].y, f->rects[k].w, f->rects[k].h};
+                    SDL_SetGPUScissor(pass, &sr);
+                }
+                embi_gpu_draw(pass, 6, b->count, 0, 0);
+                draws++;
+            }
         }
         prims += b->count;
     }
