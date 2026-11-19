@@ -36,6 +36,9 @@
 #define EMBI_VIEW_DEFAULT_W 800u
 #define EMBI_VIEW_DEFAULT_H 600u
 
+/* The smallest view (device px) whose damage after a layout is a compare of the lists. */
+#define LAYOUT_DIFF_MIN_PX 1000000u
+
 static double ticks_ms(void)
 {
     return (double)SDL_GetTicks();
@@ -250,8 +253,9 @@ static void set_texture_size(emb_view *v, uint32_t dw, uint32_t dh)
     v->tex = embi_gfx_texture_create(v->gfx, dw, dh, sampled);
     v->dev_w = dw;
     v->dev_h = dh;
-    v->force_full = true;
+    v->force_full = v->hard_full = true;
     v->have_prev = false;
+    v->prev_diff = false;
     v->paint_dirty = true;
     v->paint_other = true;
 }
@@ -417,7 +421,7 @@ emb_view *embi_view_new_child(emb_view *parent)
     v->scale = parent->scale;
     v->st.size = sizeof v->st;
     v->fmt = parent->fmt;
-    v->force_full = true;
+    v->force_full = v->hard_full = true;
     v->paint_dirty = true;
     v->paint_other = true;
     embi_damage_init(&v->damage);
@@ -459,7 +463,7 @@ void embi_view_set_child_size(emb_view *v, uint32_t css_w, uint32_t css_h)
     if (v->scale != root->scale || v->scheme != root->scheme) {
         v->scale = root->scale;
         v->scheme = root->scheme;
-        v->force_full = true;
+        v->force_full = v->hard_full = true;
     }
     sync_doc_viewport(v);
     set_texture_size(v, device_px(v->css_w, v->scale), device_px(v->css_h, v->scale));
@@ -489,7 +493,7 @@ emb_view *emb_view_create(emb_runtime *rt, const emb_view_desc *desc)
     v->st.size = sizeof v->st;
     v->st.runtime_init_ms = rt->runtime_init_ms;
     v->fmt = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    v->force_full = true;
+    v->force_full = v->hard_full = true;
     v->paint_dirty = true;
     v->paint_other = true;
     embi_damage_init(&v->damage);
@@ -547,8 +551,9 @@ emb_view *emb_view_create(emb_runtime *rt, const emb_view_desc *desc)
         v->tex = gj.tex;
         v->dev_w = dev_w;
         v->dev_h = dev_h;
-        v->force_full = true;
+        v->force_full = v->hard_full = true;
         v->have_prev = false;
+        v->prev_diff = false;
         v->paint_dirty = true;
         v->paint_other = true;
     }
@@ -578,6 +583,9 @@ void emb_view_destroy(emb_view *v)
     embi_input_destroy(v); /* unpins the nodes while the document (and its binding context) still exists */
     if (!child) {
         embi_gfx_svg_clear(v->gfx); /* the parsed SVG images are styled by the document's engine: they go first */
+#if EMBER_SVG
+        embi_svg_pcache_free(); /* the parsed path strings of this thread's paints */
+#endif
     }
     if (v->doc != nullptr) {
         embi_doc_destroy(v->doc);
@@ -712,7 +720,8 @@ void embi_view_load_done(emb_view *view, const embi_doc_times *tm, bool ok)
     view->st.stylesheets_ms = tm->sheets_ms;
     view->st.fonts_ms = ticks_to_ms(embi_tshim_first_ticks());
     view->have_prev = false;
-    view->force_full = true;
+    view->prev_diff = false;
+    view->force_full = view->hard_full = true;
     view->paint_dirty = true;
     view->paint_other = true;
     view->anim.active = false;
@@ -837,7 +846,7 @@ void emb_view_set_scale(emb_view *view, float scale)
     view->scale = scale;
     sync_doc_viewport(view);
     set_texture_size(view, device_px(view->css_w, view->scale), device_px(view->css_h, view->scale));
-    view->force_full = true;
+    view->force_full = view->hard_full = true;
     view->paint_dirty = true;
     view->paint_other = true;
 }
@@ -849,7 +858,7 @@ void emb_view_set_color_scheme(emb_view *view, emb_color_scheme scheme)
     }
     view->scheme = scheme;
     sync_doc_viewport(view);
-    view->force_full = true;
+    view->force_full = view->hard_full = true;
     view->paint_dirty = true;
     view->paint_other = true;
 }
@@ -860,7 +869,7 @@ void emb_view_set_text_aa(emb_view *view, emb_text_aa mode)
         return;
     }
     view->text_aa = mode;
-    view->force_full = true;
+    view->force_full = view->hard_full = true;
     view->paint_dirty = true;
     view->paint_other = true;
 }
@@ -1052,7 +1061,11 @@ void embi_view_layout(emb_view *v)
         v->st.style_ms = tm.style_ms;
         v->st.layout_ms = tm.layout_ms;
         v->have_prev = false;
+        v->layout_ff = v->layout_ff || !v->force_full; /* a flag set before the layout stays a whole redraw */
         v->force_full = true;
+        if (embi_doc_run_epoch(v->doc) != v->prev_runs) {
+            v->prev_diff = false; /* runs were freed: the list on screen is not read again */
+        }
         v->paint_dirty = true;
         v->paint_other = true;
         if (v->mode == EMB_VIEW_WINDOWED) {
@@ -1075,8 +1088,12 @@ static void note_layout_serial(emb_view *v, uint64_t *serial, uint64_t *epoch)
     if (*serial != v->prev_serial) {
         v->paint_dirty = true;
     }
+    if (*epoch != v->prev_runs) {
+        v->prev_diff = false; /* runs were freed: the list on screen is not read again, whether or not a layout cleared have_prev */
+    }
     if (v->have_prev && *epoch != v->prev_runs) {
         v->have_prev = false;
+        v->layout_ff = v->layout_ff || !v->force_full; /* a flag set before the layout stays a whole redraw */
         v->force_full = true;
         v->paint_dirty = true;
         v->paint_other = true;
@@ -1236,7 +1253,7 @@ bool embi_view_update(emb_view *v)
     const bool scroll_pending = v->scroll_dirty;
     v->scroll_dirty = false;
     if (embi_gfx_moving_pending(gfx_of(v)) && !embi_view_animating(v)) {
-        v->force_full = true; /* the last draw left layers composited at fractional places: the exact picture is drawn */
+        v->force_full = v->hard_full = true; /* the last draw left layers composited at fractional places: the exact picture is drawn */
     }
     /* Compositor animations: the animator sampled elements (transform and opacity only) without a restyle. When nothing else
      * changed the picture, their stacking contexts are updated in the list on screen below; otherwise they are restyled now
@@ -1359,7 +1376,10 @@ bool embi_view_update(emb_view *v)
     v->st.items = out->items.len;
 
     /* The damage against the list on screen, which is compared only when it belongs to the same layout. */
-    bool full = v->force_full || !v->have_prev;
+    /* After a layout the lists are compared only for a big view: there a partial redraw saves more of the GPU's time than the
+     * compare takes of the CPU's; for a small view a full redraw is cheap and the compare is not. */
+    bool full = v->hard_full || (v->force_full && !v->layout_ff) || !v->prev_diff ||
+                (v->layout_ff && (uint64_t)v->dev_w * v->dev_h < LAYOUT_DIFF_MIN_PX);
     uint64_t td0 = SDL_GetPerformanceCounter();
     if (patched || rect_damage) {
         /* A patch: the damage is the bounds of the items it replaced and of the ones that replace them, and the scrollbar items
@@ -1426,7 +1446,7 @@ bool embi_view_update(emb_view *v)
             embi_damage_set_page_rects(&v->damage, rr, nr, v->scale, v->dev_w, v->dev_h);
         }
     } else {
-        embi_damage_compute(&v->damage, v->have_prev ? &v->dl[v->cur] : nullptr, out, v->scale, v->dev_w, v->dev_h, full);
+        embi_damage_compute_kept(&v->damage, v->prev_diff ? &v->dl[v->cur] : nullptr, out, v->scale, v->dev_w, v->dev_h, full);
     }
     v->st.damage_ms = ticks_to_ms(SDL_GetPerformanceCounter() - td0);
     if (v->gfx != nullptr) {
@@ -1442,6 +1462,9 @@ bool embi_view_update(emb_view *v)
     embi_frames_add_damage(v, &v->damage, out);
     v->cur = next;
     v->have_prev = true;
+    v->prev_diff = true;
+    v->hard_full = false;
+    v->layout_ff = false;
     v->prev_serial = lay_serial;
     v->prev_runs = run_epoch;
     v->paint_dirty = false;
@@ -1489,7 +1512,7 @@ bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed)
     v->st.damage_area = changed ? v->damage.area : 0;
     v->st.full_redraw = changed && v->damage.full;
     if (changed && v->tex == nullptr) {
-        v->force_full = true;
+        v->force_full = v->hard_full = true;
         v->paint_dirty = true;
         v->paint_other = true;
     }
@@ -1537,8 +1560,9 @@ bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed)
     }
     if (!ok) {
         /* The damage is consumed but the texture was not drawn: the next frame redraws everything. */
-        v->force_full = true;
+        v->force_full = v->hard_full = true;
         v->have_prev = false;
+        v->prev_diff = false;
         v->paint_dirty = true;
         v->paint_other = true;
         embi_rt_log(v->rt, EMB_LOG_WARN, "a frame could not be started");

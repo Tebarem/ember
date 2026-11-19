@@ -53,6 +53,7 @@
 #include "embed/embed_int.h"
 #include "embed/script_int.h"
 #include "layout/layout.h"
+#include "paint/paint.h"
 #include "style/style.h"
 
 #include <inttypes.h>
@@ -469,6 +470,23 @@ static void scroll_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le
     (void)run_until_idle(dev, v, le, &t);
 }
 
+static const char *pm_name(uint32_t m)
+{
+    static const char *const names[] = {"none", "full-build", "patch", "ctx-rebuild", "compositor", "scroll"};
+    return m < sizeof names / sizeof names[0] ? names[m] : "?";
+}
+
+static void why_text(uint32_t why, char *out, size_t cap)
+{
+    out[0] = 0;
+    for (uint32_t i = 0; i < EMBI_PW_COUNT; i++) {
+        if ((why & (1u << i)) != 0) {
+            size_t n = SDL_strlen(out);
+            SDL_snprintf(out + n, cap - n, "%s%s", n > 0 ? "," : "", embi_paint_why_name(i));
+        }
+    }
+}
+
 /* --drag: the per-update cost of dragging the left splitter. Each update is one mousemove (the host merged the moves of its
  * frame) and one frame. Printed per move with --verbose; the averages skip the first move (the press's styles). */
 static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, int n, bool verbose)
@@ -481,9 +499,12 @@ static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, 
     (void)run_until_idle(dev, v, le, &t);
     bb_scn bs;
     scn_begin(&bs, "drag");
+    v->dbg.on = verbose; /* the paint cache's mode and refusals of each frame */
     double sum_move = 0, sum_frame = 0, max_move = 0, max_frame = 0, sum_mlay = 0, sum_flay = 0;
     double sum_sty = 0, sum_lay = 0, sum_dl = 0, sum_paint = 0;
     uint64_t mcalls = 0, fcalls = 0, mboxes = 0, fboxes = 0, kinds[EMBI_LAYOUT_PROF_KINDS] = {0};
+    static double upd_ms[SCN_MAX]; /* the whole update of each measured move: its input dispatch and the CPU of its frame */
+    size_t nupd = 0;
     if (verbose) {
         printf("%4s %8s %5s %8s %7s %8s %5s %8s %7s %7s %7s %7s %7s\n", "move", "move_ms", "lays", "lay_ms", "boxes",
                "frame_ms", "lays", "lay_ms", "boxes", "sty_ms", "lo_ms", "dl_ms", "upd_ms");
@@ -512,15 +533,24 @@ static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, 
         emb_view_stats_get(v, &vs);
         if (verbose) {
             printf("%4d %8.2f %5" PRIu64 " %8.2f %7" PRIu64 " %8.2f %5" PRIu64 " %8.2f %7" PRIu64 " %7.2f %7.2f %7.2f %7.2f"
-                   "  move restyled %u (custom only %u)\n",
+                   "  move restyled %u (custom only %u)",
                    step + 1 - SCN_WARM, move_ms, p1.calls - p0.calls, ticks_ms(p1.ticks - p0.ticks), p1.boxes - p0.boxes, frame_ms,
                    p2.calls - p1.calls, ticks_ms(p2.ticks - p1.ticks), p2.boxes - p1.boxes, vs.style_ms, vs.layout_ms,
                    vs.display_list_ms, vs.paint_ms, rs.last_restyled, rs.last_custom_only);
+            char why[256];
+            why_text(v->dbg.pwhy, why, sizeof why);
+            printf("; paint %s (rebuilt %u, items %u)%s%s; items recorded %u, passes %u/%u draws %u, damage %" PRIu64 ", damage ms %.2f, upload %" PRIu64 " B, batches %u, culled %u%s\n",
+                   pm_name(v->dbg.pmode), v->dbg.prebuilt, v->dbg.pitems, why[0] != 0 ? ", refused: " : "", why,
+                   vs.items_recorded, vs.render_passes, vs.copy_passes, vs.gpu_draws, vs.damage_area, vs.damage_ms,
+                   vs.upload_bytes, vs.batches, vs.items_culled, vs.effects ? " fx" : "");
         }
         if (i < 0) {
             continue;
         }
         scn_event(move_ms);
+        if (nupd < SCN_MAX) {
+            upd_ms[nupd++] = move_ms + vs.frame_cpu_ms;
+        }
         sum_move += move_ms;
         sum_frame += frame_ms;
         max_move = move_ms > max_move ? move_ms : max_move;
@@ -554,6 +584,10 @@ static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, 
            "\n",
            (sum_move + sum_frame) / m, kinds[EMBI_LU_NONE], kinds[EMBI_LU_PAINT], kinds[EMBI_LU_SURGERY],
            kinds[EMBI_LAYOUT_PROF_PARTIAL], kinds[EMBI_LU_FULL]);
+    if (nupd > 0) {
+        printf("budget drag: whole update (input dispatch + frame CPU) p50/p95/max %.3f / %.3f / %.3f ms over %zu updates\n",
+               bb_quant(upd_ms, nupd, 0.50), bb_quant(upd_ms, nupd, 0.95), bb_quant(upd_ms, nupd, 1.0), nupd);
+    }
     scn_end(&bs);
 }
 

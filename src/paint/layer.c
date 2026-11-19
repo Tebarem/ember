@@ -278,7 +278,8 @@ static uint64_t mix_xform_rel(uint64_t h, const float m[6], const grp_rel *rel)
     return mix(h, qrel(m[5], rel->sy, rel->qs));
 }
 
-/* Whether the clip k leaves some pixel of the box u (canvas px) out. A clip with a rotation or a rounded corner always counts. */
+/* Whether the clip k leaves some pixel of the box u (canvas px) out. A clip with a rotation always counts. A rounded one counts
+ * when the box meets a corner's square (the radius on each side of the corner), where the clip may cut it. */
 static bool clip_cuts(const embi_dl *d, const embi_dclip *k, const float u[4])
 {
     const float *m = xform_m(d, k->xform);
@@ -286,14 +287,21 @@ static bool clip_cuts(const embi_dl *d, const embi_dclip *k, const float u[4])
         return true;
     }
     for (int q = 0; q < 4; q++) {
-        if (k->radii[q] != 0.0f) {
+        if (!(k->radii[q] >= 0.0f)) {
             return true;
         }
     }
     float cb[4];
     float cr[4] = {k->rect[0], k->rect[1], k->rect[0] + k->rect[2], k->rect[1] + k->rect[3]};
     map_bbox(m, cr, cb);
-    return !(cb[0] <= u[0] && cb[1] <= u[1] && cb[2] >= u[2] && cb[3] >= u[3]);
+    if (!(cb[0] <= u[0] && cb[1] <= u[1] && cb[2] >= u[2] && cb[3] >= u[3])) {
+        return true;
+    }
+    const float *r = k->radii; /* top left, top right, bottom right, bottom left */
+    return (r[0] > 0.0f && u[0] < cb[0] + r[0] && u[1] < cb[1] + r[0]) ||
+           (r[1] > 0.0f && u[2] > cb[2] - r[1] && u[1] < cb[1] + r[1]) ||
+           (r[2] > 0.0f && u[2] > cb[2] - r[2] && u[3] > cb[3] - r[2]) ||
+           (r[3] > 0.0f && u[0] < cb[0] + r[3] && u[3] > cb[3] - r[3]);
 }
 
 /* A transform that only translates (a scroll offset, the translate of a transform animation), up to float noise. */
@@ -302,7 +310,7 @@ static bool translate_only(const float m[6])
     return fabsf(m[0] - 1.0f) < 1e-5f && fabsf(m[1]) < 1e-5f && fabsf(m[2]) < 1e-5f && fabsf(m[3] - 1.0f) < 1e-5f;
 }
 
-static uint64_t item_hash(const embi_dl *d, uint32_t i, float ox, float oy, const grp_rel *rel0)
+static uint64_t item_hash(const embi_dl *d, uint32_t i, float ox, float oy, const grp_rel *rel0, bool cut_only)
 {
     const embi_ditem *it = &d->items.data[i];
     const grp_rel *rel = rel0;
@@ -372,7 +380,11 @@ static uint64_t item_hash(const embi_dl *d, uint32_t i, float ox, float oy, cons
     /* The clip chain: rects are absolute (a scroll does not move a clip), each with its transform. Relative to a group, only the
      * clips that cut the item count, and their rects are relative too. */
     float ub[4];
-    const bool have_ub = rel0 != nullptr && embi_layer_item_bounds_pad(d, it, false, rel0->pad, ub);
+    /* cut_only (no group): the clips that leave no pixel of the item out, grown by its fringe and the overhang of its text, are
+     * left out as well: the item is drawn the same whatever they are. */
+    const bool have_ub = (rel0 != nullptr && embi_layer_item_bounds_pad(d, it, false, rel0->pad, ub)) ||
+                         (rel0 == nullptr && cut_only &&
+                          embi_layer_item_bounds_pad(d, it, false, 2.0f + 0.25f * fabsf(it->rect[3]), ub));
     for (uint32_t c = it->clip; c != 0 && c < d->clips.len && !(rel0 != nullptr && rel0->moving); c = d->clips.data[c].parent) {
         const embi_dclip *k = &d->clips.data[c];
         if (rel0 != nullptr) {
@@ -390,6 +402,9 @@ static uint64_t item_hash(const embi_dl *d, uint32_t i, float ox, float oy, cons
             if (k->xform != 0) {
                 h = mix_xform_rel(h, xform_m(d, k->xform), rel0);
             }
+            continue;
+        }
+        if (cut_only && have_ub && !clip_cuts(d, k, ub)) {
             continue;
         }
         for (int q = 0; q < 4; q++) {
@@ -505,7 +520,12 @@ static uint64_t item_hash(const embi_dl *d, uint32_t i, float ox, float oy, cons
 
 uint64_t embi_layer_item_hash(const embi_dl *d, uint32_t i, float ox, float oy)
 {
-    return item_hash(d, i, ox, oy, nullptr);
+    return item_hash(d, i, ox, oy, nullptr, false);
+}
+
+uint64_t embi_layer_item_hash_cut(const embi_dl *d, uint32_t i)
+{
+    return item_hash(d, i, 0.0f, 0.0f, nullptr, true);
 }
 
 uint64_t embi_layer_content_hash(const embi_dl *d, uint32_t first, uint32_t end)
@@ -624,7 +644,7 @@ uint64_t embi_layer_group_hash(const embi_dl *d, uint32_t first, uint32_t end, c
     h = mixf(h, k->scale);
     h = mix(h, k->extra);
     for (uint32_t i = first; i < end; i++) {
-        h = mix(h, item_hash(d, i, 0.0f, 0.0f, &rel));
+        h = mix(h, item_hash(d, i, 0.0f, 0.0f, &rel, false));
         const embi_ditem *it = &d->items.data[i];
         if (it->kind == EMBI_DI_IMAGE && k->image_key != nullptr) {
             h = mix(h, k->image_key(k->user, embi_dl_url(d, it->aux)));

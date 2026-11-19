@@ -70,6 +70,31 @@ void embi_path_destroy(embi_path *p)
     embi_free(p, sizeof *p);
 }
 
+embi_path *embi_path_clone(const embi_path *p)
+{
+    if (p == nullptr) {
+        return nullptr;
+    }
+    embi_path *q = embi_path_create(p->tol);
+    if (p->curves.len > 0) {
+        embi_vec_reserve(&q->curves, p->curves.len);
+        memcpy(q->curves.data, p->curves.data, (size_t)p->curves.len * sizeof *p->curves.data);
+        q->curves.len = p->curves.len;
+    }
+    if (p->contours.len > 0) {
+        embi_vec_reserve(&q->contours, p->contours.len);
+        memcpy(q->contours.data, p->contours.data, (size_t)p->contours.len * sizeof *p->contours.data);
+        q->contours.len = p->contours.len;
+    }
+    memcpy(q->cur, p->cur, sizeof q->cur);
+    memcpy(q->start, p->start, sizeof q->start);
+    q->has_cur = p->has_cur;
+    q->open = p->open;
+    q->moved = p->moved;
+    q->fill_dirty = true; /* the fill list is made again when it is asked for */
+    return q;
+}
+
 void embi_path_clear(embi_path *p)
 {
     if (p == nullptr) {

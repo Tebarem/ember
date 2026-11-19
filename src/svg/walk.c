@@ -270,7 +270,11 @@ embi_path *svg_shape_path(const svg_ctx *c, const embi_element *el, const embi_s
         embi_path *p = nullptr;
         if (svg_attr_sb(el, "d", &sb) && sb.len > 0) {
             bool err;
-            p = svg_parse_path(sb.data, sb.len, tol, verts, &err);
+            if (verts != nullptr) {
+                p = svg_parse_path(sb.data, sb.len, tol, verts, &err);
+            } else {
+                p = svg_parse_path_cached(sb.data, sb.len, tol);
+            }
             if (svgp_empty(p) && (verts == nullptr || verts->n == 0)) { /* markers still sit on the vertices of an empty path */
                 svgp_free(p);
                 p = nullptr;

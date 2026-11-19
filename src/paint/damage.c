@@ -10,6 +10,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Rects beyond this count are replaced by their bounding box before merging (the merge is quadratic). */
@@ -295,6 +296,8 @@ void embi_damage_init(embi_damage *d)
 void embi_damage_free(embi_damage *d)
 {
     embi_vec_free(&d->rects);
+    embi_vec_free(&d->item_hash);
+    d->hash_valid = false;
     d->full = false;
     d->any = false;
     d->area = 0;
@@ -303,13 +306,14 @@ void embi_damage_free(embi_damage *d)
 
 /* ------------------------------------------------------------------ alignment */
 
-typedef EMBI_VEC(uint64_t) u64vec;
+typedef embi_hashvec u64vec;
 typedef EMBI_VEC(int32_t) i32vec;
 
 /* Scratch arrays reused across the groups of one compute. */
 typedef struct dscratch {
     u64vec ha, hb, sp, sc; /* group item hashes of both sides; context signatures of both sides */
     i32vec ma, mb, cp, cc; /* match results for items and for contexts */
+    bool exact;            /* the matches must be longest ones */
 } dscratch;
 
 static void u64_fill(u64vec *v, uint32_t n)
@@ -329,11 +333,169 @@ static void i32_fill(i32vec *v, uint32_t n)
 
 /* Table cells above which the longest common subsequence is not computed (the unmatched middle is then damaged). */
 #define LCS_CELLS_MAX (1u << 20)
+/* Table cells above which the values that occur once in both sequences anchor the match first (see lcs_anchor). */
+#define LCS_ANCHOR_CELLS 4096u
+/* Levels of anchoring one match may nest (a stretch between two anchors is matched on its own, and may anchor again): deeper
+ * than this the stretch is matched by the table (or left unmatched when too large), so an adversarial input cannot make the
+ * recursion as deep as the sequence is long. */
+#define LCS_ANCHOR_DEPTH 8u
+/* Added to the depth of a match that must be a longest one (the exact damage): it anchors only where the table would be too large. */
+#define LCS_EXACT 0x10000u
+
+typedef struct hent {
+    uint64_t h;
+    uint32_t i;
+} hent;
+
+static int hent_cmp(const void *pa, const void *pb)
+{
+    const hent *a = pa, *b = pb;
+    return a->h < b->h ? -1 : a->h > b->h ? 1 : (a->i < b->i ? -1 : a->i > b->i);
+}
+
+static void lcs_match_d(const uint64_t *a, uint32_t na, const uint64_t *b, uint32_t nb, int32_t *ma, int32_t *mb, uint32_t depth);
+
+/* Matches the middle a[0, m) and b[0, n) (after the common prefix and suffix are cut off) through the values that occur once in
+ * each: the longest run of them in the same order anchors the match, and what lies between two anchors is matched on its own,
+ * so a table (m x n) is only made for the stretches between anchors. The result is a common subsequence, not always a longest
+ * one. False when there are no such values (the caller makes the table). */
+static bool lcs_anchor(const uint64_t *a, uint32_t m, const uint64_t *b, uint32_t n, int32_t *ma, int32_t *mb, uint32_t depth)
+{
+    hent *ea = embi_alloc((size_t)(m + n) * sizeof *ea);
+    if (ea == nullptr) {
+        return false;
+    }
+    hent *eb = ea + m;
+    for (uint32_t i = 0; i < m; i++) {
+        ea[i] = (hent){a[i], i};
+    }
+    for (uint32_t j = 0; j < n; j++) {
+        eb[j] = (hent){b[j], j};
+    }
+    qsort(ea, m, sizeof *ea, hent_cmp);
+    qsort(eb, n, sizeof *eb, hent_cmp);
+    /* pairs (i, j) of values unique in both, in the order of i */
+    uint32_t *pj = embi_alloc((size_t)(m + 1) * sizeof *pj); /* pj[i]: the j of a[i], or UINT32_MAX */
+    uint32_t np = 0;
+    if (pj == nullptr) {
+        embi_free(ea, (size_t)(m + n) * sizeof *ea);
+        return false;
+    }
+    for (uint32_t i = 0; i < m; i++) {
+        pj[i] = UINT32_MAX;
+    }
+    uint32_t x = 0, y = 0;
+    while (x < m && y < n) {
+        if (ea[x].h < eb[y].h) {
+            x++;
+        } else if (ea[x].h > eb[y].h) {
+            y++;
+        } else {
+            const uint64_t h = ea[x].h;
+            uint32_t x1 = x, y1 = y;
+            while (x1 < m && ea[x1].h == h) {
+                x1++;
+            }
+            while (y1 < n && eb[y1].h == h) {
+                y1++;
+            }
+            if (x1 - x == 1 && y1 - y == 1) {
+                pj[ea[x].i] = eb[y].i;
+                np++;
+            }
+            x = x1;
+            y = y1;
+        }
+    }
+    embi_free(ea, (size_t)(m + n) * sizeof *ea);
+    if (np == 0) {
+        embi_free(pj, (size_t)(m + 1) * sizeof *pj);
+        return false;
+    }
+    /* the longest increasing run of j over the pairs in the order of i (patience sorting) */
+    uint32_t *pi = embi_alloc((size_t)np * 3 * sizeof *pi); /* the pairs' i, then their j, then the predecessor */
+    if (pi == nullptr) {
+        embi_free(pj, (size_t)(m + 1) * sizeof *pj);
+        return false;
+    }
+    uint32_t *pjj = pi + np, *prev = pi + 2 * np;
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < m; i++) {
+        if (pj[i] != UINT32_MAX) {
+            pi[k] = i;
+            pjj[k] = pj[i];
+            k++;
+        }
+    }
+    embi_free(pj, (size_t)(m + 1) * sizeof *pj);
+    uint32_t *tail = embi_alloc((size_t)np * sizeof *tail); /* tail[l]: the last pair of the best run of length l + 1 */
+    if (tail == nullptr) {
+        embi_free(pi, (size_t)np * 3 * sizeof *pi);
+        return false;
+    }
+    uint32_t len = 0;
+    for (uint32_t t = 0; t < np; t++) {
+        uint32_t lo = 0, hi = len;
+        while (lo < hi) {
+            const uint32_t mid = (lo + hi) / 2;
+            if (pjj[tail[mid]] < pjj[t]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        prev[t] = lo > 0 ? tail[lo - 1] : UINT32_MAX;
+        tail[lo] = t;
+        if (lo == len) {
+            len++;
+        }
+    }
+    for (uint32_t i = 0; i < m; i++) {
+        ma[i] = -1;
+    }
+    for (uint32_t j = 0; j < n; j++) {
+        mb[j] = -1;
+    }
+    for (uint32_t t = tail[len - 1]; t != UINT32_MAX; t = prev[t]) {
+        ma[pi[t]] = (int32_t)pjj[t];
+        mb[pjj[t]] = (int32_t)pi[t];
+    }
+    embi_free(tail, (size_t)np * sizeof *tail);
+    embi_free(pi, (size_t)np * 3 * sizeof *pi);
+    /* the stretches between two anchors (and before the first, after the last) */
+    uint32_t ai = 0, bj = 0;
+    for (;;) {
+        uint32_t ae = ai, be = bj;
+        while (ae < m && ma[ae] < 0) {
+            ae++;
+        }
+        be = ae < m ? (uint32_t)ma[ae] : n;
+        if (ae - ai > 0 && be > bj) {
+            lcs_match_d(a + ai, ae - ai, b + bj, be - bj, ma + ai, mb + bj, depth + 1);
+            for (uint32_t i = ai; i < ae; i++) {
+                if (ma[i] >= 0) {
+                    ma[i] += (int32_t)bj;
+                }
+            }
+            for (uint32_t j = bj; j < be; j++) {
+                if (mb[j] >= 0) {
+                    mb[j] += (int32_t)ai;
+                }
+            }
+        }
+        if (ae >= m) {
+            break;
+        }
+        ai = ae + 1;
+        bj = be + 1;
+    }
+    return true;
+}
 
 /* Aligns the sequences a (na) and b (nb) by value: ma[i] is the index in b matched with a[i], or -1; mb is the inverse.
  * A longest common subsequence, after trimming the common prefix and suffix; when the differing middle is too large for
  * the table it stays unmatched (and is damaged whole by the caller). */
-static void lcs_match(const uint64_t *a, uint32_t na, const uint64_t *b, uint32_t nb, int32_t *ma, int32_t *mb)
+static void lcs_match_d(const uint64_t *a, uint32_t na, const uint64_t *b, uint32_t nb, int32_t *ma, int32_t *mb, uint32_t depth)
 {
     for (uint32_t i = 0; i < na; i++) {
         ma[i] = -1;
@@ -354,7 +516,24 @@ static void lcs_match(const uint64_t *a, uint32_t na, const uint64_t *b, uint32_
         suf++;
     }
     uint32_t m = na - pre - suf, n = nb - pre - suf;
-    if (m == 0 || n == 0 || (uint64_t)(m + 1) * (uint64_t)(n + 1) > LCS_CELLS_MAX) {
+    if (m == 0 || n == 0) {
+        return;
+    }
+    if ((uint64_t)(m + 1) * (uint64_t)(n + 1) > (depth >= LCS_EXACT ? LCS_CELLS_MAX : LCS_ANCHOR_CELLS) &&
+        depth % LCS_EXACT < LCS_ANCHOR_DEPTH && lcs_anchor(a + pre, m, b + pre, n, ma + pre, mb + pre, depth)) {
+        for (uint32_t i = pre; i < pre + m; i++) {
+            if (ma[i] >= 0) {
+                ma[i] += (int32_t)pre;
+            }
+        }
+        for (uint32_t j = pre; j < pre + n; j++) {
+            if (mb[j] >= 0) {
+                mb[j] += (int32_t)pre;
+            }
+        }
+        return;
+    }
+    if ((uint64_t)(m + 1) * (uint64_t)(n + 1) > LCS_CELLS_MAX) {
         return;
     }
     /* t[i][j]: the common subsequence length of a[pre + i ..) and b[pre + j ..); at most min(m, n) <= 1024. */
@@ -401,6 +580,12 @@ static void add_unmatched(dctx *c, const embi_dl *d, uint32_t i)
     }
 }
 
+static void lcs_match(const uint64_t *a, uint32_t na, const uint64_t *b, uint32_t nb, int32_t *ma, int32_t *mb, bool exact)
+{
+    /* The exact damage (the check of a patch against the full diff) needs a longest match; the normal damage may anchor. */
+    lcs_match_d(a, na, b, nb, ma, mb, exact ? LCS_EXACT : 0u);
+}
+
 /* Compares one pair of groups (the item indices sa of prev and sb of cur, in item order) by aligning their item hashes.
  * hp and hc are the per-item hashes of the two lists. */
 static void diff_group(dctx *c, dscratch *sc, const embi_dl *prev, const uint64_t *hp, const uint32_t *sa, uint32_t na,
@@ -419,7 +604,7 @@ static void diff_group(dctx *c, dscratch *sc, const embi_dl *prev, const uint64_
     for (uint32_t j = 0; j < nb; j++) {
         sc->hb.data[j] = hc[sb[j]];
     }
-    lcs_match(sc->ha.data, na, sc->hb.data, nb, sc->ma.data, sc->mb.data);
+    lcs_match(sc->ha.data, na, sc->hb.data, nb, sc->ma.data, sc->mb.data, sc->exact);
     uint32_t ua = 0, ub = 0;
     for (uint32_t j = 0; j < na; j++) {
         if (sc->ma.data[j] < 0) {
@@ -514,6 +699,7 @@ static bool lists_equal(const embi_dl *a, const embi_dl *b)
 void embi_damage_set_full(embi_damage *out, uint32_t view_w, uint32_t view_h, uint32_t changed)
 {
     out->rects.len = 0;
+    out->hash_valid = false;
     out->changed = changed;
     out->area = (uint64_t)view_w * (uint64_t)view_h;
     out->full = out->area > 0;
@@ -523,6 +709,7 @@ void embi_damage_set_full(embi_damage *out, uint32_t view_w, uint32_t view_h, ui
 void embi_damage_set_page_rects(embi_damage *out, const float (*r)[4], uint32_t n, float scale, uint32_t view_w, uint32_t view_h)
 {
     out->rects.len = 0;
+    out->hash_valid = false;
     out->changed = n;
     out->full = false;
     out->any = false;
@@ -535,13 +722,15 @@ void embi_damage_set_page_rects(embi_damage *out, const float (*r)[4], uint32_t 
 }
 
 static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
-                           uint32_t view_h, bool force_full, bool exact)
+                           uint32_t view_h, bool force_full, bool exact, bool kept)
 {
     out->rects.len = 0;
     out->changed = 0;
     out->full = false;
     out->any = false;
     out->area = 0;
+    const bool had_hashes = out->hash_valid && !exact && kept; /* the hashes of prev from the last compare */
+    out->hash_valid = false;
     int32_t vw = (int32_t)view_w, vh = (int32_t)view_h;
     uint64_t view_area = (uint64_t)view_w * (uint64_t)view_h;
     if (!force_full && prev != nullptr && (cur->planes.len > 0 || prev->planes.len > 0)) {
@@ -567,8 +756,15 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
     dgroups_build(&gc, cur);
     dscratch sc;
     memset(&sc, 0, sizeof sc);
+    sc.exact = exact;
     u64vec hp = {nullptr, 0, 0}, hc = {nullptr, 0, 0};
-    list_hashes(prev, &hp);
+    const bool reuse = had_hashes && out->item_hash.len == prev->items.len;
+    if (reuse) {
+        hp = out->item_hash; /* taken over: the vector goes back below */
+        out->item_hash = (u64vec){nullptr, 0, 0};
+    } else {
+        list_hashes(prev, &hp);
+    }
     list_hashes(cur, &hc);
     if (exact) {
         exact_hashes(prev, &hp);
@@ -595,7 +791,7 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
         dgroup_seg(&gc, k, &seg, &n);
         sc.sc.data[k] = group_signature(hc.data, seg, n);
     }
-    lcs_match(sc.sp.data, np, sc.sc.data, nc, sc.cp.data, sc.cc.data);
+    lcs_match(sc.sp.data, np, sc.sc.data, nc, sc.cp.data, sc.cc.data, exact);
     uint32_t i = 0, j = 0;
     while (i < np || j < nc) {
         uint32_t i0 = i, j0 = j;
@@ -640,6 +836,13 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
     dgroup_seg(&gp, np, &sa, &na);
     dgroup_seg(&gc, nc, &sb, &nb);
     diff_group(&c, &sc, prev, hp.data, sa, na, cur, hc.data, sb, nb);
+    if (!exact && kept) {
+        /* the hashes of cur are those of the next compare's prev (exact hashes are not: they hold the chain of layers) */
+        embi_vec_free(&out->item_hash);
+        out->item_hash = hc;
+        hc = (u64vec){nullptr, 0, 0};
+        out->hash_valid = true;
+    }
     embi_vec_free(&hp);
     embi_vec_free(&hc);
     embi_vec_free(&sc.ha);
@@ -666,13 +869,19 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
 void embi_damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
                          uint32_t view_h, bool force_full)
 {
-    damage_compute(out, prev, cur, scale, view_w, view_h, force_full, false);
+    damage_compute(out, prev, cur, scale, view_w, view_h, force_full, false, false);
+}
+
+void embi_damage_compute_kept(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
+                              uint32_t view_h, bool force_full)
+{
+    damage_compute(out, prev, cur, scale, view_w, view_h, force_full, false, true);
 }
 
 void embi_damage_compute_exact(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
                                uint32_t view_h)
 {
-    damage_compute(out, prev, cur, scale, view_w, view_h, false, true);
+    damage_compute(out, prev, cur, scale, view_w, view_h, false, true, false);
 }
 
 void embi_damage_add_images(embi_damage *d, const embi_dl *cur, float scale, uint32_t view_w, uint32_t view_h,

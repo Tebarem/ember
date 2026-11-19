@@ -188,4 +188,7 @@ void embi_svg_paint_image(const embi_svg_env *env, embi_dl *dl, const embi_svg_i
                           const float uv[4], uint32_t tint, uint32_t xform, uint32_t clip);
 /* Bytes held by the parsed image (its document and styles are shared with the engine; this counts the document only). */
 size_t embi_svg_image_bytes(const embi_svg_image *img);
+/* Frees the parsed path data this thread keeps between paints (a cache of path strings). Call it where the thread's paint state is
+ * torn down; a thread that never calls it keeps the cache (up to a few hundred KB) until it exits, and painting again refills it. */
+void embi_svg_pcache_free(void);
 #endif /* EMBER_SVG */

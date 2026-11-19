@@ -155,6 +155,15 @@ typedef struct svg_verts {
     uint32_t n, cap;
 } svg_verts;
 embi_path *svg_parse_path(const char *d, uint32_t len, float tol, svg_verts *verts, bool *err);
+/* svg_parse_path for the path data of a d attribute (no marker vertices), through a per-thread cache of the strings parsed
+ * before: the same string at the same tolerance is parsed once and then copied. The caller owns the result. */
+embi_path *svg_parse_path_cached(const char *d, uint32_t len, float tol);
+typedef struct svg_pcache_stats {
+    uint64_t hits, misses;
+    uint32_t entries;
+} svg_pcache_stats;
+void svg_pcache_get(svg_pcache_stats *out);
+void svg_pcache_clear(void);
 void svg_verts_free(svg_verts *vs);
 void svg_verts_from_points(svg_verts *vs, const double *xy, uint32_t n, bool closed);
 

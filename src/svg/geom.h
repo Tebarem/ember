@@ -13,6 +13,8 @@ typedef struct embi_path embi_path;
 /* Builder. tol is the flattening tolerance in local px (0: the default). The commands return false for non-finite input. */
 embi_path *svgp_new(float tol);
 void svgp_free(embi_path *p);
+/* A copy of p under an identity of its own. */
+embi_path *svgp_clone(const embi_path *p);
 bool svgp_move(embi_path *p, float x, float y);
 bool svgp_line(embi_path *p, float x, float y);
 bool svgp_quad(embi_path *p, float cx, float cy, float x, float y);

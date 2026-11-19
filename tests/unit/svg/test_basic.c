@@ -49,6 +49,134 @@ EMB_TEST(path_data_basic)
     EMB_CHECK(ok && !err && b[2] >= 19.99f);
 }
 
+/* ------------------------------------------------------------------ the parsed path data cache */
+
+static svg_pcache_stats pc_stats(void)
+{
+    svg_pcache_stats s;
+    svg_pcache_get(&s);
+    return s;
+}
+
+EMB_TEST(path_cache_same_string_same_path)
+{
+    svg_pcache_clear();
+    const char *d = "M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78z";
+    bool err;
+    embi_path *ref = svg_parse_path(d, (uint32_t)strlen(d), 0.05f, nullptr, &err);
+    embi_path *a = svg_parse_path_cached(d, (uint32_t)strlen(d), 0.05f);
+    EMB_CHECK(pc_stats().misses == 1 && pc_stats().hits == 0);
+    embi_path *b = svg_parse_path_cached(d, (uint32_t)strlen(d), 0.05f);
+    EMB_CHECK(pc_stats().misses == 1 && pc_stats().hits == 1);
+    EMB_CHECK(a != b && svgp_hash(a) == svgp_hash(ref) && svgp_hash(b) == svgp_hash(ref));
+    EMB_CHECK(svgp_segments(a) == svgp_segments(ref) && svgp_segments(b) == svgp_segments(ref));
+    /* a copy is the caller's: changing it leaves what the cache hands out next alone */
+    EMB_CHECK(svgp_move(b, 500.0f, 500.0f) && svgp_line(b, 600.0f, 600.0f));
+    embi_path *c = svg_parse_path_cached(d, (uint32_t)strlen(d), 0.05f);
+    EMB_CHECK(pc_stats().hits == 2 && svgp_hash(c) == svgp_hash(ref) && svgp_hash(b) != svgp_hash(ref));
+    svgp_free(ref);
+    svgp_free(a);
+    svgp_free(b);
+    svgp_free(c);
+    svg_pcache_clear();
+}
+
+EMB_TEST(path_cache_misses_on_a_changed_string_or_tolerance)
+{
+    svg_pcache_clear();
+    const char *d1 = "M0 0 L10 0 L10 10 z", *d2 = "M0 0 L10 0 L10 11 z";
+    embi_path *p = svg_parse_path_cached(d1, (uint32_t)strlen(d1), 0.05f);
+    svgp_free(p);
+    p = svg_parse_path_cached(d2, (uint32_t)strlen(d2), 0.05f); /* one digit differs */
+    float b[4];
+    EMB_CHECK(svgp_bbox(p, b) && near(b[3], 11));
+    svgp_free(p);
+    p = svg_parse_path_cached(d1, (uint32_t)strlen(d1), 0.5f); /* the same string at another tolerance */
+    svgp_free(p);
+    p = svg_parse_path_cached(d1, (uint32_t)strlen(d1) - 2, 0.05f); /* a prefix of it */
+    svgp_free(p);
+    EMB_CHECK(pc_stats().hits == 0 && pc_stats().misses == 4);
+    p = svg_parse_path_cached(d1, (uint32_t)strlen(d1), 0.05f);
+    svgp_free(p);
+    EMB_CHECK(pc_stats().hits == 1 && pc_stats().misses == 4);
+    svg_pcache_clear();
+}
+
+EMB_TEST(path_cache_keeps_what_it_is_told_about)
+{
+    /* a string that parses with an error gives the path up to the error, again from the cache */
+    svg_pcache_clear();
+    const char *d = "M0 0 L10 10 L x";
+    embi_path *a = svg_parse_path_cached(d, (uint32_t)strlen(d), 0.0f);
+    embi_path *b = svg_parse_path_cached(d, (uint32_t)strlen(d), 0.0f);
+    EMB_CHECK(pc_stats().hits == 1 && svgp_hash(a) == svgp_hash(b) && svgp_segments(a) == svgp_segments(b));
+    svgp_free(a);
+    svgp_free(b);
+    /* more than the entries the cache has room for: the least recent go, and every string still parses to its own path */
+    char s[64];
+    uint64_t hashes[300];
+    for (int i = 0; i < 300; i++) {
+        SDL_snprintf(s, sizeof s, "M0 0 L%d 5 z", i + 1);
+        embi_path *p = svg_parse_path_cached(s, (uint32_t)strlen(s), 0.05f);
+        hashes[i] = svgp_hash(p);
+        svgp_free(p);
+    }
+    for (int i = 0; i < 300; i++) {
+        SDL_snprintf(s, sizeof s, "M0 0 L%d 5 z", i + 1);
+        embi_path *p = svg_parse_path_cached(s, (uint32_t)strlen(s), 0.05f);
+        EMB_CHECK(svgp_hash(p) == hashes[i]);
+        svgp_free(p);
+    }
+    EMB_CHECK(pc_stats().entries <= 256);
+    svg_pcache_clear();
+}
+
+/* The same icon twice on a page: the second paints from the cache, and the list is the one a build without the cache makes. */
+EMB_TEST(icons_paint_the_same_with_and_without_the_cache)
+{
+    const char *icon = "<svg width=24 height=24 viewBox=\"0 0 24 24\" fill=none stroke=#ccc stroke-width=2>"
+                       "<path d=\"M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78z\"/></svg>";
+    char html[1024];
+    SDL_snprintf(html, sizeof html, "<div>%s%s%s</div>", icon, icon, icon);
+    svg_pcache_clear();
+    ph h = ph_make(html, "");
+    svg_pcache_stats s = pc_stats();
+    EMB_CHECK(s.misses == 1 && s.hits == 2); /* one parse for three icons */
+    EMB_CHECK(ph_count(&h.dl, EMBI_DI_PATH) >= 3);
+    /* paint again: every path comes from the cache; then with an empty cache: the lists equal each other */
+    embi_paint_cfg cfg = {nullptr, nullptr, 0xFF1A73E8u, 800.0f, 600.0f, 1.0f};
+    embi_dl warm, cold;
+    embi_dl_init(&warm);
+    embi_dl_init(&cold);
+    (void)embi_paint_document(&warm, h.eng, h.doc, &cfg);
+    EMB_CHECK(pc_stats().misses == 1 && pc_stats().hits == 5);
+    svg_pcache_clear();
+    (void)embi_paint_document(&cold, h.eng, h.doc, &cfg);
+    EMB_CHECK(pc_stats().misses == 1 && pc_stats().hits == 2);
+    EMB_CHECK(embi_dl_equal(&warm, &cold) && embi_dl_equal(&h.dl, &cold));
+    embi_dl_free(&warm);
+    embi_dl_free(&cold);
+    ph_free(&h);
+    /* a changed attribute is another path: it parses, and its list differs */
+    svg_pcache_clear();
+    ph h2 = ph_make("<svg width=24 height=24><path d=\"M0 0 L20 0 L20 20 z\"/></svg><svg width=24 height=24><path d=\"M0 0 L20 0 L20 21 z\"/></svg>",
+                    "");
+    EMB_CHECK(pc_stats().misses == 2 && pc_stats().hits == 0);
+    ph_free(&h2);
+    svg_pcache_clear();
+}
+
+EMB_TEST(path_cache_is_freed_on_request)
+{
+    svg_pcache_clear();
+    const char *d = "M0 0 L10 0 L10 10 z";
+    embi_path *p = svg_parse_path_cached(d, (uint32_t)strlen(d), 0.05f);
+    svgp_free(p);
+    EMB_CHECK(pc_stats().entries == 1);
+    embi_svg_pcache_free();
+    EMB_CHECK(pc_stats().entries == 0 && pc_stats().hits == 0 && pc_stats().misses == 0);
+}
+
 EMB_TEST(path_data_errors)
 {
     bool err, ok;
