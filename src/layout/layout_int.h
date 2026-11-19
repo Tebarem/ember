@@ -313,6 +313,7 @@ typedef struct embi_lay_doc {
     uint64_t fserial;    /* counts the layouts that rebuilt the fragments (the paint module's cache is valid for one) */
     uint64_t run_epoch;  /* a new value (embi_lay_next_run_epoch) when the state is made and whenever shaped runs that a display
                           * list may name are freed (embi_lay_tcache_sweep): a list built at another epoch names freed runs */
+    uint64_t scroll_epoch; /* the same, when the state is made and whenever embi_layout_frag_set_scroll changes an offset */
     /* ---- W6b: partial relayout (incr.c) ---- */
     embi_hashmap prmap;  /* block embi_box * -> index + 1 in precs: how it was laid out (embi_prec) */
     EMBI_VEC(struct embi_prec) precs;

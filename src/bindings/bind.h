@@ -259,6 +259,7 @@ struct embi_bind_ctx {
     embi_js_value win_event; /* window.event: the event whose listener runs (kept alive by the dispatch) */
     bool has_win_event;
     uint32_t mut_epoch;      /* bumped on every DOM mutation (collection caches) */
+    uint32_t tree_epoch;     /* bumped when a child list changes (the caches of collections that read no attribute) */
     const struct embi_svg_geometry_ops *svg_geom; /* R4d/R4c: the geometry of this context's SVG (svg_geometry.h), nullptr: none */
     void *svg_geom_user;     /* its first callback argument */
     void *canvas_host;       /* R4b: the canvas hooks the embedder installed (impl_canvas.c), nullptr: none */

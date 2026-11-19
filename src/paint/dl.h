@@ -312,6 +312,8 @@ typedef struct embi_dl {
     EMBI_VEC(embi_dxform) xforms;
     EMBI_VEC(embi_dscroll) scrolls; /* the scroll containers with an offset that the list was built for */
     uint32_t cur_scroll;            /* build state: the scroll container whose content is being painted (index + 1, or 0) */
+    uint32_t xf_keep;               /* build state: the transforms below this index were made before the build (a build of a
+                                     * part shares the tables of the list), and an equal one is made again, not taken */
     bool scroll_rigid;              /* build result: something depends on the offsets other than through the transforms
                                      * (sticky boxes, fixed backgrounds, local backgrounds), so a scroll rebuilds the list */
     EMBI_VEC(embi_dstop) stops;

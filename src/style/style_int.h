@@ -405,6 +405,7 @@ struct embi_style_engine {
     embi_css_sheet **retained;   /* every sheet ever attached (one reference each): kept alive for slices */
     uint32_t nretained, capretained;
     embi_hashmap docs;           /* embi_document* -> embi_docstate* */
+    embi_docstate *ds_last;      /* the state embi_style_ds_find found last (forgotten with its document) */
     embi_hashmap vtab;           /* text hash -> canonical value record */
     embi_hashmap gtab;           /* group hash -> group */
     embi_hashmap stab;           /* style hash -> style */

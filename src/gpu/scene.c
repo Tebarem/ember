@@ -8,7 +8,10 @@
  * prim index (borders, image records, gradients) has 24 bits. */
 #define EMBI_SCENE_MAX_BYTES (1u << 27)
 #define EMBI_SCENE_MAX_KIND_INDEX (1u << 24)
-#define EMBI_SCENE_MIN_ELEMS 256u
+/* The smallest GPU buffer of a kind. A growth recreates the buffer and uploads all it holds again (about half a millisecond with
+ * the device's buffer creation): a page of a few hundred boxes whose chunks are recorded again in steady state (a list whose rows
+ * stop being groups) must not cross the first size there. */
+#define EMBI_SCENE_MIN_ELEMS 512u
 /* Dirty ranges closer than this many bytes are uploaded as one (the gap goes up too, from the mirror). */
 #define EMBI_SCENE_MERGE_GAP 4096u
 /* Compaction: a buffer whose high-water mark is more than twice what is live, and at least this many elements. */

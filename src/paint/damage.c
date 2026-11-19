@@ -227,12 +227,20 @@ static embi_drect bbox_of(const embi_drect *r, uint32_t n)
     return b;
 }
 
-/* Merges the collected rects (see damage.h) and sets full, any and area. */
-static void finish(embi_damage *out, int32_t vw, int32_t vh)
+/* Merges the collected rects (see damage.h) and sets full, any and area. exact: the rects are kept as they were collected (no
+ * merge, no bounding box, no full redraw for a large area), for a check that another damage covers every one of them. */
+static void finish(embi_damage *out, int32_t vw, int32_t vh, bool exact)
 {
     uint64_t view_area = (uint64_t)vw * (uint64_t)vh;
     out->full = false;
     out->area = 0;
+    if (exact) {
+        for (uint32_t i = 0; i < out->rects.len; i++) {
+            out->area += rect_area(&out->rects.data[i]);
+        }
+        out->any = out->rects.len > 0;
+        return;
+    }
     /* Overlapping rects join until none overlap; past DAMAGE_RECTS_MAX they become their bounding box. */
     embi_drect *r = out->rects.data;
     uint32_t n = out->rects.len;
@@ -436,6 +444,34 @@ static void list_hashes(const embi_dl *d, u64vec *h)
     }
 }
 
+/* For the exact damage: the hash of each item also holds the chain of layers (groups with an effect) it is drawn in, and a
+ * layer end hashes as its begin. The hash of a layer end holds the length of its group, so a group whose content grew or
+ * shrank has an end that matches nothing, and the whole group would be damaged although only the items that came or went
+ * changed pixels. With the chain in every hash, an item that moved into or out of a group still differs, and a group whose
+ * effect changed still has an unmatched begin (which damages the whole group). */
+static void exact_hashes(const embi_dl *d, u64vec *h)
+{
+    u64vec stack = {nullptr, 0, 0}; /* per open layer: the chain inside it, then the hash of its begin */
+    uint64_t chain = 0x8EBC6AF09C88C6E3ull;
+    for (uint32_t i = 0; i < d->items.len; i++) {
+        const embi_ditem *it = &d->items.data[i];
+        if (it->kind == EMBI_DI_LAYER_END && stack.len >= 2) {
+            uint64_t begin = stack.data[stack.len - 1];
+            stack.len -= 2;
+            chain = stack.len >= 2 ? stack.data[stack.len - 2] : 0x8EBC6AF09C88C6E3ull;
+            h->data[i] = embi_hash64(begin ^ 0x2545F4914F6CDD1Dull);
+            continue;
+        }
+        h->data[i] = embi_hash64(h->data[i] ^ (chain + 0x9E3779B97F4A7C15ull + (h->data[i] << 6) + (h->data[i] >> 2)));
+        if (it->kind == EMBI_DI_LAYER_BEGIN) {
+            chain = embi_hash64(chain ^ h->data[i]);
+            embi_vec_push(&stack, chain);
+            embi_vec_push(&stack, h->data[i]);
+        }
+    }
+    embi_vec_free(&stack);
+}
+
 static uint64_t group_signature(const uint64_t *h, const uint32_t *seg, uint32_t n)
 {
     uint64_t sig = 0xC2B2AE3D27D4EB4Full ^ n;
@@ -495,11 +531,11 @@ void embi_damage_set_page_rects(embi_damage *out, const float (*r)[4], uint32_t 
     for (uint32_t i = 0; i < n; i++) {
         push_rect(&c, r[i][0] - 1.0f / scale, r[i][1] - 1.0f / scale, r[i][2] + 1.0f / scale, r[i][3] + 1.0f / scale);
     }
-    finish(out, (int32_t)view_w, (int32_t)view_h);
+    finish(out, (int32_t)view_w, (int32_t)view_h, false);
 }
 
-void embi_damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
-                         uint32_t view_h, bool force_full)
+static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
+                           uint32_t view_h, bool force_full, bool exact)
 {
     out->rects.len = 0;
     out->changed = 0;
@@ -534,6 +570,10 @@ void embi_damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *c
     u64vec hp = {nullptr, 0, 0}, hc = {nullptr, 0, 0};
     list_hashes(prev, &hp);
     list_hashes(cur, &hc);
+    if (exact) {
+        exact_hashes(prev, &hp);
+        exact_hashes(cur, &hc);
+    }
     /* The stacking contexts are aligned by their content signature first: inserting or removing one context shifts the
      * indices of the rest, which must not damage them. Contexts that differ between two anchors are paired by position
      * and compared item by item (items aligned by hash too); the leftovers are damaged whole. The last group of each
@@ -612,7 +652,7 @@ void embi_damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *c
     embi_vec_free(&sc.cc);
     dgroups_free(&gp);
     dgroups_free(&gc);
-    finish(out, vw, vh);
+    finish(out, vw, vh, exact);
     /* Filters and backdrop filters (R3a) read pixels beyond the item that changed (a blur spreads, a backdrop depends on
      * everything under it), so any change on a page that has them redraws the whole view. Pages without them are
      * unaffected. */
@@ -621,6 +661,18 @@ void embi_damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *c
         out->rects.len = 0;
         out->area = view_area;
     }
+}
+
+void embi_damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
+                         uint32_t view_h, bool force_full)
+{
+    damage_compute(out, prev, cur, scale, view_w, view_h, force_full, false);
+}
+
+void embi_damage_compute_exact(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
+                               uint32_t view_h)
+{
+    damage_compute(out, prev, cur, scale, view_w, view_h, false, true);
 }
 
 void embi_damage_add_images(embi_damage *d, const embi_dl *cur, float scale, uint32_t view_w, uint32_t view_h,
@@ -639,7 +691,7 @@ void embi_damage_add_images(embi_damage *d, const embi_dl *cur, float scale, uin
         }
     }
     if (d->rects.len != before) {
-        finish(d, (int32_t)view_w, (int32_t)view_h);
+        finish(d, (int32_t)view_w, (int32_t)view_h, false);
     }
 }
 

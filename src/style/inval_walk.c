@@ -705,6 +705,32 @@ void embi_style_restyle_stats_get(const embi_style_engine *e, const embi_documen
     out->last_refresh = ds->cls_refresh;
 }
 
+/* The class of a change from style a to style b, and whether it changes colors only (colors_only), as take_delta tells them.
+ * A list whose rows change together moves many elements between the same two shared styles: the answer is kept for the
+ * pairs of one delta (both styles are held until it is taken). */
+typedef struct cls_memo {
+    const embi_style *a, *b;
+    uint8_t cls;
+    bool colors, only_color;
+} cls_memo;
+enum { CLS_MEMO = 64 };
+
+static void classify_pair(cls_memo *memo, const embi_style *a, const embi_style *b, uint8_t *cls, bool *colors, bool *only_color)
+{
+    const uint32_t h = (uint32_t)((((uintptr_t)a >> 4) * 31u + ((uintptr_t)b >> 4)) & (CLS_MEMO - 1u));
+    cls_memo *m = &memo[h];
+    if (m->a != a || m->b != b) {
+        m->a = a;
+        m->b = b;
+        m->cls = embi_style_classify(a, b);
+        m->only_color = false;
+        m->colors = m->cls == EMBI_SCH_PAINT && colors_only(a, b, &m->only_color);
+    }
+    *cls = m->cls;
+    *colors = m->colors;
+    *only_color = m->only_color;
+}
+
 void embi_style_take_delta(embi_style_engine *e, embi_document *doc, embi_style_delta *out)
 {
     memset(out, 0, sizeof *out);
@@ -726,6 +752,8 @@ void embi_style_take_delta(embi_style_engine *e, embi_document *doc, embi_style_
     }
     embi_vec_clear(&ds->outc);
     embi_vec_clear(&ds->outo);
+    cls_memo memo[CLS_MEMO];
+    memset(memo, 0, sizeof memo);
     for (uint32_t i = 0; i < ds->chg.len; i++) {
         embi_style_chg *c = &ds->chg.data[i];
         if (c->el == nullptr || c->old == nullptr) {
@@ -737,10 +765,17 @@ void embi_style_take_delta(embi_style_engine *e, embi_document *doc, embi_style_
             c->old = nullptr;
             continue;
         }
-        uint8_t cls = cur != c->old ? embi_style_classify(c->old, cur) : (uint8_t)EMBI_SCH_NONE;
-        cls = c->pseudo > cls ? c->pseudo : cls; /* CF1: was EMBI_SCH_LAYOUT for any pseudo-element change */
-        bool only_color = false;
-        const bool colors = cls == EMBI_SCH_PAINT && c->pseudo == 0 && colors_only(c->old, cur, &only_color);
+        uint8_t cls = EMBI_SCH_NONE;
+        bool colors = false, only_color = false;
+        if (cur != c->old) {
+            classify_pair(memo, c->old, cur, &cls, &colors, &only_color);
+        }
+        if (c->pseudo > cls) {
+            cls = c->pseudo; /* CF1: was EMBI_SCH_LAYOUT for any pseudo-element change */
+        }
+        if (cls != EMBI_SCH_PAINT || c->pseudo != 0) {
+            colors = only_color = false;
+        }
         embi_style_change ch = {c->el, c->old, cls, c->pseudo != 0, colors, colors && only_color};
         embi_vec_push(&ds->outc, ch);
         embi_vec_push(&ds->grave, c->old); /* the reference moves to the grave */

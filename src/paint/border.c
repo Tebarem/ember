@@ -67,15 +67,17 @@ void embi_pb_border(embi_pst *p, const embi_frag *f, const embi_style *s, const 
         float wd = bs == EMBI_DS_NONE ? 0.0f : embi_frag_bdr(f, k_bdr_index[i]);
         w[i] = wd;
         st[i] = bs;
-        if (!embi_pb_color(s, embi_style_value(s, k_bcolor[i]), &c[i])) {
-            c[i] = BLACK_RGBA;
-        }
         if (wd > 0.0f) {
             any = true;
         }
     }
     if (!any) {
-        return;
+        return; /* most boxes: the colors are not resolved */
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!embi_pb_color(s, embi_style_value(s, k_bcolor[i]), &c[i])) {
+            c[i] = BLACK_RGBA;
+        }
     }
     float radii[4];
     embi_pb_frag_radii(p, f, s, bb[2], bb[3], embi_pb_fontsize(s), radii);

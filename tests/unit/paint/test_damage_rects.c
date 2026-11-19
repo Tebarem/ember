@@ -1,6 +1,7 @@
 /*
  * Damage rects of W4d (damage.c): single and several item changes, merging, the half-view bounding box, the 60%
- * full redraw, scale, forced and first frames, changes that are clipped away, and a real page where one box changes.
+ * full redraw, scale, forced and first frames, changes that are clipped away, and a real page where one box changes. The exact
+ * damage (the rects of the changed items as they are, for a check that another damage covers them).
  */
 #include "paint_harness.h"
 
@@ -520,6 +521,123 @@ EMB_TEST(previous_list_hashes_survive_the_text_cache_sweep)
     memset(&h.dl, 0, sizeof h.dl);
     embi_dl_init(&h.dl);
     ph_free(&h);
+}
+
+/* The exact damage keeps the rect of each changed item: more rects than are merged one by one stay apart (the merged damage
+ * makes them one bounding box, which holds the pixels between them that did not change), and a large area is no full redraw. */
+EMB_TEST(exact_damage_keeps_each_changed_item_apart)
+{
+    fillspec f[70], g[70];
+    for (uint32_t i = 0; i < 70; i++) {
+        const float x = (float)(i % 10u) * 10.0f, y = (float)(i / 10u) * 12.0f;
+        f[i] = (fillspec){{x, y, 4, 4}, PH_RED};
+        g[i] = (fillspec){{x, y, 4, 4}, PH_BLUE};
+    }
+    embi_dl a, b;
+    build(&a, f, 70);
+    build(&b, g, 70);
+    embi_damage merged, exact;
+    embi_damage_init(&merged);
+    embi_damage_init(&exact);
+    embi_damage_compute(&merged, &a, &b, 1.0f, 400, 400, false);
+    embi_damage_compute_exact(&exact, &a, &b, 1.0f, 400, 400);
+    const embi_drect gap = {6, 0, 8, 4}; /* between the first two items */
+    EMB_CHECK(!merged.full && merged.rects.len == 1 && embi_drect_covered(&gap, merged.rects.data, merged.rects.len));
+    EMB_CHECK(exact.any && !exact.full);
+    EMB_CHECK_EQ_INT((int)exact.rects.len, 140); /* each item as it was and as it is */
+    EMB_CHECK(rect_is(&exact.rects.data[0], 0, 0, 5, 5));
+    EMB_CHECK(!embi_drect_covered(&gap, exact.rects.data, exact.rects.len));
+    /* most of the view: still the rects */
+    fillspec big_f[2] = {{{0, 0, 100, 40}, PH_RED}, {{0, 50, 100, 40}, PH_RED}};
+    fillspec big_g[2] = {{{0, 0, 100, 40}, PH_BLUE}, {{0, 50, 100, 40}, PH_BLUE}};
+    embi_dl c, d;
+    build(&c, big_f, 2);
+    build(&d, big_g, 2);
+    embi_damage_compute(&merged, &c, &d, 1.0f, 100, 100, false);
+    embi_damage_compute_exact(&exact, &c, &d, 1.0f, 100, 100);
+    EMB_CHECK(merged.full);
+    EMB_CHECK(!exact.full);
+    EMB_CHECK_EQ_INT((int)exact.rects.len, 4);
+    embi_damage_free(&merged);
+    embi_damage_free(&exact);
+    embi_dl_free(&a);
+    embi_dl_free(&b);
+    embi_dl_free(&c);
+    embi_dl_free(&d);
+}
+
+/* The box of id in device px at scale 1, as a damage rect. */
+static embi_drect box_rect(ph *h, const char *id)
+{
+    embi_rectf r = {0, 0, 0, 0};
+    EMB_CHECK(embi_layout_border_box(h->eng, ph_id(h, id), &r));
+    return (embi_drect){(int32_t)floorf(r.x), (int32_t)floorf(r.y), (int32_t)ceilf(r.x + r.w), (int32_t)ceilf(r.y + r.h)};
+}
+
+/* A group (an opacity) whose content shrinks: its end moves, but the exact damage holds only what changed in it, not the
+ * items of the group that stayed as they were. */
+EMB_TEST(exact_damage_of_a_group_that_shrinks_is_what_changed_in_it)
+{
+    ph h1 = ph_make("<div style=\"position:relative;opacity:.9;transform:translateX(2px)\">"
+                    "<div id=a style=\"position:relative;height:20px;background:#f00\"></div>"
+                    "<div id=b style=\"position:relative;height:20px;background:#00f\"></div>"
+                    "<div id=c style=\"position:relative;height:20px;background:#0f0;transform:translateX(3px);opacity:.5\">c</div></div>",
+                    "");
+    ph h2 = ph_make("<div style=\"position:relative;opacity:.9;transform:translateX(2px)\">"
+                    "<div id=a style=\"position:relative;height:20px;background:#f00\"></div>"
+                    "<div id=b style=\"position:relative;height:20px;background:#00f\"></div>"
+                    "<div id=c style=\"position:relative;height:20px;background:#0f0;transform:translateX(3px)\">c</div></div>",
+                    "");
+    embi_damage merged, exact;
+    embi_damage_init(&merged);
+    embi_damage_init(&exact);
+    embi_damage_compute(&merged, &h1.dl, &h2.dl, 1.0f, 800, 600, false);
+    embi_damage_compute_exact(&exact, &h1.dl, &h2.dl, 1.0f, 800, 600);
+    /* rows in y: the boxes move in x by their transforms */
+    const embi_drect a = box_rect(&h2, "a"), c = box_rect(&h2, "c");
+    int32_t mtop = 1 << 30, etop = 1 << 30, ebot = 0;
+    for (uint32_t i = 0; i < merged.rects.len; i++) {
+        mtop = merged.rects.data[i].y0 < mtop ? merged.rects.data[i].y0 : mtop;
+    }
+    for (uint32_t i = 0; i < exact.rects.len; i++) {
+        etop = exact.rects.data[i].y0 < etop ? exact.rects.data[i].y0 : etop;
+        ebot = exact.rects.data[i].y1 > ebot ? exact.rects.data[i].y1 : ebot;
+    }
+    EMB_CHECK(merged.any && !merged.full && mtop <= a.y0); /* the whole group */
+    EMB_CHECK(exact.any && !exact.full);
+    /* c and its text (which may overhang by a quarter of its height), not a or b */
+    const embi_drect b = box_rect(&h2, "b");
+    EMB_CHECK(etop > b.y0 + 8 && etop <= c.y0 && ebot >= c.y1);
+    embi_damage_free(&merged);
+    embi_damage_free(&exact);
+    ph_free(&h1);
+    ph_free(&h2);
+}
+
+/* An item that leaves a group (or comes into one) is drawn under another effect, although it is the same item in the same
+ * order and the group (two items left in it, so it stays a group) has the same effect: the exact damage holds it. */
+EMB_TEST(exact_damage_holds_an_item_that_leaves_a_group)
+{
+    ph h1 = ph_make("<div style=\"opacity:.5\"><div id=a style=\"height:20px;background:#f00\">a</div>"
+                    "<div id=b style=\"height:20px;background:#00f\"></div></div>"
+                    "<div id=c style=\"height:20px;background:#0f0\"></div>",
+                    "");
+    ph h2 = ph_make("<div style=\"opacity:.5\"><div id=a style=\"height:20px;background:#f00\">a</div></div>"
+                    "<div id=b style=\"height:20px;background:#00f\"></div>"
+                    "<div id=c style=\"height:20px;background:#0f0\"></div>",
+                    "");
+    embi_damage exact;
+    embi_damage_init(&exact);
+    for (int k = 0; k < 2; k++) {
+        embi_damage_compute_exact(&exact, k == 0 ? &h1.dl : &h2.dl, k == 0 ? &h2.dl : &h1.dl, 1.0f, 800, 600);
+        const embi_drect b = box_rect(&h2, "b"), c = box_rect(&h2, "c");
+        EMB_CHECK(exact.any && !exact.full);
+        EMB_CHECK(embi_drect_covered(&b, exact.rects.data, exact.rects.len));
+        EMB_CHECK(!embi_drect_covered(&c, exact.rects.data, exact.rects.len));
+    }
+    embi_damage_free(&exact);
+    ph_free(&h1);
+    ph_free(&h2);
 }
 
 EMB_TEST_MAIN()

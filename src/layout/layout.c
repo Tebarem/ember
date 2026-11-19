@@ -113,6 +113,7 @@ static embi_lay_doc *doc_state(embi_layout_engine *e, const embi_document *doc, 
     embi_arena_init(&ld->ra, 16 * 1024);
     ld->scratch = e->scratch;
     ld->run_epoch = embi_lay_next_run_epoch();
+    ld->scroll_epoch = embi_lay_next_run_epoch();
     if (!embi_hashmap_put(e->docs, doc_key(doc), (uint64_t)(uintptr_t)ld)) {
         doc_destroy(ld);
         return nullptr;
@@ -427,10 +428,19 @@ void embi_layout_frag_set_scroll(embi_layout_engine *e, const embi_document *doc
     }
     embi_fext *x = embi_lay_frag_ext(ld, f);
     if (x != nullptr) {
+        if (x->sx != sx || x->sy != sy) {
+            ld->scroll_epoch = embi_lay_next_run_epoch();
+        }
         x->sx = sx;
         x->sy = sy;
         ld->scrolled = ld->scrolled || sx != 0.0f || sy != 0.0f;
     }
+}
+
+uint64_t embi_layout_scroll_epoch(embi_layout_engine *e, const embi_document *doc)
+{
+    const embi_lay_doc *ld = doc_state(e, doc, false);
+    return ld != nullptr ? ld->scroll_epoch : 0;
 }
 
 void embi_layout_stats(const embi_layout_engine *e, const embi_document *doc, uint32_t *boxes,

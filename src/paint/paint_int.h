@@ -249,6 +249,18 @@ bool embi_paint_begin(embi_pst *p, embi_dl *d, const embi_layout_engine *e, cons
 void embi_paint_end(embi_pst *p);
 void embi_paint_reenter(embi_pst *p, const embi_frag *f, float kx, float ky, uint32_t xf_parent, uint32_t clip_parent,
                         uint32_t parent_ctx);
+/* Paints the box f, which is not a stacking context, as the step 6 unit of its context (its own painting, its flow and its
+ * positioned descendants), its border box at kx, ky under the transform xf and the clip clip of that context. The records
+ * name p->cur_ctx, and so do the contexts it nests as their parent. */
+void embi_paint_reenter_unit(embi_pst *p, const embi_frag *f, float kx, float ky, uint32_t xf, uint32_t clip);
+/* Whether f paints at the same place among the items of its context whether it is a stacking context or not: a box positioned
+ * relative with z-index auto (or 0), one fragment, whose subtree (down to the stacking contexts it holds) has no stacking
+ * context with a z-index other than 0, which would paint from the lists of the nearest context, and no fixed box. Then only
+ * the grouping of its run changes when it starts or stops being one. */
+bool embi_paint_restack_flat(const embi_frag *f);
+/* Whether the stacking context f paints its content in a group (an opacity, a filter, a blend, a mask, a backdrop root): such a
+ * group folds or not with the contexts it nests. */
+bool embi_paint_ctx_grouped(const embi_pst *p, const embi_frag *f);
 /* The transform that paint_ctx gives the stacking context f (its border box at kx, ky) under the transform entry xf_parent: the
  * 2D matrix of the entry it would make, with live (nullptr: none) in place of the style's transform. Returns 0 when the context
  * has no transform of its own (its content is under xf_parent), 1 with m set, and -1 when it cannot be moved by editing a

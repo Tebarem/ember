@@ -484,7 +484,7 @@ uint32_t svg_em_xform(svg_ctx *c, const float m[6])
     embi_dxform x;
     m_mul(c->base, m, x.m);
     x.scroll = d->cur_scroll;
-    if (d->xforms.len > 0) {
+    if (d->xforms.len > 0 && d->xforms.len - 1u >= d->xf_keep) {
         const embi_dxform *l = &d->xforms.data[d->xforms.len - 1];
         if (memcmp(l->m, x.m, sizeof x.m) == 0 && l->scroll == x.scroll) {
             return d->xforms.len - 1;

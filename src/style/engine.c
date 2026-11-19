@@ -381,6 +381,9 @@ void embi_style_forget_document(embi_style_engine *e, embi_document *doc)
         embi_document_unobserve(doc, ds);
     }
     embi_hashmap_remove(&e->docs, (uint64_t)(uintptr_t)doc);
+    if (e->ds_last == ds) {
+        e->ds_last = nullptr;
+    }
     embi_style_sset_free(&ds->author);
     if (ds->sheets != nullptr) {
         embi_free(ds->sheets, sizeof(embi_css_sheet *) * (ds->nsheets > 0 ? ds->nsheets : 1));

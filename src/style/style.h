@@ -155,8 +155,25 @@ const embi_css_rule *embi_style_counter_style(embi_style_engine *e, const embi_d
  * shorthands and unknown ids. */
 bool embi_style_value_text(const embi_style *s, embi_prop_id prop, embi_sb *sb);
 /* The computed value of a property, or nullptr for shorthands and unknown ids. Logical properties
- * read their physical counterpart. */
-const embi_value *embi_style_value(const embi_style *s, embi_prop_id prop);
+ * read their physical counterpart. The painter, layout and the animation layer read tens of thousands of values a frame, so
+ * the common case is inline: a stored (physical) property is at a group and slot that embi_g_prop_at gives
+ * ((group + 1) << 16 | slot; 0 for the other properties, and for all of them until the first style engine is made), read through
+ * the offsets of the groups in a style and of the values in a group (intern.c checks them against the structures). */
+const embi_value *embi_style_value_slow(const embi_style *s, embi_prop_id prop);
+extern uint32_t embi_g_prop_at[EMBI_PROP_COUNT];
+#define EMBI_STYLE_GROUPS_AT 40u
+#define EMBI_STYLE_GROUP_VALS_AT 24u
+static inline const embi_value *embi_style_value(const embi_style *s, embi_prop_id prop)
+{
+    const uint32_t at = (uint32_t)prop < EMBI_PROP_COUNT ? embi_g_prop_at[prop] : 0u;
+    if (s == nullptr || at == 0) {
+        return embi_style_value_slow(s, prop);
+    }
+    const void *const *groups = (const void *const *)(const void *)((const char *)s + EMBI_STYLE_GROUPS_AT);
+    const embi_value *const *vals =
+        (const embi_value *const *)(const void *)((const char *)groups[(at >> 16) - 1u] + EMBI_STYLE_GROUP_VALS_AT);
+    return vals[at & 0xFFFFu];
+}
 /* W4g4c: the aux of a computed display keyword of an absolutely positioned box that blockification changed from an
  * inline-level display (its static position is the one of an inline-level box). */
 #define EMBI_DISP_FROM_INLINE 1

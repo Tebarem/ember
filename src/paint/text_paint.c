@@ -284,25 +284,31 @@ static float deco_phase(const embi_frag *f, const embi_box *D, float rect_x, flo
     return x > start ? x - start : 0.0f;
 }
 
-/* The length in bytes of the space or spacer character at i in [i, end) of the shaped text s (text-decoration-skip-spaces:
- * spaces, tabs, no-break spaces and the fixed width spaces U+2000-200A, U+202F, U+205F, U+3000, U+1680), else 0. */
-static uint32_t deco_space_len(const embi_lay_shaped *s, uint32_t i, uint32_t end)
+/* The length in bytes of the space or spacer character at i in [i, end) of the text t (text-decoration-skip-spaces: spaces,
+ * tabs, no-break spaces and the fixed width spaces U+2000-200A, U+202F, U+205F, U+3000, U+1680), else 0. */
+static uint32_t space_len_at(const char *t, uint32_t i, uint32_t end)
 {
-    unsigned char c0 = (unsigned char)embi_tshim_byte(s, i);
+    unsigned char c0 = (unsigned char)t[i];
     if (c0 == 0x20 || c0 == 0x09) {
         return 1;
     }
-    if (c0 == 0xC2 && i + 1 < end && (unsigned char)embi_tshim_byte(s, i + 1) == 0xA0) {
+    if (c0 == 0xC2 && i + 1 < end && (unsigned char)t[i + 1] == 0xA0) {
         return 2;
     }
     if (i + 2 < end) {
-        unsigned char c1 = (unsigned char)embi_tshim_byte(s, i + 1), c2 = (unsigned char)embi_tshim_byte(s, i + 2);
+        unsigned char c1 = (unsigned char)t[i + 1], c2 = (unsigned char)t[i + 2];
         if ((c0 == 0xE1 && c1 == 0x9A && c2 == 0x80) || (c0 == 0xE2 && c1 == 0x80 && ((c2 >= 0x80 && c2 <= 0x8A) || c2 == 0xAF)) ||
             (c0 == 0xE2 && c1 == 0x81 && c2 == 0x9F) || (c0 == 0xE3 && c1 == 0x80 && c2 == 0x80)) {
             return 3;
         }
     }
     return 0;
+}
+
+/* The same in the shaped text s. */
+static uint32_t deco_space_len(const embi_lay_shaped *s, uint32_t i, uint32_t end)
+{
+    return space_len_at(embi_tshim_bytes(s), i, end);
 }
 
 /* The bytes [*lo, *hi) of the fragment c's text that are not leading or trailing spaces; false when it is all spaces. */
@@ -312,13 +318,14 @@ static bool deco_ink_range(const embi_frag *c, uint32_t *lo, uint32_t *hi)
     if (s == nullptr) {
         return false;
     }
+    const char *t = embi_tshim_bytes(s);
     uint32_t b = embi_frag_tbegin(c), e = embi_frag_tend(c), i = b, last = b;
     bool have = false;
     while (i < e) {
-        uint32_t n = deco_space_len(s, i, e);
+        uint32_t n = space_len_at(t, i, e);
         if (n == 0) {
             n = 1;
-            while (i + n < e && ((unsigned char)embi_tshim_byte(s, i + n) & 0xC0) == 0x80) {
+            while (i + n < e && ((unsigned char)t[i + n] & 0xC0) == 0x80) {
                 n++;
             }
             if (!have) {

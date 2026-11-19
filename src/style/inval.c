@@ -818,9 +818,10 @@ static void class_change(embi_docstate *ds, embi_element *el, embi_dstr old, boo
     }
 }
 
-static bool name_is(embi_atom a, const char *lit)
+/* Whether the attribute name s is lit (ASCII lowercase), ignoring ASCII case. The callers take the name's text once: the atom
+ * table locks for each look-up. */
+static bool name_is(embi_str s, const char *lit)
 {
-    embi_str s = embi_atom_str(a);
     size_t n = strlen(lit);
     if (s.len != n) {
         return false;
@@ -837,9 +838,8 @@ static bool name_is(embi_atom a, const char *lit)
     return true;
 }
 
-static bool name_has_prefix(embi_atom a, const char *pre)
+static bool name_has_prefix(embi_str s, const char *pre)
 {
-    embi_str s = embi_atom_str(a);
     size_t n = strlen(pre);
     if (s.len < n) {
         return false;
@@ -858,7 +858,7 @@ static bool name_has_prefix(embi_atom a, const char *pre)
 
 /* Attributes the box build and the paint never read, whatever the element: a change needs the restyle of the element
  * (its rules may select on them) but no rebuild of its boxes. */
-static bool attr_layout_neutral(const embi_docstate *ds, embi_atom a)
+static bool attr_layout_neutral(const embi_docstate *ds, embi_str a)
 {
     /* attr() in a user or author declaration, or in a style attribute, reads any attribute */
     if (ds->author.has_attrfn || ds->eng->user.has_attrfn || ds->eng->attrfn_inline) {
@@ -884,10 +884,11 @@ void embi_inval_attr(embi_docstate *ds, embi_element *el, uint8_t ns, embi_atom 
     if (!in_doc(ds, &el->base)) {
         return;
     }
-    if (!attr_layout_neutral(ds, local)) {
+    const embi_str ln = embi_atom_str(local);
+    if (!attr_layout_neutral(ds, ln)) {
         /* CF1: the checkedness the checked attribute sets is read by the paint of a checkbox or radio, never by the box
          * build (a control's box does not depend on it) */
-        orig_or(ds, el, name_is(local, "checked") ? EMBI_ORIG_PAINT : EMBI_ORIG_ATTR);
+        orig_or(ds, el, name_is(ln, "checked") ? EMBI_ORIG_PAINT : EMBI_ORIG_ATTR);
     }
     if (ds->full || !ds->resolved) {
         return;
@@ -895,8 +896,8 @@ void embi_inval_attr(embi_docstate *ds, embi_element *el, uint8_t ns, embi_atom 
     ensure(ds);
     /* The element is restyled when the attribute can matter to its own style: the box build and the hints read it (an
      * attribute that is not neutral), it is the inline style, or a selector reads it (the masks below carry SELF). */
-    bool neutral = attr_layout_neutral(ds, local);
-    if (!neutral || name_is(local, "style")) {
+    bool neutral = attr_layout_neutral(ds, ln);
+    if (!neutral || name_is(ln, "style")) {
         mark(ds, el, EMBI_IVD_SELF);
     }
     if (!neutral) {
@@ -905,9 +906,9 @@ void embi_inval_attr(embi_docstate *ds, embi_element *el, uint8_t ns, embi_atom 
         apply_mask(ds, el, any);
     }
     apply_name(ds, el, IVK_ATTR, local); /* [class~=x], [id=y], [data-k] */
-    if (name_is(local, "class")) {
+    if (name_is(ln, "class")) {
         class_change(ds, el, old, had);
-    } else if (name_is(local, "id")) {
+    } else if (name_is(ln, "id")) {
         size_t cap = 0;
         char *buf = nullptr;
         if (had) {
@@ -921,9 +922,8 @@ void embi_inval_attr(embi_docstate *ds, embi_element *el, uint8_t ns, embi_atom 
     } else {
         /* attributes whose effect reaches below the element without a selector: lang and dir (inherited, :lang and
          * :dir), and the table attributes the hints turn into rules for the cells */
-        if (name_is(local, "lang") || name_is(local, "dir") || name_is(local, "cellpadding") ||
-            name_is(local, "cellspacing") || name_is(local, "border") || name_is(local, "rules") ||
-            name_is(local, "frame") || name_is(local, "bordercolor")) {
+        if (name_is(ln, "lang") || name_is(ln, "dir") || name_is(ln, "cellpadding") || name_is(ln, "cellspacing") ||
+            name_is(ln, "border") || name_is(ln, "rules") || name_is(ln, "frame") || name_is(ln, "bordercolor")) {
             mark(ds, el, EMBI_IVD_DESC);
         }
     }
