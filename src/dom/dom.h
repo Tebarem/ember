@@ -76,6 +76,16 @@ const char *embi_dom_err_name(embi_dom_err e);
 #define EMBI_NF_INLINE_DATA 0x02u /* character data: the payload is in the node's own block */
 #define EMBI_NF_CDATA 0x08u /* a Text node that is a CDATASection (nodeType 4) */
 #define EMBI_NF_HELD 0x04u /* a MutationObserver record or observation refers to the node: never freed (dom/mutation.h) */
+/* An element some pseudo-element of which a change of custom properties alone could change (style/resolve.c: it is in the
+ * document's pmatch set). */
+#define EMBI_NF_PSEUDO_LIVE 0x10u
+/* An element whose style does not follow a change of some of its parent's custom properties without a restyle (style/resolve.c:
+ * it is in the document's csens map). */
+#define EMBI_NF_CUSTOM_SENS 0x20u
+/* An element the partial restyle under way must look at (style/inval_walk.c; set only during the pass). */
+#define EMBI_NF_STYLE_PATH 0x40u
+/* (style/inval_walk.c, while it marks the elements below one: this one is below it) */
+#define EMBI_NF_STYLE_UNDER 0x80u
 
 /* ------------------------------------------------------------------ nodes */
 
@@ -459,3 +469,9 @@ embi_str embi_el_namespace_uri(const embi_element *el);
 embi_element *embi_get_element_by_id(embi_document *doc, embi_str id);
 /* Marks the id map stale. Called on every change that can move an id. */
 void embi_document_idmap_invalidate(embi_document *doc);
+/* The connected subtree root was inserted or is being removed: the id map goes stale when an element of it has an id (a
+ * subtree without one moves no id). */
+void embi_document_idmap_subtree(embi_document *doc, const embi_node *root);
+/* The element of doc whose id is the atom id when it is the only one with that id, else nullptr (none, or several). Rebuilds
+ * the id map when it is stale. */
+embi_element *embi_document_unique_id(embi_document *doc, embi_atom id);

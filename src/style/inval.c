@@ -167,6 +167,9 @@ static void iv_add(embi_ivset *iv, int kind, embi_atom a, uint8_t mask, embi_ato
     uint64_t old = 0;
     embi_hashmap_get(&iv->names, k, &old);
     embi_hashmap_put(&iv->names, k, old | mask);
+    if (kind == IVK_ATTR) {
+        embi_hashmap_put(&iv->attrs, l, 1);
+    }
     if ((mask & EMBI_IVM_DESC) != 0) {
         uint64_t id = 0;
         embi_hashmap_get(&iv->dfeat, k, &id);
@@ -395,6 +398,7 @@ static void iv_reset(embi_ivset *iv)
 {
     embi_hashmap_clear(&iv->names);
     embi_hashmap_clear(&iv->dfeat);
+    embi_hashmap_clear(&iv->attrs);
     embi_vec_clear(&iv->fs);
     memset(iv->ufs, 0, sizeof iv->ufs);
     iv->flags = 0;
@@ -413,11 +417,13 @@ static void ensure(embi_docstate *ds)
         iv_build(&e->iv, &e->ua);
         iv_build(&e->iv, &e->user);
         e->iv.valid = true;
+        e->iv_gen++;
     }
     if (!ds->iv.valid) {
         iv_reset(&ds->iv);
         iv_build(&ds->iv, &ds->author);
         ds->iv.valid = true;
+        e->iv_gen++;
     }
 }
 
@@ -858,17 +864,46 @@ static bool name_has_prefix(embi_str s, const char *pre)
 
 /* Attributes the box build and the paint never read, whatever the element: a change needs the restyle of the element
  * (its rules may select on them) but no rebuild of its boxes. */
+static bool attr_name_neutral(embi_str a)
+{
+    /* CF1: name too (the form-control and radio-group name: no box, paint or state pseudo-class reads it) */
+    return name_is(a, "class") || name_is(a, "style") || name_is(a, "id") || name_is(a, "title") || name_is(a, "role") ||
+           name_is(a, "name") ||
+           name_is(a, "tabindex") || name_is(a, "draggable") || name_is(a, "spellcheck") || name_has_prefix(a, "data-") ||
+           name_has_prefix(a, "aria-");
+}
+
 static bool attr_layout_neutral(const embi_docstate *ds, embi_str a)
 {
     /* attr() in a user or author declaration, or in a style attribute, reads any attribute */
     if (ds->author.has_attrfn || ds->eng->user.has_attrfn || ds->eng->attrfn_inline) {
         return false;
     }
-    /* CF1: name too (the form-control and radio-group name: no box, paint or state pseudo-class reads it) */
-    return name_is(a, "class") || name_is(a, "style") || name_is(a, "id") || name_is(a, "title") || name_is(a, "role") ||
-           name_is(a, "name") ||
-           name_is(a, "tabindex") || name_is(a, "draggable") || name_is(a, "spellcheck") || name_has_prefix(a, "data-") ||
-           name_has_prefix(a, "aria-");
+    return attr_name_neutral(a);
+}
+
+bool embi_inval_attr_reaches_below(embi_docstate *ds, embi_atom local)
+{
+    embi_style_engine *e = ds->eng;
+    ensure(ds);
+    if (ds->anc_gen != e->iv_gen) {
+        embi_hashmap_clear(&ds->ancattr);
+        ds->anc_gen = e->iv_gen;
+    }
+    uint64_t v = 0;
+    if (embi_hashmap_get(&ds->ancattr, local, &v)) {
+        return v == 1;
+    }
+    /* attr() reads the attributes of the element whose value uses it, never those of an ancestor: the children see what it
+     * gave through the element's style. The class and the id are always part of the identity. */
+    const embi_str ln = embi_atom_str(local);
+    bool r = !attr_name_neutral(ln) || name_is(ln, "class") || name_is(ln, "id");
+    if (!r) {
+        embi_atom l = embi_sel_lower_atom(local);
+        r = embi_hashmap_get(&e->iv.attrs, l, &v) || embi_hashmap_get(&ds->iv.attrs, l, &v);
+    }
+    embi_hashmap_put(&ds->ancattr, local, r ? 1u : 2u);
+    return r;
 }
 
 void embi_inval_attr(embi_docstate *ds, embi_element *el, uint8_t ns, embi_atom ns_uri, embi_atom local, embi_dstr old,
@@ -1030,5 +1065,7 @@ void embi_inval_ds_free(embi_style_engine *e, embi_docstate *ds)
     embi_hashmap_free(&ds->omap);
     embi_hashmap_free(&ds->iv.names);
     embi_hashmap_free(&ds->iv.dfeat);
+    embi_hashmap_free(&ds->iv.attrs);
+    embi_hashmap_free(&ds->ancattr);
     embi_vec_free(&ds->iv.fs);
 }

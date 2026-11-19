@@ -491,7 +491,7 @@ static uint32_t drag_resolve(fx *f)
     embi_style_delta d;
     embi_style_take_delta(f->eng, f->doc, &d);
     embi_style_release_grave(f->eng, f->doc);
-    return st.last_custom_only;
+    return st.last_custom_only + st.last_custom_followed + st.last_custom_skipped;
 }
 
 EMB_TEST(custom_property_drag_restyles_only_the_readers)
@@ -766,6 +766,730 @@ EMB_TEST(feature_filter_quirks_mode_class_case)
         "<!doctype html><html><body><div id=r><p id=p class=Item>x<span id=s class=iTEM>y</span></p>"
         "<b id=b class=item>b</b></div></body></html>";
     filter_case(noquirks, ".on .ITEM{color:red} .ON .item{padding-top:1px}", m);
+}
+
+/* ------------------------------------------------------------------ custom property changes cost their readers */
+
+/* The text of the custom property name of an element as getComputedStyle gives it ("" when it has none). */
+static void ctext(fx *f, const char *id, const char *name, char *out, size_t cap)
+{
+    embi_sb sb = {0};
+    out[0] = 0;
+    if (embi_style_element_custom_text(by_id(f, id), embi_atom_intern(name, (uint32_t)strlen(name)), &sb)) {
+        SDL_snprintf(out, cap, "%.*s", (int)sb.len, sb.data);
+    }
+    embi_sb_free(&sb);
+}
+
+/* The computed value of a property of an element. */
+static void vtext(fx *f, const char *id, embi_prop_id prop, char *out, size_t cap)
+{
+    embi_sb sb = {0};
+    out[0] = 0;
+    if (embi_style_value_text(by_id(f, id)->style, prop, &sb)) {
+        SDL_snprintf(out, cap, "%.*s", (int)sb.len, sb.data);
+    }
+    embi_sb_free(&sb);
+}
+
+static embi_style_restyle_stats rstats(fx *f)
+{
+    embi_style_restyle_stats st;
+    embi_style_restyle_stats_get(f->eng, f->doc, &st);
+    return st;
+}
+
+/* Every element's custom properties (of the names given) and computed values (of the properties given), in document order:
+ * what the elements show getComputedStyle. */
+static void snapshot(fx *f, const char *const *names, uint32_t nn, const embi_prop_id *props, uint32_t np, embi_sb *out)
+{
+    out->len = 0;
+    embi_node *top = &embi_document_element(f->doc)->base;
+    for (embi_node *n = top; n != nullptr; n = embi_next_in_tree(top, n)) {
+        if (n->type != EMBI_NODE_ELEMENT) {
+            continue;
+        }
+        embi_element *el = (embi_element *)n;
+        for (uint32_t i = 0; i < nn; i++) {
+            embi_sb_append(out, EMBI_STR("|"));
+            (void)embi_style_element_custom_text(el, embi_atom_intern(names[i], (uint32_t)strlen(names[i])), out);
+        }
+        for (uint32_t i = 0; i < np; i++) {
+            embi_sb_append(out, EMBI_STR("|"));
+            (void)embi_style_value_text(el->style, props[i], out);
+        }
+        embi_sb_append(out, EMBI_STR("\n"));
+    }
+}
+
+/* The snapshot after the partial resolve equals the one a full resolve of the same document gives. */
+static bool equals_full(fx *f, const char *const *names, uint32_t nn, const embi_prop_id *props, uint32_t np)
+{
+    embi_sb a = {0}, b = {0};
+    embi_style_resolve_document(f->eng, f->doc);
+    snapshot(f, names, nn, props, np, &a);
+    embi_style_mark_dirty(f->eng, f->doc);
+    embi_style_resolve_document(f->eng, f->doc);
+    snapshot(f, names, nn, props, np, &b);
+    bool same = a.len == b.len && memcmp(a.data, b.data, a.len) == 0;
+    embi_sb_free(&a);
+    embi_sb_free(&b);
+    return same;
+}
+
+/* 8 sections of 12 nested divs, each div with a span and a b: about 300 elements under #top. The divs r0..r3 read --w. */
+static char *deep_page(void)
+{
+    embi_sb sb = {0};
+    embi_sb_append(&sb, EMBI_STR("<html><body><div id=top>"));
+    for (int s = 0; s < 8; s++) {
+        embi_sb_append(&sb, EMBI_STR("<section>"));
+        for (int d = 0; d < 12; d++) {
+            char buf[96];
+            const int r = s * 12 + d == 5 ? 0 : s * 12 + d == 30 ? 1 : s * 12 + d == 59 ? 2 : s * 12 + d == 95 ? 3 : -1;
+            if (r >= 0) {
+                SDL_snprintf(buf, sizeof buf, "<div id=r%d class=r>", r);
+            } else {
+                SDL_snprintf(buf, sizeof buf, "<div id=d%d_%d>", s, d);
+            }
+            embi_sb_append(&sb, (embi_str){buf, (uint32_t)strlen(buf)});
+            embi_sb_append(&sb, EMBI_STR("<span>s</span><b>b</b>"));
+        }
+        for (int d = 0; d < 12; d++) {
+            embi_sb_append(&sb, EMBI_STR("</div>"));
+        }
+        embi_sb_append(&sb, EMBI_STR("</section>"));
+    }
+    embi_sb_append(&sb, EMBI_STR("</div></body></html>"));
+    char *page = SDL_malloc(sb.len + 1);
+    memcpy(page, sb.data, sb.len);
+    page[sb.len] = 0;
+    embi_sb_free(&sb);
+    return page;
+}
+
+/* A change of a custom property on an ancestor of a deep tree restyles the k elements that read it, and looks only at them
+ * and their ancestors: the other elements keep their styles, and getComputedStyle shows them the new value. */
+EMB_TEST(custom_change_restyles_its_readers_and_looks_at_their_ancestors_only)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    char *page = deep_page();
+    fx f = make(page, "#top{--w:5px;--c:red} .r{width:var(--w)} span{color:var(--c)} b{padding-left:1px}");
+    embi_style_resolve_document(f.eng, f.doc);
+    const void *s70 = by_id(&f, "d5_10")->style;
+    char v[64];
+    for (int i = 0; i < 3; i++) {
+        char st[32];
+        SDL_snprintf(st, sizeof st, "--w:%dpx", 10 + i);
+        set_attr(&f, by_id(&f, "top"), "style", st);
+        embi_style_resolve_document(f.eng, f.doc);
+        embi_style_restyle_stats rs = rstats(&f);
+        /* #top (its style attribute), the 4 readers, and the children of the readers (their parent's values changed: they
+         * are restyled in full, and come out the same) */
+        EMB_CHECK_EQ_INT(rs.last_restyled, 1 + 4 + 10);
+        EMB_CHECK(rs.last_custom_followed <= 4u * 13u); /* the readers' ancestors, looked at on the way */
+        EMB_CHECK(rs.last_custom_skipped >= 8u);        /* subtrees not entered */
+        EMB_CHECK(rs.last_restyled + rs.last_custom_followed < 80u);
+        vtext(&f, "r2", EMBI_PROP_width, v, sizeof v);
+        char want[16];
+        SDL_snprintf(want, sizeof want, "%dpx", 10 + i);
+        EMB_CHECK(strcmp(v, want) == 0);
+        ctext(&f, "d5_10", "--w", v, sizeof v); /* deep, not a reader, not looked at */
+        EMB_CHECK(strcmp(v, want) == 0);
+        EMB_CHECK(by_id(&f, "d5_10")->style == s70);
+    }
+    /* every span reads --c */
+    set_attr(&f, by_id(&f, "top"), "style", "--c:blue");
+    embi_style_resolve_document(f.eng, f.doc);
+    /* --w went back too: the readers of both, and the children of the --w readers that do not read --c */
+    EMB_CHECK_EQ_INT(rstats(&f).last_restyled, 1 + 4 + 96 + 6);
+    static const char *const names[] = {"--w", "--c"};
+    static const embi_prop_id props[] = {EMBI_PROP_width, EMBI_PROP_color};
+    set_attr(&f, by_id(&f, "top"), "style", "--w:3px");
+    EMB_CHECK(equals_full(&f, names, 2, props, 2));
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    SDL_free(page);
+    embi_incr_set_verify(0);
+}
+
+/* What reads custom properties sees the values a full restyle gives after every change: var() with fallbacks, nested
+ * references and cycles, custom properties defined from others, registered (typed) properties, generated content, and
+ * elements whose styles are shared or matched from the cache under parents with other custom properties. */
+static const char *k_rpage =
+    "<html><body><div id=top class=top>"
+    "<div id=a class=pa><p id=pa><span id=sa class=w>a</span><i id=ia>i</i></p></div>"
+    "<div id=b class=pb><p id=pb><span id=sb class=w>b</span><i id=ib>i</i></p></div>"
+    "<div id=f class=fb>f</div><div id=n class=nest><em id=ne>n</em></div><div id=cy class=cyc>c</div>"
+    "<div id=t class=typed>t</div><p id=g class=gen>g</p><i id=x1>x</i><div id=y1>y</div>"
+    "<i id=m1>m</i><section><div><span class=w>s</span></div></section><i id=m2 class=x>x</i>"
+    "<section><div><span class=w>s</span></div></section></div></body></html>";
+static const char *k_rcss =
+    "@property --len{syntax:'<length>';inherits:true;initial-value:1px}"
+    ".top{--w:4px;--k:7px;--len:2em} .pa{--w:1px} .pb{--w:2px} .w{width:var(--w)}"
+    ".fb{width:var(--missing, var(--k, 9px))} .nest{--y:calc(var(--k) + 1px)} .nest em{margin-left:var(--y)}"
+    ".cyc{--p:var(--q);--q:var(--p);padding-left:var(--p, 3px)} .typed{margin-top:var(--len)}"
+    ".gen::after{content:var(--icon, none)} .on + div{padding-top:6px} section{--w:1px} .x + section{--w:2px}";
+
+EMB_TEST(custom_readers_see_what_a_full_restyle_gives)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    fx f = make(k_rpage, k_rcss);
+    embi_style_resolve_document(f.eng, f.doc);
+    static const char *const names[] = {"--w", "--k", "--y", "--p", "--len", "--icon"};
+    static const embi_prop_id props[] = {EMBI_PROP_width, EMBI_PROP_margin_left, EMBI_PROP_padding_left,
+                                         EMBI_PROP_margin_top};
+    char v[64];
+    vtext(&f, "sa", EMBI_PROP_width, v, sizeof v);
+    EMB_CHECK(strcmp(v, "1px") == 0);
+    vtext(&f, "sb", EMBI_PROP_width, v, sizeof v);
+    EMB_CHECK(strcmp(v, "2px") == 0); /* (the spans match the same rules under parents of the same values) */
+    ctext(&f, "ia", "--w", v, sizeof v);
+    EMB_CHECK(strcmp(v, "1px") == 0);
+    ctext(&f, "ib", "--w", v, sizeof v);
+    EMB_CHECK(strcmp(v, "2px") == 0);
+    EMB_CHECK(by_id(&f, "ia")->style == by_id(&f, "ib")->style); /* one style: the map is the parent's */
+    static const char *steps[] = {"--k:11px", "--k:12px;--icon:'*'", "--w:6px", "--len:3em;--k:1px", "--icon:none",
+                                  "--q:5px", "--p:8px", ""};
+    for (uint32_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+        set_attr(&f, by_id(&f, "top"), "style", steps[i]);
+        EMB_CHECK(equals_full(&f, names, 6, props, 4));
+        if (i == 1) {
+            EMB_CHECK(embi_style_generated(f.eng, by_id(&f, "g"), EMBI_PE_AFTER) != nullptr);
+            vtext(&f, "ne", EMBI_PROP_margin_left, v, sizeof v);
+            EMB_CHECK(strcmp(v, "13px") == 0);
+            vtext(&f, "f", EMBI_PROP_width, v, sizeof v);
+            EMB_CHECK(strcmp(v, "12px") == 0);
+        }
+        if (i == 3) {
+            vtext(&f, "t", EMBI_PROP_margin_top, v, sizeof v);
+            EMB_CHECK(strcmp(v, "48px") == 0);
+        }
+    }
+    set_attr(&f, by_id(&f, "x1"), "class", "on"); /* the next sibling is restyled for it, in a frame of a change of --k */
+    set_attr(&f, by_id(&f, "top"), "style", "--k:2px");
+    embi_style_resolve_document(f.eng, f.doc);
+    vtext(&f, "y1", EMBI_PROP_padding_top, v, sizeof v);
+    EMB_CHECK(strcmp(v, "6px") == 0);
+    /* the spans after #m1 and #m2 have the same identity and ancestors, and parents of the same style, but not the same
+     * custom properties: neither cache gives one the other's style */
+    for (int i = 0; i < 2; i++) {
+        embi_node *sec = by_id(&f, i == 0 ? "m1" : "m2")->base.next;
+        EMB_REQUIRE(sec != nullptr && sec->first_child != nullptr && sec->first_child->first_child != nullptr);
+        embi_sb sb = {0};
+        EMB_CHECK(embi_style_value_text(((embi_element *)sec->first_child->first_child)->style, EMBI_PROP_width, &sb));
+        EMB_CHECK(sb.len == 3 && memcmp(sb.data, i == 0 ? "1px" : "2px", 3) == 0);
+        embi_sb_free(&sb);
+    }
+    set_attr(&f, by_id(&f, "pa"), "style", "--w:30px"); /* a parent of a reader and a follower */
+    embi_style_resolve_document(f.eng, f.doc);
+    ctext(&f, "ia", "--w", v, sizeof v);
+    EMB_CHECK(strcmp(v, "30px") == 0);
+    vtext(&f, "sa", EMBI_PROP_width, v, sizeof v);
+    EMB_CHECK(strcmp(v, "30px") == 0);
+    EMB_CHECK(equals_full(&f, names, 6, props, 4));
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    embi_incr_set_verify(0);
+}
+
+/* A registered property that does not inherit makes every map an element's own: the changes restyle as they did and give
+ * what a full restyle gives. */
+EMB_TEST(non_inherited_registered_properties_give_what_a_full_restyle_gives)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    fx f = make(k_rpage, "@property --own{syntax:'<length>';inherits:false;initial-value:5px}"
+                         ".top{--w:4px;--own:6px} .w{width:var(--w)} .pa{padding-left:var(--own)} .fb{width:var(--own)}");
+    embi_style_resolve_document(f.eng, f.doc);
+    static const char *const names[] = {"--w", "--own"};
+    static const embi_prop_id props[] = {EMBI_PROP_width, EMBI_PROP_padding_left};
+    char v[64];
+    ctext(&f, "a", "--own", v, sizeof v);
+    EMB_CHECK(strcmp(v, "5px") == 0); /* the initial value: it does not inherit */
+    set_attr(&f, by_id(&f, "top"), "style", "--w:8px;--own:9px");
+    EMB_CHECK(equals_full(&f, names, 2, props, 2));
+    ctext(&f, "top", "--own", v, sizeof v);
+    EMB_CHECK(strcmp(v, "9px") == 0);
+    vtext(&f, "sa", EMBI_PROP_width, v, sizeof v);
+    EMB_CHECK(strcmp(v, "8px") == 0);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    embi_incr_set_verify(0);
+}
+
+/* A class change that makes an element read the changed name, and one that makes another stop reading it, in the same
+ * frame as the change of the name. */
+EMB_TEST(reader_that_comes_or_goes_with_a_class_change_in_the_same_frame)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    char *page = deep_page();
+    fx f = make(page, "#top{--w:5px} .r{width:var(--w)} .q{width:var(--w)}");
+    embi_style_resolve_document(f.eng, f.doc);
+    char v[64];
+    set_attr(&f, by_id(&f, "d3_7"), "class", "q"); /* starts reading --w */
+    set_attr(&f, by_id(&f, "r1"), "class", "");     /* stops */
+    set_attr(&f, by_id(&f, "top"), "style", "--w:21px");
+    embi_style_resolve_document(f.eng, f.doc);
+    vtext(&f, "d3_7", EMBI_PROP_width, v, sizeof v);
+    EMB_CHECK(strcmp(v, "21px") == 0);
+    vtext(&f, "r1", EMBI_PROP_width, v, sizeof v);
+    EMB_CHECK(strcmp(v, "auto") == 0);
+    set_attr(&f, by_id(&f, "top"), "style", "--w:22px"); /* the new reader is looked at, the old one is not */
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(rstats(&f).last_restyled, 1 + 4 + 10); /* (and the readers' children: 3 or 2 each) */
+    vtext(&f, "d3_7", EMBI_PROP_width, v, sizeof v);
+    EMB_CHECK(strcmp(v, "22px") == 0);
+    static const char *const names[] = {"--w"};
+    static const embi_prop_id props[] = {EMBI_PROP_width};
+    set_attr(&f, by_id(&f, "d3_7"), "class", "");
+    set_attr(&f, by_id(&f, "r1"), "class", "r");
+    set_attr(&f, by_id(&f, "top"), "style", "--w:23px");
+    EMB_CHECK(equals_full(&f, names, 1, props, 1));
+    vtext(&f, "r1", EMBI_PROP_width, v, sizeof v);
+    EMB_CHECK(strcmp(v, "23px") == 0);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    SDL_free(page);
+    embi_incr_set_verify(0);
+}
+
+static void no_value_steps(bool verify)
+{
+    embi_incr_set_verify(verify ? 2 : 0);
+    uint32_t base_fail = embi_incr_verify_failures();
+    fx f = make("<html id=h><body id=bd><div id=d class=a><span id=s></span><i id=i></i></div>"
+                "<p id=p class=pp><b id=pb></b></p></body></html>",
+                ".a{--a:10px} .b{--b:var(--a)} .w{width:var(--b)} .pp{--a:4px}");
+    embi_style_resolve_document(f.eng, f.doc);
+    static const char *const names[] = {"--a", "--b", "--c"};
+    static const embi_prop_id props[] = {EMBI_PROP_width};
+    static const struct {
+        const char *host, *decl, *el, *cls, *a, *b;
+    } steps[] = {
+        {"h", "--c:var(--a)", "s", "b", "10px", "10px"},   /* the root's map: --c is guaranteed-invalid, no entry */
+        {"h", "--c:var(--nope)", "s", "b w", "10px", "10px"},
+        {"bd", "--c:var(--zz)", "pb", "b", "4px", "4px"},   /* the same below the root */
+        {"bd", "--c:var(--a)", "i", "b w", "10px", "10px"}, /* --a is not defined on body either */
+        {"h", "", "s", "", "10px", ""},
+    };
+    char v[64];
+    for (uint32_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+        set_attr(&f, by_id(&f, steps[i].host), "style", steps[i].decl);
+        set_attr(&f, by_id(&f, steps[i].el), "class", steps[i].cls);
+        embi_style_resolve_document(f.eng, f.doc);
+        ctext(&f, steps[i].el, "--a", v, sizeof v);
+        EMB_CHECK(strcmp(v, steps[i].a) == 0);
+        ctext(&f, steps[i].el, "--b", v, sizeof v);
+        EMB_CHECK(strcmp(v, steps[i].b) == 0);
+        EMB_CHECK(equals_full(&f, names, 3, props, 1));
+    }
+    vtext(&f, "i", EMBI_PROP_width, v, sizeof v);
+    EMB_CHECK(strcmp(v, "10px") == 0);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    embi_incr_set_verify(0);
+}
+
+/* A change of an ancestor's custom properties that changes no value (a declaration that computes to nothing, so the map is
+ * another object with the same entries), in the same frame as an own change below an element that declares custom
+ * properties: that element keeps its declarations, and what is restyled below it sees them (without the verification,
+ * which would mend the partial pass's result, and with it). */
+EMB_TEST(custom_change_of_no_value_keeps_the_declarations_below)
+{
+    no_value_steps(false);
+    no_value_steps(true);
+}
+
+/* The elements' style objects, in document order. */
+static uint32_t style_ptrs(fx *f, const void **out, uint32_t cap)
+{
+    uint32_t n = 0;
+    embi_node *top = &embi_document_element(f->doc)->base;
+    for (embi_node *c = top; c != nullptr && n < cap; c = embi_next_in_tree(top, c)) {
+        if (c->type == EMBI_NODE_ELEMENT) {
+            out[n++] = ((embi_element *)c)->style;
+        }
+    }
+    return n;
+}
+
+/* An ancestor's style attribute set again with one value changed: the entries of the others are new tokens of the same text
+ * (at other offsets).
+ * The elements below that hold maps of their own (they declare custom properties, or a registered property that does not
+ * inherit makes every map an element's own) take the new tokens as a full restyle does: the partial restyle gives the style
+ * objects a full restyle gives (what a layout compares), not only equal values. */
+EMB_TEST(custom_tokens_of_the_same_text_reach_the_maps_below)
+{
+    for (int reg = 0; reg < 2; reg++) {
+        fx f = make("<html><body><div id=top style='--b:2px;--a:1px;--t:\"s\"'><div id=d class=d><p id=p class=w>p</p>"
+                    "<i id=i>i</i></div><section id=s><span id=sp class=w>s</span></section></div></body></html>",
+                    reg != 0 ? "@property --own{syntax:'<length>';inherits:false;initial-value:1px}"
+                               ".d{--q:var(--a)} .w{width:var(--b)} #s{--z:3px}"
+                             : ".d{--q:var(--a)} .w{width:var(--b)} #s{--z:3px}");
+        embi_style_resolve_document(f.eng, f.doc);
+        /* (--b's text gets longer or shorter: the tokens of --a and --t come at other offsets, so they are other objects) */
+        static const char *const vals[] = {"--b:30px;--a:1px;--t:\"s\"", "--b:300px;--a:1px;--t:\"s\";--c:1px",
+                                           "--b:4px;--a:1px;--t:\"s\""};
+        for (uint32_t k = 0; k < 3; k++) {
+            set_attr(&f, by_id(&f, "top"), "style", vals[k]);
+            embi_style_resolve_document(f.eng, f.doc);
+            const void *a[32], *b[32];
+            uint32_t na = style_ptrs(&f, a, 32);
+            embi_style_mark_dirty(f.eng, f.doc);
+            embi_style_resolve_document(f.eng, f.doc);
+            uint32_t nb = style_ptrs(&f, b, 32);
+            EMB_CHECK_EQ_INT(na, nb);
+            uint32_t same = 0;
+            for (uint32_t i = 0; i < na && i < nb; i++) {
+                same += a[i] == b[i] ? 1u : 0u;
+            }
+            EMB_CHECK_EQ_INT(same, na);
+        }
+        char v[64];
+        ctext(&f, "i", "--q", v, sizeof v);
+        EMB_CHECK(strcmp(v, "1px") == 0);
+        vtext(&f, "sp", EMBI_PROP_width, v, sizeof v);
+        EMB_CHECK(strcmp(v, "4px") == 0);
+        destroy(&f);
+    }
+}
+
+/* The instances of an SVG use element are styled under its style: it keeps its custom map, which follows the changes of its
+ * ancestors' custom properties, and so do the styles computed under it. */
+EMB_TEST(svg_use_instances_see_the_new_custom_properties)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    fx f = make("<html><body><div id=top><svg><defs><g id=sym><g id=inner><rect id=rr class=rc></rect></g></g></defs>"
+                "<g id=host><use id=u href='#sym'></use></g></svg></div></body></html>",
+                "#top{--w:3px} .rc{stroke-width:var(--w)}");
+    embi_style_resolve_document(f.eng, f.doc);
+    embi_atom w = embi_atom_intern("--w", 3);
+    for (int i = 0; i < 2; i++) {
+        char st[32], want[16];
+        SDL_snprintf(st, sizeof st, "--w:%dpx", 7 + i);
+        SDL_snprintf(want, sizeof want, "%dpx", 7 + i);
+        set_attr(&f, by_id(&f, "top"), "style", st);
+        embi_style_resolve_document(f.eng, f.doc);
+        const embi_style *g = embi_style_compute_under(f.eng, by_id(&f, "inner"), by_id(&f, "u")->style);
+        EMB_REQUIRE(g != nullptr);
+        const embi_style *r = embi_style_compute_under(f.eng, by_id(&f, "rr"), g);
+        EMB_REQUIRE(r != nullptr);
+        embi_sb sb = {0};
+        EMB_CHECK(embi_style_custom_text(r, w, &sb) && sb.len == strlen(want) && memcmp(sb.data, want, sb.len) == 0);
+        sb.len = 0;
+        EMB_CHECK(embi_style_value_text(r, EMBI_PROP_stroke_width, &sb) && sb.len == strlen(want) &&
+                  memcmp(sb.data, want, sb.len) == 0);
+        embi_sb_free(&sb);
+        embi_style_release(f.eng, r);
+        embi_style_release(f.eng, g);
+    }
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    embi_incr_set_verify(0);
+}
+
+/* The animation layer reads the custom properties of the styles it is given: it gets them with their maps (an element with
+ * a transition declared, and one with animation state), and none of the elements that declare neither is handed to it for a
+ * change of custom properties alone. */
+typedef struct anim_probe {
+    const embi_element *watch;
+    const embi_element *busy; /* has "animation state" */
+    uint32_t calls, watch_calls;
+    char base[32], old[32], parent[32];
+} anim_probe;
+static anim_probe g_probe;
+
+static void probe_text(const embi_style *s, char *out, size_t cap)
+{
+    embi_sb sb = {0};
+    out[0] = 0;
+    if (s != nullptr && embi_style_custom_text(s, embi_atom_intern("--w", 3), &sb)) {
+        SDL_snprintf(out, cap, "%.*s", (int)sb.len, sb.data);
+    }
+    embi_sb_free(&sb);
+}
+
+static const embi_style *probe_apply(void *user, embi_style_engine *e, embi_element *el, const embi_style *old_slot,
+                                     const embi_style *base, const embi_style *parent, bool is_root)
+{
+    (void)user;
+    (void)e;
+    (void)is_root;
+    g_probe.calls++;
+    if (el == g_probe.watch || el == g_probe.busy) {
+        g_probe.watch_calls++;
+        probe_text(base, g_probe.base, sizeof g_probe.base);
+        probe_text(old_slot, g_probe.old, sizeof g_probe.old);
+        probe_text(parent, g_probe.parent, sizeof g_probe.parent);
+    }
+    return base;
+}
+
+static bool probe_idle(void *user, const embi_element *el)
+{
+    (void)user;
+    return el != g_probe.busy;
+}
+
+EMB_TEST(animation_layer_gets_styles_with_their_custom_properties)
+{
+    fx f = make("<html><body><div id=top><div id=mid><p id=tr class=tr>t</p><p id=busy>b</p><p id=plain>p</p></div></div>"
+                "</body></html>",
+                "#top{--w:3px} .tr{transition:color 1s}");
+    memset(&g_probe, 0, sizeof g_probe);
+    embi_style_anim_hooks h = {.user = nullptr, .apply = probe_apply, .idle = probe_idle};
+    embi_style_set_anim_hooks(f.eng, &h);
+    embi_style_resolve_document(f.eng, f.doc);
+    g_probe.watch = by_id(&f, "tr");
+    set_attr(&f, by_id(&f, "top"), "style", "--w:9px");
+    g_probe.calls = g_probe.watch_calls = 0;
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(g_probe.watch_calls, 1);
+    EMB_CHECK(strcmp(g_probe.base, "9px") == 0);
+    EMB_CHECK(strcmp(g_probe.old, "3px") == 0);
+    EMB_CHECK(strcmp(g_probe.parent, "9px") == 0);
+    EMB_CHECK_EQ_INT(g_probe.calls, 2); /* #top (its own change) and .tr: not #mid, #busy's siblings or #plain */
+    /* an element with animation state */
+    g_probe.watch = nullptr;
+    g_probe.busy = by_id(&f, "busy");
+    set_attr(&f, by_id(&f, "busy"), "style", "color:red"); /* restyled once with state: it is looked at from now on */
+    embi_style_resolve_document(f.eng, f.doc);
+    set_attr(&f, by_id(&f, "top"), "style", "--w:10px");
+    g_probe.watch_calls = 0;
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(g_probe.watch_calls, 1);
+    EMB_CHECK(strcmp(g_probe.base, "10px") == 0);
+    EMB_CHECK(strcmp(g_probe.old, "9px") == 0);
+    char v[64];
+    probe_text(by_id(&f, "busy")->style, v, sizeof v); /* with state, the slot keeps the style with its map */
+    EMB_CHECK(strcmp(v, "10px") == 0);
+    probe_text(by_id(&f, "tr")->style, v, sizeof v); /* without, the slot holds the style that has none */
+    EMB_CHECK(v[0] == 0);
+    ctext(&f, "tr", "--w", v, sizeof v);
+    EMB_CHECK(strcmp(v, "10px") == 0);
+    embi_style_set_anim_hooks(f.eng, nullptr);
+    destroy(&f);
+    memset(&g_probe, 0, sizeof g_probe);
+}
+
+/* ------------------------------------------------------------------ sharing between the rows of a list */
+
+static const char *k_spage = "<html><body><div id=list></div></body></html>";
+static const char *k_scss =
+    ".row{position:absolute} .eye{color:gray} .row .name{color:red} .row.sel .name{color:blue}"
+    "[data-k=\"2\"] .name{border-top-width:3px;border-top-style:solid} .row:hover .eye{color:green}"
+    ".name:lang(fr){color:purple} .hot{padding-left:2px}";
+
+/* Appends n rows (no ids) to #list, as a page rebuilds a list: each has its own data-* and aria-* attributes and inline top. The
+ * row sel gets the class sel, the row k2 data-k=2, the row fr lang=fr; row 3 has data-g=b, the others data-g=a. */
+static void add_rows(fx *f, uint32_t n, uint32_t first, uint32_t sel, uint32_t k2, uint32_t fr)
+{
+    embi_sb sb = {0};
+    for (uint32_t i = first; i < first + n; i++) {
+        char buf[256];
+        int len = SDL_snprintf(buf, sizeof buf,
+                               "<div class=\"row%s\" data-id=%u data-k=%u data-g=%s aria-label=r%u style=\"top:%upx\"%s><span class=eye>"
+                               "</span><span class=name>x</span></div>",
+                               i == sel ? " sel" : "", i, i == k2 ? 2u : 1u, i == 3 ? "b" : "a", i, i * 20u,
+                               i == fr ? " lang=fr" : "");
+        embi_sb_append(&sb, (embi_str){buf, (uint32_t)len});
+    }
+    embi_element *list = by_id(f, "list");
+    embi_html_parser_config cfg = {.scripting = true};
+    embi_node *frag = embi_html_parse_fragment(list, (embi_str){sb.data, (uint32_t)sb.len}, &cfg);
+    EMB_REQUIRE(frag != nullptr);
+    EMB_REQUIRE(embi_append_child(&list->base, frag) == EMBI_DOM_OK);
+    embi_destroy_detached(frag);
+    embi_sb_free(&sb);
+}
+
+/* The span k (0: eye, 1: name) of row i of #list. */
+static embi_element *row_span(fx *f, uint32_t i, uint32_t k)
+{
+    embi_node *r = by_id(f, "list")->base.first_child;
+    for (uint32_t j = 0; j < i && r != nullptr; j++) {
+        r = r->next;
+    }
+    EMB_CHECK(r != nullptr && r->first_child != nullptr);
+    return (embi_element *)(k == 0 ? r->first_child : r->first_child->next);
+}
+
+static void stext(const embi_element *el, embi_prop_id prop, char *out, size_t cap)
+{
+    embi_sb sb = {0};
+    out[0] = 0;
+    if (embi_style_value_text(el->style, prop, &sb)) {
+        SDL_snprintf(out, cap, "%.*s", (int)sb.len, sb.data);
+    }
+    embi_sb_free(&sb);
+}
+
+static uint64_t share_hits(fx *f)
+{
+    embi_style_stats st;
+    embi_style_engine_stats(f->eng, &st);
+    return st.share_hits;
+}
+
+/* Rows that differ only in attributes no rule reads (data-*, aria-*, the inline top) are the same ancestor for the sharing
+ * cache: their spans share styles. A row whose attribute a selector reads ([data-k=2]) or whose class differs does not. And
+ * while an element is hovered, a span whose rules read the state of its row (.row:hover .eye) shares with the spans of rows
+ * in the same state only. Every result is the one a full cascade gives (the engine's verification, counting mode). */
+EMB_TEST(rows_that_differ_in_attributes_no_rule_reads_share_their_children_styles)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    fx f = make(k_spage, k_scss);
+    embi_sel_hooks hooks = {nullptr, hover_state};
+    embi_style_set_sel_hooks(f.eng, &hooks);
+    g_hovered = nullptr;
+    embi_style_resolve_document(f.eng, f.doc);
+    uint64_t h0 = share_hits(&f);
+    add_rows(&f, 20, 0, 5, 7, 9);
+    embi_style_resolve_document(f.eng, f.doc);
+    /* 17 plain rows: the eye and the name of the first are cascaded, the 16 others of each share (rows 5, 7 and 9 stand
+     * apart: a class, an attribute a selector reads, an attribute :lang reads) */
+    EMB_CHECK_EQ_INT(share_hits(&f) - h0, 32);
+    char a[64], b[64];
+    stext(row_span(&f, 5, 1), EMBI_PROP_color, a, sizeof a);
+    stext(row_span(&f, 3, 1), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) != 0);
+    stext(row_span(&f, 7, 1), EMBI_PROP_border_top_width, a, sizeof a);
+    stext(row_span(&f, 8, 1), EMBI_PROP_border_top_width, b, sizeof b);
+    EMB_CHECK(strcmp(a, "3px") == 0 && strcmp(b, "0px") == 0);
+    stext(row_span(&f, 9, 1), EMBI_PROP_color, a, sizeof a);
+    stext(row_span(&f, 8, 1), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) != 0);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+
+    /* a class change of the names of rows 10 to 19: the rows are only passed through, and lit for the names' cascades (their
+     * identity as ancestors is taken then); the first name is cascaded, the 9 others share */
+    for (uint32_t i = 10; i < 20; i++) {
+        set_attr(&f, row_span(&f, i, 1), "class", "name hot");
+    }
+    h0 = share_hits(&f);
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(share_hits(&f) - h0, 9);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+
+    /* a second batch while the name of its row 25 is hovered (row 25 is :hover): no element is idle */
+    add_rows(&f, 20, 20, 999, 999, 999);
+    flip_hover(&f, nullptr, row_span(&f, 25, 1));
+    h0 = share_hits(&f);
+    embi_style_resolve_document(f.eng, f.doc);
+    /* at least: the eyes of 18 new rows share (the first is cascaded, row 25's matches .row:hover .eye), the names of 18 too
+     * (the first is cascaded, row 25's is hovered itself) */
+    EMB_CHECK(share_hits(&f) - h0 >= 36);
+    stext(row_span(&f, 25, 0), EMBI_PROP_color, a, sizeof a);
+    stext(row_span(&f, 24, 0), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) != 0);
+    stext(row_span(&f, 3, 0), EMBI_PROP_color, a, sizeof a);
+    EMB_CHECK(strcmp(a, b) == 0);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+
+    /* new sheets name data-g: a full restyle, in which row 3 stands apart and the other rows still share */
+    flip_hover(&f, row_span(&f, 25, 1), nullptr);
+    embi_css_hooks ch = {nullptr, embi_prop_decl_ok, nullptr};
+    embi_css_parse_opts opts = {nullptr, &ch, EMBI_STR("")};
+    embi_css_sheet *two = embi_css_sheet_parse(S("[data-g=b] .name{color:orange}"), &opts);
+    embi_css_sheet *sheets[2] = {f.sheet, two};
+    embi_document_set_author_sheets(f.eng, f.doc, sheets, 2);
+    h0 = share_hits(&f);
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK(share_hits(&f) - h0 >= 60);
+    stext(row_span(&f, 3, 1), EMBI_PROP_color, a, sizeof a);
+    stext(row_span(&f, 4, 1), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) != 0);
+    stext(row_span(&f, 6, 1), EMBI_PROP_color, a, sizeof a);
+    EMB_CHECK(strcmp(a, b) == 0);
+    g_hovered = nullptr;
+    embi_style_set_sel_hooks(f.eng, nullptr);
+    destroy(&f);
+    embi_css_sheet_unref(two);
+    embi_incr_set_verify(0);
+}
+
+/* Zebra rows: the spans of odd and even rows have the same identity and ancestors but parents of other inherited values, so
+ * other keys of the same set of the sharing cache; the set holds both, and every span but the first of each kind shares. The
+ * count is the same in every run (the set does not depend on addresses): checked over engines whose styles live elsewhere. */
+EMB_TEST(zebra_rows_share_with_both_parents_and_count_the_same_every_time)
+{
+    embi_sb sb = {0};
+    embi_sb_append(&sb, EMBI_STR("<html><body><div id=list>"));
+    for (int i = 0; i < 24; i++) {
+        embi_sb_append(&sb, EMBI_STR("<div class=row><span class=eye>e</span><span class=name>n</span></div>"));
+    }
+    embi_sb_append(&sb, EMBI_STR("</div></body></html>"));
+    char *page = SDL_malloc(sb.len + 1);
+    memcpy(page, sb.data, sb.len);
+    page[sb.len] = 0;
+    embi_sb_free(&sb);
+    uint64_t first = 0;
+    void *pad[4] = {nullptr};
+    for (int run = 0; run < 4; run++) {
+        pad[run] = SDL_malloc(4096u << run); /* the next engine's styles live elsewhere */
+        fx f = make(page, ".row:nth-child(odd){color:red} .eye{padding-left:1px} .name{padding-left:2px}");
+        embi_style_resolve_document(f.eng, f.doc);
+        const uint64_t h = share_hits(&f);
+        /* 48 spans: the eye and the name of an odd and of an even row are cascaded, the 44 others share */
+        EMB_CHECK_EQ_INT(h, 44);
+        if (run == 0) {
+            first = h;
+        }
+        EMB_CHECK_EQ_INT(h, first);
+        char a[64], b[64];
+        stext(row_span(&f, 0, 1), EMBI_PROP_color, a, sizeof a);
+        stext(row_span(&f, 1, 1), EMBI_PROP_color, b, sizeof b);
+        EMB_CHECK(strcmp(a, b) != 0);
+        destroy(&f);
+    }
+    for (int run = 0; run < 4; run++) {
+        SDL_free(pad[run]);
+    }
+    SDL_free(page);
+}
+
+/* The set of a key is the element's identity and its ancestors': the spans of rows of six inherited colours (by position, so
+ * the rows look the same as ancestors), in turn, are six keys of one set, which holds four: the keys take the ways in turn and
+ * each evicts one the next rows need, so none shares. With four colours, every span after the first four shares. */
+EMB_TEST(a_sharing_set_holds_four_parents_of_one_identity)
+{
+    static const uint32_t want[2] = {0, 32};
+    for (int k = 0; k < 2; k++) {
+        const int nc = k == 0 ? 6 : 4;
+        embi_sb sb = {0};
+        embi_sb_append(&sb, EMBI_STR("<html><body><div id=list>"));
+        for (int i = 0; i < 36; i++) {
+            embi_sb_append(&sb, EMBI_STR("<div class=row><span class=eye>e</span></div>"));
+        }
+        embi_sb_append(&sb, EMBI_STR("</div></body></html>"));
+        char *page = SDL_malloc(sb.len + 1);
+        memcpy(page, sb.data, sb.len);
+        page[sb.len] = 0;
+        embi_sb_free(&sb);
+        char css[512];
+        int o = 0;
+        for (int c = 0; c < nc; c++) {
+            o += SDL_snprintf(css + o, sizeof css - (size_t)o, ".row:nth-child(%dn+%d){color:#%d00}", nc, c + 1, c + 1);
+        }
+        SDL_snprintf(css + o, sizeof css - (size_t)o, ".eye{padding-left:1px}");
+        fx f = make(page, css);
+        embi_style_resolve_document(f.eng, f.doc);
+        EMB_CHECK_EQ_INT(share_hits(&f), want[k]); /* (the rows match by position: they do not share) */
+        char a[64], b[64];
+        stext(row_span(&f, 1, 0), EMBI_PROP_color, a, sizeof a);
+        stext(row_span(&f, 1 + nc, 0), EMBI_PROP_color, b, sizeof b);
+        EMB_CHECK(strlen(a) > 0 && strcmp(a, b) == 0);
+        stext(row_span(&f, 2, 0), EMBI_PROP_color, b, sizeof b);
+        EMB_CHECK(strcmp(a, b) != 0);
+        destroy(&f);
+        SDL_free(page);
+    }
 }
 
 EMB_TEST_MAIN()

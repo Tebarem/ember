@@ -161,7 +161,7 @@ bool embi_style_value_text(const embi_style *s, embi_prop_id prop, embi_sb *sb);
  * the offsets of the groups in a style and of the values in a group (intern.c checks them against the structures). */
 const embi_value *embi_style_value_slow(const embi_style *s, embi_prop_id prop);
 extern uint32_t embi_g_prop_at[EMBI_PROP_COUNT];
-#define EMBI_STYLE_GROUPS_AT 40u
+#define EMBI_STYLE_GROUPS_AT 64u
 #define EMBI_STYLE_GROUP_VALS_AT 24u
 static inline const embi_value *embi_style_value(const embi_style *s, embi_prop_id prop)
 {
@@ -179,6 +179,9 @@ static inline const embi_value *embi_style_value(const embi_style *s, embi_prop_
 #define EMBI_DISP_FROM_INLINE 1
 /* The computed value of a custom property (--name). Returns false when it is not set. */
 bool embi_style_custom_text(const embi_style *s, embi_atom name, embi_sb *sb);
+/* The computed value of a custom property of a styled element (getComputedStyle). An element whose style passes its
+ * parent's custom properties on has its parent's: its style holds no map of its own (see embi_style_custom_text). */
+bool embi_style_element_custom_text(const embi_element *el, embi_atom name, embi_sb *sb);
 /* R4c: the style an element would have with `parent` as the style it inherits from (the DOM parent's by default): the cascade
  * matches the element in its own place (its selectors see its real ancestors) but the inherited properties come from
  * parent. This is how the instance of a `use` element gets its style (SVG 2 section 5.6: the referenced element inherits from
@@ -284,10 +287,17 @@ uint32_t embi_style_restyled_count(const embi_style_engine *e, const embi_docume
 typedef struct embi_style_restyle_stats {
     uint32_t last_restyled;        /* elements restyled by the last resolve */
     uint32_t last_custom_only;     /* ... of which only took their parent's new custom properties (no cascade) */
+    uint32_t last_custom_followed; /* elements not restyled whose custom properties changed with their parent's: their style
+                                    * passes the parent's on and reads none of the changed ones */
+    uint32_t last_custom_skipped;  /* elements whose subtree the pass did not enter: like the followed ones, with nothing
+                                    * below that reads a changed name or has its own map */
     uint64_t total_restyled;       /* since the document was attached */
     uint64_t partial_passes, full_passes;
     uint64_t skipped;              /* resolves that found nothing to do for a marked document */
     uint32_t last_layout, last_paint, last_refresh; /* class counts of the last delta */
+    uint32_t last_lit;             /* elements whose identity the last partial pass hashed for the sharing key and the bloom */
+    uint32_t last_swaps, last_swap_hits; /* styles the last resolve gave elements and pseudo-elements without a cascade (custom
+                                          * properties alone changed), and how many of them it had already made in the pass */
 } embi_style_restyle_stats;
 void embi_style_restyle_stats_get(const embi_style_engine *e, const embi_document *doc, embi_style_restyle_stats *out);
 

@@ -368,7 +368,12 @@ static void insert_node(embi_node *parent, embi_node *node, embi_node *child, bo
     bool connected = parent->flags & EMBI_NF_CONNECTED;
     embi_tree_link_chain(parent, first, last, child);
     if (connected) {
-        embi_document_idmap_invalidate(doc);
+        for (embi_node *c = first;; c = c->next) {
+            embi_document_idmap_subtree(doc, c);
+            if (c == last) {
+                break;
+            }
+        }
     }
     for (embi_node *c = first;; c = c->next) {
         embi_notify_inserted(c);
@@ -404,7 +409,7 @@ static bool detach_ex(embi_node *node, bool record, bool notify)
     embi_tree_unlink(node);
     if (was_connected) {
         embi_set_connected_subtree(node, false);
-        embi_document_idmap_invalidate(parent->doc);
+        embi_document_idmap_subtree(parent->doc, node);
     }
     embi_notify_removed(node);
     embi_notify_children(parent, nullptr, nullptr, node, node);

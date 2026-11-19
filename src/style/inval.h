@@ -68,6 +68,11 @@ void embi_inval_mark_anim(embi_docstate *ds, embi_element *el);
 void embi_inval_state(embi_docstate *ds, embi_element *el);
 /* CF1: the user-action state which (EMBI_USTATE_*) of el flipped: marks what the rules that read it reach from el. */
 void embi_inval_user_state(embi_docstate *ds, embi_element *el, int which);
+/* Whether the value of the attribute local of an element can change what a rule matches on its descendants. It cannot for
+ * an attribute that no box build, hint or state pseudo-class reads (data-*, aria-*, style, title ...) when no selector names
+ * it: a change of one marks nothing below the element (embi_inval_attr), and the identity of an ancestor in the sharing key
+ * leaves it out (embi_style_anc_identity). */
+bool embi_inval_attr_reaches_below(embi_docstate *ds, embi_atom local);
 /* The bits of the dirty map for el (0 when none). */
 uint16_t embi_inval_get(const embi_docstate *ds, const embi_element *el);
 
@@ -89,14 +94,29 @@ void embi_style_verify_pass(embi_style_engine *e, embi_docstate *ds, embi_docume
 embi_docstate *embi_style_ds_find(embi_style_engine *e, embi_document *doc);
 uint64_t embi_style_mix(uint64_t h, uint64_t v);
 uint64_t embi_style_identity_hash(embi_element *el);
+/* The identity of el as an ancestor in the sharing key (child_anc): its identity ident (embi_style_identity_hash) without
+ * the attributes that cannot change what a rule matches below it (embi_inval_attr_reaches_below). */
+uint64_t embi_style_anc_identity(embi_docstate *ds, embi_element *el, uint64_t ident);
+/* pmap: the parent's custom map (embi_style_map_of); pomap: the one it had before this pass (el's old style was computed
+ * under it). */
 const embi_style *embi_style_enter_element(embi_style_engine *e, embi_docstate *ds, embi_element *el,
-                                           const embi_style *parent, bool is_root, uint64_t anc, uint64_t ident);
+                                           const embi_style *parent, const embi_custom_map *pmap, const embi_custom_map *pomap,
+                                           bool is_root, uint64_t anc, uint64_t ident);
 /* The restyle of el under a parent whose style changed in its custom properties only (changed: a bloom of their names,
  * embi_style_vbit), when el's own inputs are as before (no mark of its own: its rules match as they did) and its style
  * passes the parent's custom properties on and reads none of the changed ones (EMBI_STYLEF_CUSTOM_PASS): its values stay
  * and its custom map becomes the parent's, without a cascade. nullptr when that does not apply (the caller restyles el in
  * full). */
 const embi_style *embi_style_enter_custom_only(embi_style_engine *e, embi_docstate *ds, embi_element *el,
-                                               const embi_style *parent, uint64_t changed);
+                                               const embi_style *parent, const embi_custom_map *pmap,
+                                               const embi_custom_map *pomap, uint64_t changed);
+/* Whether el needs no restyle at all when its parent's custom properties named in the bloom changed change and nothing else
+ * of its inputs does: its style passes the parent's map on (EMBI_STYLEF_CUSTOM_PASS: its map follows the parent's without a
+ * new style), reads none of the changed names, no pseudo-element of it can change with them (EMBI_NF_PSEUDO_LIVE), it is not
+ * an SVG use element (whose style is read as the parent of its instances: it holds its map) and the animation layer has
+ * nothing to do with it. */
+bool embi_style_custom_follows(const embi_style_engine *e, const embi_element *el, uint64_t changed);
+/* Whether two custom maps hold the same values (by text). */
+bool embi_style_maps_same(const embi_custom_map *x, const embi_custom_map *y);
 void embi_style_full_resolve(embi_style_engine *e, embi_docstate *ds, embi_document *doc);
 double embi_style_root_font_px(embi_document *doc);

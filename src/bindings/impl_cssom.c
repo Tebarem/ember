@@ -347,7 +347,7 @@ static embi_dstr computed_value(embi_bind_ctx *c, embi_bind_obj *self, embi_str 
     embi_sb sb = {0};
     bool ok;
     if (is_custom(name)) {
-        ok = embi_style_custom_text(s, embi_atom_intern(name.ptr, name.len), &sb);
+        ok = embi_style_element_custom_text(el, embi_atom_intern(name.ptr, name.len), &sb);
     } else {
         embi_prop_id id = embi_prop_lookup(name);
         ok = id != 0 && (embi_style_value_text(s, id, &sb) || embi_impl_computed_shorthand(s, name, &sb));
