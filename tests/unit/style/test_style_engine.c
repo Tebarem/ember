@@ -129,7 +129,7 @@ EMB_TEST(custom_property_text_is_kept_verbatim)
     EMB_REQUIRE(s != nullptr);
     embi_sb sb = {nullptr, 0, 0};
     embi_atom name = embi_atom_intern("--brand", 7);
-    EMB_CHECK(embi_style_custom_text(s, name, &sb));
+    EMB_CHECK(embi_style_element_custom_text(by_id(doc, "a"), name, &sb));
     EMB_CHECK_EQ_INT(sb.len, 13);
     EMB_CHECK(memcmp(sb.data, "1px solid red", 13) == 0);
     embi_sb_free(&sb);

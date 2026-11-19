@@ -18,6 +18,7 @@
 #define EMBI_STYLE_MAX_GROUPS 64u
 #define EMBI_STYLE_NO_GROUP 0xFFFFu
 #define EMBI_STYLE_CACHE_SLOTS 512u
+#define EMBI_STYLE_CACHE_WAYS 4u /* the sharing cache's slots per set */
 #define EMBI_MCACHE_SLOTS 64u /* the matched-declarations cache */
 #define EMBI_MCACHE_MAXC 16u  /* most candidates of an element it holds */
 #define EMBI_SHARE_UENTS 4u   /* most position-dependent entries a sharing cache slot checks again */
@@ -158,6 +159,11 @@ struct embi_style {
     uint64_t vrefs; /* with EMBI_STYLEF_CUSTOM_PASS: a bloom (embi_style_vbit) of the custom properties its var()s read; a
                      * part of the identity too */
     uint64_t ihash; /* a hash of what every child's cascade reads of it: the inherited groups and the custom map */
+    uint64_t ghash; /* a hash of the groups (the identity hash is made from it, the custom map, flags and vrefs) */
+    uint64_t ighash; /* a hash of the inherited groups (ihash is made from it and the custom map) */
+    /* A style made from another one with only another custom map (embi_style_intern_swap) holds one reference on the style
+     * that holds the references on its groups (src), instead of one on each group. nullptr: it holds them itself. */
+    const embi_style *src;
     const embi_style_group *groups[];
 };
 
@@ -165,6 +171,11 @@ struct embi_style {
  * is its parent's as it is), nothing but var() reads the map (no attr(), which makes a style unsafe), and vrefs holds the
  * names its var()s looked up. A restyle that changes only custom properties of the parent that none of them reads keeps
  * the element's values (embi_style_enter_custom_only). */
+/* EMBI_STYLEF_CUSTOM_DECL: the element declares custom properties, no registered property resets one, and the map is its
+ * parent's with those declarations computed over it; vrefs holds the names its var()s looked up (those of its custom
+ * declarations too) and the names it declares. A restyle that changes only custom properties of the parent whose names are
+ * not in vrefs keeps the element's values, and its map is the old one with the entries of the changed names taken from the
+ * parent's new map (embi_style_enter_custom_only). */
 enum {
     EMBI_STYLEF_CUSTOM_PASS = 1u,
     EMBI_STYLEF_OPACITY_ANIM = 2u, /* EMBI_OVERLAY_OPACITY_ANIM */
@@ -172,7 +183,18 @@ enum {
      * of it is read by this style, so a change of it must restyle this element */
     EMBI_STYLEF_INHERIT_RESET = 4u,
     EMBI_STYLEF_TRANSFORM_ANIM = 8u, /* EMBI_OVERLAY_TRANSFORM_ANIM */
+    EMBI_STYLEF_CUSTOM_DECL = 16u,
 };
+
+/* The custom map of a style s whose element's parent has the map pmap. A style with EMBI_STYLEF_CUSTOM_PASS has its parent's
+ * map whatever its custom field holds: the cascade leaves the field empty (nullptr), so that the style stays the same object
+ * when only the parent's custom properties change, and the element needs no restyle then. Code that reads the field of a
+ * style it is given (the animation layer, embi_style_compute_under) gets a copy with the map in place (embi_style_intern_swap,
+ * resolve.c twin_of). */
+static inline const embi_custom_map *embi_style_map_of(const embi_style *s, const embi_custom_map *pmap)
+{
+    return s == nullptr ? nullptr : (s->flags & EMBI_STYLEF_CUSTOM_PASS) != 0 ? pmap : s->custom;
+}
 static inline uint64_t embi_style_vbit(embi_atom name)
 {
     return 1ull << (((uint64_t)name * 0x9E3779B97F4A7C15ull) >> 58);
@@ -203,14 +225,24 @@ typedef struct embi_cust_win {
     uint32_t order;      /* candidate index of the winning declaration */
 } embi_cust_win;
 
+/* A restyle that changed only custom properties (embi_style_enter_custom_only): the style old takes under a parent whose
+ * map is now pcustom. Both styles hold a reference while the entry is kept (one resolve pass). */
+typedef struct embi_cswap_slot {
+    const embi_style *old;
+    const embi_custom_map *pcustom;
+    const embi_style *nw;
+} embi_cswap_slot;
+#define EMBI_CSWAP_SLOTS 1024u
+
 typedef struct embi_sctx {
     embi_style_engine *eng;
     const embi_style *parent;       /* nullptr while the initial style is built */
     const embi_style *init;         /* nullptr while the initial style is built */
-    const embi_custom_map *pcustom; /* the parent's custom properties */
+    const embi_custom_map *pcustom; /* the parent's custom properties (embi_style_map_of) */
     const embi_custom_map *ccustom; /* the element's custom properties (computed) */
     bool custom_ready;              /* ccustom is final: var() reads it */
     bool custom_passthrough;        /* build_custom took the parent's map as it is (nothing declared or reset) */
+    bool custom_decl;               /* build_custom computed declarations over the parent's map, and reset nothing */
     uint32_t sflags;                /* EMBI_STYLEF_* of the style being built */
     bool inh_reset;                 /* the cascade took a non-inherited property from the parent (EMBI_STYLEF_INHERIT_RESET) */
     uint64_t vrefs;                 /* the custom properties var() looked up for it (embi_style_vbit) */
@@ -255,6 +287,7 @@ typedef struct embi_sctx {
 typedef struct embi_mcache_slot {
     const embi_style *s;
     const embi_style *parent;
+    const embi_custom_map *pcustom; /* the parent's map (its style may hold none: embi_style_map_of) */
     uint64_t pmask;
     uint64_t hash;
     uint64_t tag;
@@ -289,6 +322,7 @@ typedef struct embi_ivfs {
 typedef struct embi_ivset {
     embi_hashmap names;
     embi_hashmap dfeat;              /* CF1: names key -> 1 + index in fs of the subjects of its EMBI_IVM_DESC rules */
+    embi_hashmap attrs;              /* the attribute names (lowered atoms) a selector reads, whatever the type of element */
     EMBI_VEC(embi_ivfs) fs;          /* CF1 */
     uint32_t ufs[EMBI_USTATE_COUNT]; /* CF1: 1 + index in fs for the EMBI_IVM_DESC rules of ustate (0: none) */
     uint32_t flags;   /* EMBI_IVF_* */
@@ -319,6 +353,11 @@ typedef struct embi_docstate {
     embi_hashmap pmatch;  /* element -> its pseudo-elements (1 << pe) that a custom property change alone could change, as
                             of its last cascade: the generated ones, and those whose values read var() (none: absent) */
     uint32_t pe_seen;     /* the pseudo-elements (1 << pe) a style was ever computed for: the only ones pseudo can hold */
+    /* element -> a bloom (embi_style_vbit) of the custom property names of its parent a change of which it does not follow
+     * without a restyle (embi_style_custom_follows; all ones: any name), for the elements with a style where it is not 0
+     * (EMBI_NF_CUSTOM_SENS). The partial restyle of a change of custom properties alone looks at these elements and their
+     * ancestors only. */
+    embi_hashmap csens;
     /* ---- W6b (inval.c, inval_walk.c): incremental restyle and change tracking ---- */
     bool full;                  /* the next resolve restyles every element */
     bool track;                 /* a layout engine consumes the change set (embi_style_track) */
@@ -326,6 +365,9 @@ typedef struct embi_docstate {
     bool pseudo_changed;        /* scratch of enter_element: a pseudo-element style of the element changed */
     uint8_t pseudo_cls;         /* CF1: and the worst class (EMBI_SCH_*) of those changes */
     embi_ivset iv;              /* the invalidation info of the author sheets */
+    embi_hashmap ancattr;       /* attribute atom -> 1 when it can change what rules match below the element, else 2
+                                   (embi_inval_attr_reaches_below), valid while anc_gen is the engine's iv_gen */
+    uint32_t anc_gen;
     embi_hashmap dmap;          /* element -> EMBI_IVD_* bits: restyle needed, or something below needs it */
     embi_hashmap cmap;          /* element -> index + 1 in chg (the tracked changes) */
     EMBI_VEC(embi_style_chg) chg;
@@ -337,6 +379,10 @@ typedef struct embi_docstate {
     uint64_t from_epoch;        /* the epoch at the last take */
     uint32_t restyled;          /* elements restyled by the last resolve */
     uint32_t restyled_custom;   /* ... of which by embi_style_enter_custom_only (their values kept) */
+    uint32_t custom_followed;   /* (embi_style_restyle_stats.last_custom_followed) */
+    uint32_t custom_skipped;    /* (embi_style_restyle_stats.last_custom_skipped) */
+    uint32_t lit;               /* identities the last partial pass hashed (embi_style_restyle_stats.last_lit) */
+    uint32_t swaps, swap_hits;  /* (embi_style_restyle_stats.last_swaps) */
     uint64_t total_restyled, partial_passes, full_passes, skipped_resolves;
     uint32_t cls_layout, cls_paint, cls_refresh;  /* classes of the last delta */
 } embi_docstate;
@@ -360,6 +406,7 @@ typedef struct embi_share_slot {
     uint64_t key;
     const embi_style *s;
     const embi_style *parent;
+    const embi_custom_map *pcustom; /* the parent's map (its style may hold none: embi_style_map_of) */
     uint64_t pmask;
     bool stateful; /* the gather looked at a rule that reads another element's user-action state: the slot is the same input
                     * only while no element is in one */
@@ -423,6 +470,19 @@ struct embi_style_engine {
     embi_share_slot cache[EMBI_STYLE_CACHE_SLOTS];
     embi_mcache_slot mcache[EMBI_MCACHE_SLOTS];
     uint64_t mcache_hits, mcache_misses;
+    bool share_used, mcache_used;             /* some slot of cache or mcache may be filled */
+    uint16_t share_filled[EMBI_STYLE_CACHE_SLOTS]; /* the slots of cache filled since the last clear (nshare_filled of them) */
+    uint8_t share_next[EMBI_STYLE_CACHE_SLOTS / EMBI_STYLE_CACHE_WAYS]; /* the way of each set of cache a new key takes next */
+    uint32_t nshare_filled;
+    uint8_t mcache_filled[EMBI_MCACHE_SLOTS];      /* (the same for mcache) */
+    uint32_t nmcache_filled;
+    embi_cswap_slot cswap[EMBI_CSWAP_SLOTS]; /* (embi_style_enter_custom_only) */
+    uint32_t ncswap;                          /* entries in use ... */
+    uint16_t cswap_used[EMBI_CSWAP_SLOTS];    /* ... and their slots */
+    /* Set by the partial walk while it runs: adds the ancestors of the element being restyled that the walk has not pushed
+     * yet to the bloom (it pushes them only when some restyle below them matches selectors). */
+    void (*bloom_fill)(void *user);
+    void *bloom_fill_user;
     uint64_t pseudo_shared;       /* elements whose pseudo-element styles came from a sharing-cache slot */
     embi_css_sheet **font_sheets; /* sheets whose @font-face rules are registered */
     uint32_t nfont_sheets, capfont_sheets;
@@ -438,6 +498,7 @@ struct embi_style_engine {
     size_t style_bytes, group_bytes, custom_bytes;
     bool init_built;
     embi_ivset iv;                /* W6b: invalidation info of the UA and user sheets */
+    uint32_t iv_gen;              /* counts the builds of the invalidation info (this one's and every document's) */
     bool attrfn_inline;           /* W6b: a style attribute or hint declaration used attr() (sticky) */
     embi_style_anim_hooks anim;   /* W6c: the animation layer (anim_hook.c) */
     bool keep_live;               /* a resolve leaves the elements sampled without a restyle as they are (embi_style_set_keep_live) */
@@ -482,6 +543,9 @@ const embi_style_group *embi_style_group_intern(embi_style_engine *e, uint32_t g
 const embi_custom_map *embi_style_custom_intern(embi_style_engine *e, const embi_cust_entry *ents, uint32_t n);
 embi_style *embi_style_intern_flags(embi_style_engine *e, const embi_style_group *const *groups,
                                     const embi_custom_map *custom, uint32_t flags, uint64_t vrefs);
+/* The style with old's groups, flags and vrefs and the custom map custom, owned by the caller: the interned one when it exists,
+ * else a new one that refers to old's groups through old (or the style old refers to them through). */
+const embi_style *embi_style_intern_swap(embi_style_engine *e, const embi_style *old, const embi_custom_map *custom);
 embi_style *embi_style_intern(embi_style_engine *e, const embi_style_group *const *groups,
                               const embi_custom_map *custom);
 void embi_style_ref(const embi_style *s);
@@ -562,11 +626,19 @@ const embi_value *embi_style_finalize_value(embi_sctx *sc, uint16_t p, const emb
 
 /* Drops every slot of the sharing (identity) cache. */
 void embi_style_share_clear(embi_style_engine *e);
+/* Drops the answers kept by embi_style_enter_custom_only (and their references). */
+void embi_style_cswap_clear(embi_style_engine *e);
 /* Whether a cascade that read the groups in pmask of parent a, besides its inherited groups and custom map, reads the same of
  * parent b. */
 bool embi_style_parent_equiv(const embi_style *a, const embi_style *b, uint64_t pmask);
 
-void embi_style_sc_setup(embi_style_engine *e, const embi_docstate *ds, const embi_style *parent, bool is_root);
+/* pcustom: the parent's custom map (embi_style_map_of). */
+void embi_style_sc_setup(embi_style_engine *e, const embi_docstate *ds, const embi_style *parent, const embi_custom_map *pcustom,
+                         bool is_root);
+/* The custom map of a styled element: its own, or the nearest ancestor's whose style holds one (embi_style_map_of). */
+const embi_custom_map *embi_style_el_map(const embi_element *el);
+/* The text of a custom property in a map (false: the map has no entry of that name). */
+bool embi_style_map_text(const embi_custom_map *m, embi_atom name, embi_sb *sb);
 void embi_style_gather_all(embi_style_engine *e, embi_sctx *sc, embi_element *el, embi_sel_pseudo pe, const embi_bloom *anc);
 void embi_style_forget_document_walk(embi_style_engine *e, embi_document *doc);
 /* Releases the styles of a detached subtree (its elements and their pseudo-elements). */

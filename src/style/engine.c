@@ -123,6 +123,7 @@ static void build_initial(embi_style_engine *e)
     sc->sflags = 0;
     sc->vrefs = 0;
     sc->custom_passthrough = false;
+    sc->custom_decl = false;
     sc->nsets = 0;
     sc->dark = false;
     sc->gen++;
@@ -390,6 +391,7 @@ void embi_style_forget_document(embi_style_engine *e, embi_document *doc)
     }
     embi_hashmap_free(&ds->pseudo);
     embi_hashmap_free(&ds->pmatch);
+    embi_hashmap_free(&ds->csens);
     embi_inval_ds_free(e, ds);
     embi_free(ds, sizeof *ds);
 }
@@ -399,7 +401,13 @@ void embi_style_forget_document(embi_style_engine *e, embi_document *doc)
 void embi_style_cache_clear(embi_style_engine *e)
 {
     embi_style_share_clear(e);
-    for (uint32_t i = 0; i < EMBI_MCACHE_SLOTS; i++) {
+    embi_style_cswap_clear(e);
+    if (!e->mcache_used) {
+        return;
+    }
+    e->mcache_used = false;
+    for (uint32_t k = 0; k < e->nmcache_filled; k++) {
+        const uint32_t i = e->mcache_filled[k];
         if (e->mcache[i].s != nullptr) {
             const embi_style *s = e->mcache[i].s, *par = e->mcache[i].parent;
             e->mcache[i].s = nullptr;
@@ -408,6 +416,7 @@ void embi_style_cache_clear(embi_style_engine *e)
             embi_style_unref(e, par);
         }
     }
+    e->nmcache_filled = 0;
 }
 
 const embi_style *embi_style_initial(const embi_style_engine *e)
@@ -493,6 +502,7 @@ void embi_style_engine_destroy(embi_style_engine *e)
     embi_sel_ctx_free(&e->selctx);
     embi_hashmap_free(&e->iv.names);
     embi_hashmap_free(&e->iv.dfeat);
+    embi_hashmap_free(&e->iv.attrs);
     embi_vec_free(&e->iv.fs);
     embi_sb_free(&e->sb);
     embi_arena_free(&e->arena);

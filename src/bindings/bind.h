@@ -274,6 +274,9 @@ struct embi_bind_ctx {
     embi_js_value mqls;      /* JS array of the MediaQueryLists with change listeners, rooted */
     embi_js_value win_name;  /* window.name (a JS string), rooted */
     void *style_cache;       /* parsed style attribute of the last CSSStyleDeclaration access (impl_cssom.c) */
+    void *frag_cache;        /* the fragments of the markup innerHTML was set to lately (impl_element.c), nullptr: none */
+    uint32_t frag_hits, frag_misses; /* innerHTML settings that cloned a kept fragment, and those that parsed one it may keep */
+    uint32_t query_scoped;   /* querySelector(All) calls that looked at the subtree of an element with a unique id only */
     uint32_t group_depth;    /* console.group nesting */
     embi_node *active;       /* document.activeElement (focus()), cleared when it leaves the tree */
     bool moving;             /* a node is being moved (insert of a node already in the tree): no focus fixup */
@@ -776,6 +779,8 @@ void embi_bind_adopt_new_target(embi_bind_ctx *c, embi_js_value v, embi_js_value
 void embi_impl_html_install_image(embi_bind_ctx *c);
 /* Frees the CSSStyleDeclaration parse cache (impl_cssom.c). */
 void embi_impl_style_cache_free(embi_bind_ctx *c);
+/* Forgets the fragments innerHTML keeps (impl_element.c). Their nodes are not touched: they belong to the document. */
+void embi_impl_frag_cache_free(embi_bind_ctx *c);
 /* The UTF-8 text of a JS property key (index keys are formatted). Valid until the scope ends. */
 embi_str embi_bind_key_utf8(embi_bind_ctx *c, embi_js_key k);
 /* A property key from UTF-8 text. */

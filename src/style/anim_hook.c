@@ -28,7 +28,8 @@ void embi_style_set_anim_hooks(embi_style_engine *e, const embi_style_anim_hooks
 const embi_style *embi_style_anim_cascade_under(embi_style_engine *e, embi_element *el, const embi_style *parent)
 {
     embi_docstate *ds = embi_style_ds_find(e, el->base.doc);
-    embi_style_sc_setup(e, ds, parent, false);
+    /* (the animation layer is given styles with their custom map in place: resolve.c anim_apply) */
+    embi_style_sc_setup(e, ds, parent, parent != nullptr ? parent->custom : nullptr, false);
     embi_sctx *sc = &e->sc;
     embi_style_gather_all(e, sc, el, EMBI_PE_NONE, &e->bloom);
     embi_style_gather_hints(e, sc, el);
@@ -65,7 +66,7 @@ void embi_style_anim_ctx(embi_style_engine *e, embi_element *el, const embi_styl
                          bool is_root)
 {
     embi_docstate *ds = embi_style_ds_find(e, el->base.doc);
-    embi_style_sc_setup(e, ds, parent, is_root);
+    embi_style_sc_setup(e, ds, parent, parent != nullptr ? parent->custom : nullptr, is_root);
     embi_sctx *sc = &e->sc;
     sc->gen++;
     sc->dirty = 0;
@@ -104,6 +105,7 @@ void embi_style_anim_important(embi_style_engine *e, const embi_prop_id *props, 
     sc->sflags = 0;
     sc->vrefs = 0;
     sc->custom_passthrough = false;
+    sc->custom_decl = false;
     embi_style_gather_all(e, sc, el, EMBI_PE_NONE, &e->bloom);
     embi_style_gather_hints(e, sc, el);
     embi_style_gather_attr(e, sc, el);

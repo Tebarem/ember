@@ -382,25 +382,36 @@ static void group_free(embi_style_engine *e, embi_style_group *g)
 
 /* ------------------------------------------------------------------ styles */
 
-static uint64_t style_hash(const embi_style_group *const *groups, uint32_t ng,
-                           const embi_custom_map *custom, uint32_t flags, uint64_t vrefs)
+/* The chain of the group pointers (embi_style.ghash). */
+static uint64_t groups_hash(const embi_style_group *const *groups, uint32_t ng)
 {
-    uint64_t h = embi_hash64(0x7374u ^ (uint64_t)(uintptr_t)custom ^ ((uint64_t)flags << 56) ^ embi_hash64(vrefs));
+    uint64_t h = 0x67726f75u;
     for (uint32_t i = 0; i < ng; i++) {
         h = embi_hash64(h ^ (uint64_t)(uintptr_t)groups[i]);
     }
     return h;
 }
 
-/* embi_style.ihash */
-static uint64_t inherited_hash(const embi_style_group *const *groups, const embi_custom_map *custom)
+static uint64_t style_hash(uint64_t ghash, const embi_custom_map *custom, uint32_t flags, uint64_t vrefs)
+{
+    return embi_hash64(ghash ^ embi_hash64(0x7374u ^ (uint64_t)(uintptr_t)custom ^ ((uint64_t)flags << 56) ^ embi_hash64(vrefs)));
+}
+
+/* embi_style.ighash */
+static uint64_t inherited_groups_hash(const embi_style_group *const *groups)
 {
     const embi_layout *L = embi_layout_get();
-    uint64_t h = embi_hash64(0x696eu ^ (uint64_t)(uintptr_t)custom);
+    uint64_t h = 0x696eu;
     for (uint64_t m = L->inherited_mask; m != 0; m &= m - 1) {
         h = embi_hash64(h ^ (uint64_t)(uintptr_t)groups[__builtin_ctzll(m)]);
     }
     return h;
+}
+
+/* embi_style.ihash */
+static uint64_t inherited_hash(uint64_t ighash, const embi_custom_map *custom)
+{
+    return embi_hash64(ighash ^ embi_hash64((uint64_t)(uintptr_t)custom ^ 0x696eu));
 }
 
 embi_style *embi_style_intern(embi_style_engine *e, const embi_style_group *const *groups,
@@ -409,43 +420,86 @@ embi_style *embi_style_intern(embi_style_engine *e, const embi_style_group *cons
     return embi_style_intern_flags(e, groups, custom, 0, 0);
 }
 
+/* The interned style with this identity, or nullptr (*taken: some style has the hash). */
+static embi_style *style_find(embi_style_engine *e, uint64_t h, uint64_t ghash, const embi_style_group *const *groups,
+                              uint32_t ng, const embi_custom_map *custom, uint32_t flags, uint64_t vrefs, bool *taken)
+{
+    uint64_t found = 0;
+    *taken = embi_hashmap_get(&e->stab, h, &found);
+    if (!*taken) {
+        return nullptr;
+    }
+    embi_style *s = (embi_style *)(uintptr_t)found;
+    bool same = s->ghash == ghash && s->custom == custom && s->flags == flags && s->vrefs == vrefs &&
+                (s->groups == groups || memcmp(s->groups, groups, sizeof(void *) * ng) == 0);
+    return same ? s : nullptr;
+}
+
 embi_style *embi_style_intern_flags(embi_style_engine *e, const embi_style_group *const *groups,
                                     const embi_custom_map *custom, uint32_t flags, uint64_t vrefs)
 {
     uint32_t ng = embi_layout_get()->ngroups;
-    uint64_t h = style_hash(groups, ng, custom, flags, vrefs);
-    uint64_t found = 0;
-    bool taken = embi_hashmap_get(&e->stab, h, &found);
-    if (taken) {
-        embi_style *s = (embi_style *)(uintptr_t)found;
-        bool same = s->custom == custom && s->flags == flags && s->vrefs == vrefs;
-        for (uint32_t i = 0; same && i < ng; i++) {
-            same = s->groups[i] == groups[i];
-        }
-        if (same) {
-            s->refs++;
-            for (uint32_t i = 0; i < ng; i++) {
-                embi_style_group *g = (embi_style_group *)groups[i];
-                /* The caller's reference to each group is not needed: the style has them. */
-                g->refs--;
-                if (g->refs == 0) {
-                    group_free(e, g);
-                }
+    uint64_t gh = groups_hash(groups, ng);
+    uint64_t h = style_hash(gh, custom, flags, vrefs);
+    bool taken = false;
+    embi_style *s = style_find(e, h, gh, groups, ng, custom, flags, vrefs, &taken);
+    if (s != nullptr) {
+        s->refs++;
+        for (uint32_t i = 0; i < ng; i++) {
+            embi_style_group *g = (embi_style_group *)groups[i];
+            /* The caller's reference to each group is not needed: the style has them. */
+            g->refs--;
+            if (g->refs == 0) {
+                group_free(e, g);
             }
-            return s;
         }
+        return s;
     }
     size_t sz = sizeof(embi_style) + (size_t)ng * sizeof(void *);
-    embi_style *s = embi_alloc(sz);
+    s = embi_alloc(sz);
     s->refs = 1;
     s->hash = (uint32_t)(h ^ (h >> 32));
     s->custom = custom;
     s->flags = flags;
     s->vrefs = vrefs;
+    s->ghash = gh;
+    s->src = nullptr;
     for (uint32_t i = 0; i < ng; i++) {
         s->groups[i] = groups[i];
     }
-    s->ihash = inherited_hash(groups, custom);
+    s->ighash = inherited_groups_hash(groups);
+    s->ihash = inherited_hash(s->ighash, custom);
+    if (!taken) {
+        embi_hashmap_insert_new(&e->stab, h, (uint64_t)(uintptr_t)s);
+    }
+    e->nstyles++;
+    e->style_bytes += sz;
+    return s;
+}
+
+const embi_style *embi_style_intern_swap(embi_style_engine *e, const embi_style *old, const embi_custom_map *custom)
+{
+    uint32_t ng = embi_layout_get()->ngroups;
+    uint64_t h = style_hash(old->ghash, custom, old->flags, old->vrefs);
+    bool taken = false;
+    embi_style *s = style_find(e, h, old->ghash, old->groups, ng, custom, old->flags, old->vrefs, &taken);
+    if (s != nullptr) {
+        s->refs++;
+        return s;
+    }
+    size_t sz = sizeof(embi_style) + (size_t)ng * sizeof(void *);
+    s = embi_alloc(sz);
+    s->refs = 1;
+    s->hash = (uint32_t)(h ^ (h >> 32));
+    s->custom = custom;
+    s->flags = old->flags;
+    s->vrefs = old->vrefs;
+    s->ghash = old->ghash;
+    s->ighash = old->ighash;
+    s->ihash = inherited_hash(s->ighash, custom);
+    s->src = old->src != nullptr ? old->src : old;
+    embi_style_ref(s->src);
+    memcpy(s->groups, old->groups, sizeof(void *) * ng);
     if (!taken) {
         embi_hashmap_insert_new(&e->stab, h, (uint64_t)(uintptr_t)s);
     }
@@ -472,16 +526,20 @@ void embi_style_unref(embi_style_engine *e, const embi_style *s)
         return;
     }
     uint32_t ng = embi_layout_get()->ngroups;
-    uint64_t h = style_hash(s->groups, ng, s->custom, s->flags, s->vrefs);
+    uint64_t h = style_hash(s->ghash, s->custom, s->flags, s->vrefs);
     (void)embi_hashmap_remove_if(&e->stab, h, (uint64_t)(uintptr_t)s);
-    for (uint32_t i = 0; i < ng; i++) {
-        embi_style_group *g = (embi_style_group *)s->groups[i];
-        if (--g->refs == 0) {
-            group_free(e, g);
+    const embi_style *src = s->src;
+    if (src == nullptr) {
+        for (uint32_t i = 0; i < ng; i++) {
+            embi_style_group *g = (embi_style_group *)s->groups[i];
+            if (--g->refs == 0) {
+                group_free(e, g);
+            }
         }
     }
     size_t sz = sizeof(embi_style) + (size_t)ng * sizeof(void *);
     e->nstyles--;
     e->style_bytes -= sz;
     embi_free(m, sz);
+    embi_style_unref(e, src); /* (it holds the groups; it refers to no other style) */
 }

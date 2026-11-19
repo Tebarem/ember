@@ -66,10 +66,19 @@ static void gather_visit(void *user, uint64_t payload)
     if (en->sel->pseudo != g->pe) {
         return;
     }
-    if (en->state) {
-        g->sc->stateful = true;
-    }
     bool m = embi_sel_match(en->sel, g->el, g->pe, g->selctx, g->anc);
+    if (en->state && !en->unsafe) {
+        /* The outcome of a rule that reads another element's user-action state is kept with the sharing slot like that of a
+         * position-dependent one: an element that takes the slot matches it again. */
+        embi_sctx *sc = g->sc;
+        if (g->pe == EMBI_PE_NONE && sc->nuent < EMBI_SHARE_UENTS) {
+            sc->uent[sc->nuent] = en;
+            sc->umatch[sc->nuent] = m;
+            sc->nuent++;
+        } else {
+            sc->stateful = true;
+        }
+    }
     if (en->unsafe) {
         embi_sctx *sc = g->sc;
         sc->unsafe = true;
@@ -341,6 +350,7 @@ static void build_custom(embi_sctx *sc)
         }
     }
     sc->custom_passthrough = sc->ncw == 0 && !non_inherit_regs;
+    sc->custom_decl = sc->ncw > 0 && !non_inherit_regs;
     if (sc->custom_passthrough) {
         sc->ccustom = sc->pcustom;
         sc->custom_ready = true;
@@ -467,6 +477,28 @@ static bool custom_pass(const embi_sctx *sc)
     return !sc->is_root && sc->parent != nullptr && sc->custom_passthrough;
 }
 
+/* EMBI_STYLEF_CUSTOM_DECL: the element's map is the parent's with its own declarations computed over it. */
+static bool custom_decl(const embi_sctx *sc)
+{
+    return !sc->is_root && sc->parent != nullptr && sc->custom_decl;
+}
+
+/* The vrefs a style stores: the names its var()s looked up, and for EMBI_STYLEF_CUSTOM_DECL the names it declares. */
+static uint64_t style_vrefs(const embi_sctx *sc)
+{
+    if ((sc->sflags & EMBI_STYLEF_CUSTOM_PASS) != 0) {
+        return sc->vrefs;
+    }
+    if ((sc->sflags & EMBI_STYLEF_CUSTOM_DECL) == 0) {
+        return 0;
+    }
+    uint64_t v = sc->vrefs;
+    for (uint32_t i = 0; i < sc->ncw; i++) {
+        v |= embi_style_vbit(sc->cw[i].name);
+    }
+    return v;
+}
+
 /* Builds the element's style from the computed values. Clean groups are shared with the parent
  * (inherited groups) or with the initial style (reset groups). */
 embi_style *embi_style_finish_groups(embi_style_engine *e, embi_sctx *sc)
@@ -518,8 +550,9 @@ embi_style *embi_style_finish_groups(embi_style_engine *e, embi_sctx *sc)
             groups[g] = shared;
         }
     }
-    return embi_style_intern_flags(e, groups, sc->ccustom, sc->sflags,
-                                   (sc->sflags & EMBI_STYLEF_CUSTOM_PASS) != 0 ? sc->vrefs : 0);
+    /* A style that passes the parent's map on holds none (embi_style_map_of): it is the same object under any parent map. */
+    const embi_custom_map *custom = (sc->sflags & EMBI_STYLEF_CUSTOM_PASS) != 0 ? nullptr : sc->ccustom;
+    return embi_style_intern_flags(e, groups, custom, sc->sflags, style_vrefs(sc));
 }
 
 /* The cascade and computation of one element. The caller gathered the candidates (and the
@@ -573,6 +606,7 @@ embi_style *embi_style_cascade_finish(embi_style_engine *e, embi_sctx *sc)
     embi_style_fix_display(sc);
     embi_style_fix_widths(sc);
     embi_style_fix_text_align(sc);
-    sc->sflags = (custom_pass(sc) ? EMBI_STYLEF_CUSTOM_PASS : 0u) | (sc->inh_reset ? EMBI_STYLEF_INHERIT_RESET : 0u);
+    sc->sflags = (custom_pass(sc) ? EMBI_STYLEF_CUSTOM_PASS : 0u) | (custom_decl(sc) ? EMBI_STYLEF_CUSTOM_DECL : 0u) |
+                 (sc->inh_reset ? EMBI_STYLEF_INHERIT_RESET : 0u);
     return embi_style_finish_groups(e, sc);
 }

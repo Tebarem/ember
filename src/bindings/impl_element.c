@@ -219,6 +219,48 @@ static const embi_sel_list *parse_selectors(embi_bind_ctx *c, embi_dstr s, embi_
     return l;
 }
 
+/* The part of the tree under root a query of l has to look at. When l is one selector and a compound of it joined to the
+ * subject by descendant and child combinators only names an id that one element of the document bears (ids compare as
+ * written outside quirks mode), every match is that element or in its subtree: the query looks there. *only: the subject
+ * compound names the id, that element is the one candidate. Otherwise root itself (the whole subtree). */
+static embi_node *query_scope(embi_bind_ctx *c, embi_node *root, const embi_sel_list *l, bool *only)
+{
+    *only = false;
+    embi_document *doc = root->doc;
+    if (l->n != 1 || doc->quirks != EMBI_QUIRKS_NONE) {
+        return root;
+    }
+    const embi_sel_complex *x = &l->items[0];
+    for (uint32_t k = x->nc; k-- > 0;) {
+        const embi_sel_compound *cp = &x->comp[k];
+        for (uint32_t i = 0; i < cp->n; i++) {
+            if (cp->ss[i].kind != EMBI_SS_ID) {
+                continue;
+            }
+            embi_element *s = embi_document_unique_id(doc, cp->ss[i].name);
+            if (s == nullptr) {
+                return root;
+            }
+            /* the element must be strictly below root (the query never returns root itself; a root out of the document never
+             * has it below) */
+            const embi_node *p = s->base.parent;
+            while (p != nullptr && p != root) {
+                p = p->parent;
+            }
+            if (p == nullptr) {
+                return root;
+            }
+            c->query_scoped++;
+            *only = k == x->nc - 1;
+            return &s->base;
+        }
+        if (k == 0 || (x->comb[k] != EMBI_SC_DESC && x->comb[k] != EMBI_SC_CHILD)) {
+            break;
+        }
+    }
+    return root;
+}
+
 embi_dom_err embi_impl_query_first(embi_bind_ctx *c, embi_node *root, embi_element *scope,
                                    embi_dstr selectors, embi_node **out)
 {
@@ -230,6 +272,16 @@ embi_dom_err embi_impl_query_first(embi_bind_ctx *c, embi_node *root, embi_eleme
     embi_sel_ctx sc;
     embi_sel_ctx_init(&sc, scope, nullptr);
     *out = nullptr;
+    bool only = false;
+    embi_node *top = query_scope(c, root, l, &only);
+    if (only) {
+        if (embi_sel_match_list(l, (embi_element *)top, &sc)) {
+            *out = top;
+        }
+        embi_sel_ctx_free(&sc);
+        return EMBI_DOM_OK;
+    }
+    root = top;
     for (embi_node *n = embi_next_in_tree(root, root); n; n = embi_next_in_tree(root, n)) {
         if (n->type == EMBI_NODE_ELEMENT && embi_sel_match_list(l, (embi_element *)n, &sc)) {
             *out = n;
@@ -252,7 +304,10 @@ embi_dom_err embi_impl_query_all(embi_bind_ctx *c, embi_node *root, embi_element
     embi_sel_ctx_init(&sc, scope, nullptr);
     embi_node **found = nullptr;
     uint32_t n = 0, cap = 0;
-    for (embi_node *k = embi_next_in_tree(root, root); k; k = embi_next_in_tree(root, k)) {
+    bool only = false;
+    embi_node *top = query_scope(c, root, l, &only);
+    /* only: the one candidate is top; else the subtree of top, which is root's or inside it */
+    for (embi_node *k = only ? top : embi_next_in_tree(top, top); k; k = only ? nullptr : embi_next_in_tree(top, k)) {
         if (k->type == EMBI_NODE_ELEMENT && embi_sel_match_list(l, (embi_element *)k, &sc)) {
             if (n == cap) {
                 uint32_t ncap = cap ? cap * 2 : 16;
@@ -365,6 +420,148 @@ static embi_node *parse_html(embi_bind_ctx *c, embi_element *context, embi_dstr 
     return embi_html_parse_fragment(context, embi_bind_utf8(c, html), &cfg);
 }
 
+/* The fragments of the markup innerHTML was set to lately. A page that builds the rows of a list sets the same few strings
+ * again and again (the icons of the rows): the fragment of a string is parsed once and cloned after that. Only a fragment
+ * whose parse a clone reproduces is kept: its context element parses as the body does (frag_context_plain), and it holds text,
+ * comments and elements of a fixed list (frag_plain), none of which the parser treats in a way a copy does not (no script,
+ * style, template, form-associated or custom element, no event handler or is attribute). Its nodes are the document's: the
+ * cache holds the fragment, which never has a parent, and gives a deep copy of it. */
+enum { FRAG_SLOTS = 16, FRAG_MAX_TEXT = 4096 };
+
+typedef struct frag_slot {
+    uint64_t hash;
+    char *text;  /* the markup (UTF-8), nullptr when the slot is empty */
+    uint32_t len;
+    uint8_t ctx_ns;
+    embi_atom ctx_name;
+    embi_node *frag;
+} frag_slot;
+
+typedef struct frag_cache {
+    frag_slot slot[FRAG_SLOTS];
+    uint32_t next; /* the slot the next fragment kept replaces */
+} frag_cache;
+
+void embi_impl_frag_cache_free(embi_bind_ctx *c)
+{
+    frag_cache *fc = c->frag_cache;
+    if (fc == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0; i < FRAG_SLOTS; i++) {
+        if (fc->slot[i].text != nullptr) {
+            embi_free(fc->slot[i].text, fc->slot[i].len + 1u);
+        }
+    }
+    embi_free(fc, sizeof *fc);
+    c->frag_cache = nullptr;
+}
+
+static bool name_in(embi_atom a, const char *const *names)
+{
+    embi_str s = embi_atom_str(a);
+    for (uint32_t i = 0; names[i] != nullptr; i++) {
+        size_t n = SDL_strlen(names[i]);
+        if (n == s.len && SDL_memcmp(names[i], s.ptr, n) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* HTML elements the parser makes as a clone does: no insertion mode of their own, no form owner, no special content model,
+ * nothing done when they are created or inserted. */
+static const char *const k_frag_html[] = {"div", "span", "p", "b", "i", "em", "strong", "small", "br", "code", "kbd", "u", "s",
+                                          "sub", "sup", "mark", "abbr", "cite", "q", "dfn", "var", "samp", "wbr", nullptr};
+/* SVG elements likewise (the shapes and their containers and paint servers). */
+static const char *const k_frag_svg[] = {"svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon", "defs",
+                                         "linearGradient", "radialGradient", "stop", "clipPath", "mask", "symbol", "title", "desc",
+                                         "text", "tspan", nullptr};
+
+/* A context element under which the markup parses as it does under the body (the insertion mode of the reset is "in body",
+ * the tokenizer starts in the data state). */
+static bool frag_context_plain(const embi_bind_ctx *c, const embi_element *el)
+{
+    static const char *const ctx[] = {"div", "span", "p", "li", "section", "article", "header", "footer", "nav", "aside",
+                                      "main", "b", "i", "em", "strong", "small", "label", "code", nullptr};
+    return el->base.doc == c->doc && el->base.doc->is_html && el->base.extra == EMBI_NS_HTML && name_in(el->base.name, ctx);
+}
+
+static bool frag_plain(const embi_node *frag)
+{
+    for (const embi_node *n = embi_next_in_tree(frag, frag); n != nullptr; n = embi_next_in_tree(frag, n)) {
+        if (n->type == EMBI_NODE_TEXT || n->type == EMBI_NODE_COMMENT) {
+            continue;
+        }
+        if (n->type != EMBI_NODE_ELEMENT) {
+            return false;
+        }
+        const embi_element *el = (const embi_element *)n;
+        if (el->prefix != 0 || !((n->extra == EMBI_NS_HTML && name_in(n->name, k_frag_html)) ||
+                                 (n->extra == EMBI_NS_SVG && name_in(n->name, k_frag_svg)))) {
+            return false;
+        }
+        uint32_t na = embi_el_attr_count(el);
+        for (uint32_t i = 0; i < na; i++) {
+            embi_str an = embi_atom_str(embi_el_attr_at(el, i)->name);
+            bool handler = an.len >= 2 && (an.ptr[0] == 'o' || an.ptr[0] == 'O') && (an.ptr[1] == 'n' || an.ptr[1] == 'N');
+            if (handler || (an.len == 2 && SDL_strncasecmp(an.ptr, "is", 2) == 0)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* The fragment of html under context: a copy of a kept one, or parsed (and kept when frag_plain). */
+static embi_node *parse_html_kept(embi_bind_ctx *c, embi_element *context, embi_dstr html)
+{
+    embi_str text = embi_bind_utf8(c, html);
+    embi_html_parser_config cfg = {.scripting = true};
+    if (text.len > FRAG_MAX_TEXT || !frag_context_plain(c, context)) {
+        return embi_html_parse_fragment(context, text, &cfg);
+    }
+    uint64_t h = embi_hash_bytes(text.ptr, text.len, ((uint64_t)context->base.name << 8) ^ context->base.extra);
+    frag_cache *fc = c->frag_cache;
+    if (fc != nullptr) {
+        for (uint32_t i = 0; i < FRAG_SLOTS; i++) {
+            const frag_slot *z = &fc->slot[i];
+            if (z->text != nullptr && z->hash == h && z->len == text.len && z->ctx_name == context->base.name &&
+                z->ctx_ns == context->base.extra &&
+                SDL_memcmp(z->text, text.ptr, text.len) == 0) {
+                c->frag_hits++;
+                return embi_clone_node(z->frag, true);
+            }
+        }
+    }
+    embi_node *frag = embi_html_parse_fragment(context, text, &cfg);
+    c->frag_misses++;
+    if (frag == nullptr || !frag_plain(frag)) {
+        return frag;
+    }
+    if (fc == nullptr) {
+        fc = embi_calloc(1, sizeof *fc);
+        c->frag_cache = fc;
+    }
+    frag_slot *z = &fc->slot[fc->next];
+    fc->next = (fc->next + 1u) % FRAG_SLOTS;
+    if (z->text != nullptr) {
+        embi_free(z->text, z->len + 1u);
+        embi_destroy_detached(z->frag);
+    }
+    z->text = embi_alloc(text.len + 1u);
+    if (text.len > 0) {
+        SDL_memcpy(z->text, text.ptr, text.len);
+    }
+    z->text[text.len] = '\0';
+    z->len = (uint32_t)text.len;
+    z->hash = h;
+    z->ctx_name = context->base.name;
+    z->ctx_ns = (uint8_t)context->base.extra;
+    z->frag = embi_clone_node(frag, true);
+    return frag;
+}
+
 static embi_dstr serialize(embi_bind_ctx *c, embi_node *n, bool children)
 {
     embi_sb sb = {0};
@@ -393,7 +590,7 @@ embi_dom_err embi_impl_Element_set_innerHTML(embi_bind_ctx *c, embi_node *self, 
     if (a0.len == 0) {
         return embi_replace_all(target, nullptr);
     }
-    embi_node *frag = parse_html(c, el_of(self), a0);
+    embi_node *frag = parse_html_kept(c, el_of(self), a0);
     if (!frag) {
         return embi_impl_throw(c, "SyntaxError", "The HTML could not be parsed.");
     }

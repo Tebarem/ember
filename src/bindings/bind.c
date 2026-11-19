@@ -906,6 +906,7 @@ embi_bind_ctx *embi_bind_new_detached(embi_js_runtime *rt)
 
 void embi_bind_attach_doc(embi_bind_ctx *c, embi_document *doc)
 {
+    embi_impl_frag_cache_free(c); /* its fragments are nodes of the document it had */
     c->doc = doc;
     embi_bind_observe_doc(c, doc);
 }
@@ -1011,6 +1012,7 @@ void embi_bind_free(embi_bind_ctx *c)
     }
     embi_free(c->counters, c->cap_counters * sizeof *c->counters);
     embi_impl_style_cache_free(c);
+    embi_impl_frag_cache_free(c);
     for (uint32_t i = 0; i < c->nhist; i++) {
         embi_free(c->hist[i].url, c->hist[i].url_len + 1u);
         embi_sb_free(&c->hist[i].bytes);
