@@ -2469,7 +2469,7 @@ static void composite_group(seg *s, const gprep *g, float opacity)
 /* ------------------------------------------------------------------ retained scene */
 
 /* paint/layer.h (its style headers clash with the renderer's names, so the one function is declared here). */
-uint64_t embi_layer_item_hash(const embi_dl *d, uint32_t i, float ox, float oy);
+uint64_t embi_layer_item_hash_cut(const embi_dl *d, uint32_t i);
 
 /* Unmaps the transforms and clips the root frame mapped: a chunk call closes the capture they were recorded into. */
 static void maps_reset(seg *s)
@@ -2501,7 +2501,7 @@ static bool item_volatile(const embi_dl *d, const embi_ditem *it)
 static uint64_t scene_item_hash(const seg *s, uint32_t i)
 {
     const embi_dl *d = s->d;
-    uint64_t h = embi_layer_item_hash(d, i, 0.0f, 0.0f);
+    uint64_t h = embi_layer_item_hash_cut(d, i);
     const embi_ditem *it = &d->items.data[i];
     if (it->xform != 0 && it->kind == EMBI_DI_TEXT && scroll_still(d, it->xform)) {
         h = embi_hash64(h ^ 0x5C4011ull);

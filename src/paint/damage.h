@@ -31,12 +31,18 @@ typedef struct embi_drect {
 /* Whether the rectangle a lies inside the union of the n rects (exact: the rects may overlap). */
 bool embi_drect_covered(const embi_drect *a, const embi_drect *rects, uint32_t n);
 
+typedef EMBI_VEC(uint64_t) embi_hashvec;
+
 typedef struct embi_damage {
     EMBI_VEC(embi_drect) rects; /* the damage, in device px, inside the view; empty for a full redraw */
     bool full;                  /* redraw the whole view */
     bool any;                   /* something changed on screen: full, or rects */
     uint64_t area;              /* the damage area in device px (the view's area for a full redraw) */
     uint32_t changed;           /* items that changed, appeared or disappeared (for the stats) */
+    /* The item hashes of the list the last compare took as its new one, kept for the next compare, which takes that list as its
+     * old one. Valid only until anything but a compare of lists sets the damage (a patch, a full redraw), which drops them. */
+    embi_hashvec item_hash;
+    bool hash_valid;
 } embi_damage;
 
 void embi_damage_init(embi_damage *d);
@@ -47,6 +53,12 @@ void embi_damage_free(embi_damage *d);
  * other reason to redraw everything. out is reset first. */
 void embi_damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
                          uint32_t view_h, bool force_full);
+
+/* As embi_damage_compute, for a caller whose old list is always the new list of the call before on the same embi_damage: the item
+ * hashes of that list kept from then are used, and the hashes of the new list are kept for the next call. Any other way to set
+ * the damage in between drops them. A caller that cannot promise it uses embi_damage_compute. */
+void embi_damage_compute_kept(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
+                              uint32_t view_h, bool force_full);
 
 /* As embi_damage_compute, with the rects of the items that changed as they are: not merged, not joined into one bounding box
  * when there are many or they cover much of the view (full only for planes and filters), and a layer whose content grew or

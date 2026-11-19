@@ -686,7 +686,7 @@ bool embi_frames_update(emb_view *v)
         }
         if (kf->changed) {
             /* The picture of the last update was never drawn: its damage is gone, so the next draw is whole. */
-            kid->force_full = true;
+            kid->force_full = kid->hard_full = true;
             kid->paint_dirty = true;
             kid->paint_other = true;
         }

@@ -101,6 +101,11 @@ struct emb_view {
     uint32_t cur;
     uint32_t content_len[2];   /* scroll60: the items of each list that are the page (the scrollbars follow them) */
     bool have_prev;            /* dl[cur] is the list on screen and its runs are valid */
+    bool prev_diff;            /* dl[cur] is the list on screen and the damage may compare the next list with it: its items hash
+                                * the text they draw, not the runs (have_prev implies it; a layout that freed runs clears only
+                                * have_prev) */
+    bool layout_ff;            /* force_full is set by a layout alone: the damage compares the lists (a force_full set by anything else redraws all) */
+    bool hard_full;            /* the whole view is drawn for a reason other than a layout (size, scale, scheme, a texture not drawn) */
     uint64_t prev_serial;      /* the layout serial (embi_doc_layout_serial) dl[cur] was built at */
     uint64_t prev_runs;        /* the run epoch (embi_doc_run_epoch) dl[cur] was built at */
     embi_damage damage;

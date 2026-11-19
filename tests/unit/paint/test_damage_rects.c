@@ -10,6 +10,7 @@
 #include "paint/layer.h"
 #include "paint/paint_int.h"
 
+#include <SDL3/SDL_timer.h>
 #include <math.h>
 
 /* A list of the given fills (x, y, w, h, color), in order. */
@@ -638,6 +639,248 @@ EMB_TEST(exact_damage_holds_an_item_that_leaves_a_group)
     embi_damage_free(&exact);
     ph_free(&h1);
     ph_free(&h2);
+}
+
+/* A grid of n distinct fills (more than the aligner's table holds), as a list with some of them left out, changed or added. */
+static void grid_list(embi_dl *d, uint32_t n, const uint32_t *skip, uint32_t nskip, const uint32_t *recolor, uint32_t nrec, uint32_t extra)
+{
+    fillspec f[1500];
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n && k < 1450; i++) {
+        bool drop = false, rec = false;
+        for (uint32_t s = 0; s < nskip; s++) {
+            drop = drop || skip[s] == i;
+        }
+        for (uint32_t s = 0; s < nrec; s++) {
+            rec = rec || recolor[s] == i;
+        }
+        if (drop) {
+            continue;
+        }
+        /* items 205 and 206 are the same fill twice: a value that occurs twice anchors nothing */
+        const uint32_t at = i == 206 ? 205 : i;
+        const float x = (float)(at % 20) * 30.0f, y = (float)(at / 20) * 30.0f;
+        f[k++] = (fillspec){{x, y, 20, 20}, rec ? 0xFF00FF00u : 0xFF000000u | (at * 0x00010203u & 0x00FFFFFFu) | 0x00101010u};
+    }
+    for (uint32_t e = 0; e < extra; e++) {
+        f[k++] = (fillspec){{(float)e * 40.0f, 5.0f, 8, 8}, 0xFFAA5500u};
+    }
+    build(d, f, k);
+}
+
+/* Does every rect of the exact damage lie inside the damage? */
+static bool covers_exact(const embi_damage *dmg, const embi_damage *ex)
+{
+    if (dmg->full) {
+        return true;
+    }
+    for (uint32_t i = 0; i < ex->rects.len; i++) {
+        if (!embi_drect_covered(&ex->rects.data[i], dmg->rects.data, dmg->rects.len)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+EMB_TEST(a_long_list_damages_what_changed_and_leaves_the_far_items_alone)
+{
+    embi_dl a, b;
+    /* 1200 items (a table of 1.4 million cells, more than the aligner makes): items 3 and 4 are left out, 7 changes color, two are added at the end */
+    const uint32_t skip[2] = {3, 4}, rec[1] = {7};
+    grid_list(&a, 1200, nullptr, 0, nullptr, 0, 0);
+    grid_list(&b, 1200, skip, 2, rec, 1, 2);
+    embi_damage dmg, ex;
+    embi_damage_init(&dmg);
+    embi_damage_init(&ex);
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 600, 1900, false);
+    embi_damage_compute_exact(&ex, &a, &b, 1.0f, 600, 450);
+    EMB_CHECK(dmg.any && !dmg.full);
+    EMB_CHECK(ex.rects.len >= 3);
+    EMB_CHECK(covers_exact(&dmg, &ex)); /* every pixel that differs is damaged */
+    /* the items 3, 4 and 7 are in row 0, 30 px apart; the grid's last rows are not touched (the added items are on row 0) */
+    for (uint32_t i = 0; i < dmg.rects.len; i++) {
+        EMB_CHECK(dmg.rects.data[i].y1 < 100);
+    }
+    EMB_CHECK((double)dmg.area < 0.2 * 600.0 * 1900.0);
+    /* the same lists the other way round */
+    embi_damage_compute(&dmg, &b, &a, 1.0f, 600, 1900, false);
+    embi_damage_compute_exact(&ex, &b, &a, 1.0f, 600, 450);
+    EMB_CHECK(covers_exact(&dmg, &ex));
+    for (uint32_t i = 0; i < dmg.rects.len; i++) {
+        EMB_CHECK(dmg.rects.data[i].y1 < 100);
+    }
+    /* equal long lists: nothing */
+    embi_dl c;
+    grid_list(&c, 1200, nullptr, 0, nullptr, 0, 0);
+    embi_damage_compute(&dmg, &a, &c, 1.0f, 600, 1900, false);
+    EMB_CHECK(!dmg.any);
+    embi_damage_free(&dmg);
+    embi_damage_free(&ex);
+    embi_dl_free(&a);
+    embi_dl_free(&b);
+    embi_dl_free(&c);
+}
+
+EMB_TEST(a_long_list_with_one_far_change_damages_only_that_item)
+{
+    embi_dl a, b;
+    const uint32_t rec[1] = {1187};
+    grid_list(&a, 1200, nullptr, 0, nullptr, 0, 0);
+    grid_list(&b, 1200, nullptr, 0, rec, 1, 0);
+    embi_damage dmg;
+    embi_damage_init(&dmg);
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 600, 1900, false);
+    EMB_REQUIRE(dmg.rects.len == 1);
+    /* item 1187: column 7, row 59 */
+    EMB_CHECK(rect_is(&dmg.rects.data[0], 7 * 30 - 1, 59 * 30 - 1, 7 * 30 + 21, 59 * 30 + 21));
+    embi_damage_free(&dmg);
+    embi_dl_free(&a);
+    embi_dl_free(&b);
+}
+
+EMB_TEST(equal_items_between_two_changes_are_matched_inside_the_gap)
+{
+    embi_dl a, b;
+    const uint32_t skip[1] = {203}, rec[1] = {204};
+    grid_list(&a, 1200, nullptr, 0, nullptr, 0, 0);
+    grid_list(&b, 1200, skip, 1, rec, 1, 0);
+    embi_damage dmg, ex;
+    embi_damage_init(&dmg);
+    embi_damage_init(&ex);
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 600, 1900, false);
+    embi_damage_compute_exact(&ex, &a, &b, 1.0f, 600, 1900);
+    EMB_CHECK(dmg.any && !dmg.full && covers_exact(&dmg, &ex));
+    /* the two equal fills after the changed ones are not damaged: item 205 is at x 150 */
+    for (uint32_t i = 0; i < dmg.rects.len; i++) {
+        EMB_CHECK(dmg.rects.data[i].x1 < 150);
+    }
+    embi_damage_free(&dmg);
+    embi_damage_free(&ex);
+    embi_dl_free(&a);
+    embi_dl_free(&b);
+}
+
+/* A run of lists compared one after the other keeps the hashes of each new list for the next compare: the rects equal those of
+ * compares that hash both lists afresh, also after the damage was set by something else in between (the kept hashes are
+ * dropped) and when the list changed its length. */
+EMB_TEST(kept_hashes_give_the_same_damage_as_fresh_ones)
+{
+    fillspec s0[6] = {{{0, 0, 10, 10}, PH_RED},     {{20, 0, 10, 10}, PH_BLUE},  {{40, 0, 10, 10}, PH_GREEN},
+                      {{60, 0, 10, 10}, PH_RED},    {{80, 0, 10, 10}, PH_BLUE},  {{0, 40, 10, 10}, PH_GREEN}};
+    fillspec s1[6] = {{{0, 0, 10, 10}, PH_RED},     {{20, 0, 10, 10}, PH_GREEN}, {{40, 0, 10, 10}, PH_GREEN},
+                      {{60, 0, 10, 10}, PH_RED},    {{80, 0, 10, 10}, PH_BLUE},  {{0, 40, 10, 10}, PH_GREEN}};
+    fillspec s2[5] = {{{0, 0, 10, 10}, PH_RED},     {{20, 0, 10, 10}, PH_GREEN}, {{40, 0, 10, 10}, PH_GREEN},
+                      {{60, 0, 10, 10}, PH_BLUE},   {{0, 40, 10, 10}, PH_GREEN}};
+    fillspec s3[5] = {{{0, 0, 10, 10}, PH_BLUE},    {{20, 0, 10, 10}, PH_GREEN}, {{40, 0, 10, 10}, PH_GREEN},
+                      {{60, 0, 10, 10}, PH_BLUE},   {{0, 40, 10, 10}, PH_GREEN}};
+    embi_dl l[4];
+    build(&l[0], s0, 6);
+    build(&l[1], s1, 6);
+    build(&l[2], s2, 5);
+    build(&l[3], s3, 5);
+    embi_damage kept, fresh;
+    embi_damage_init(&kept);
+    embi_damage_init(&fresh);
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < 3; i++) {
+            embi_damage_compute_kept(&kept, &l[i], &l[i + 1], 1.0f, 100, 100, false);
+            if (i == 0) {
+                EMB_CHECK(!round || kept.hash_valid); /* the second round starts from the hashes of the last compare of the first */
+            }
+            EMB_CHECK(kept.hash_valid && kept.item_hash.len == l[i + 1].items.len);
+            embi_damage_free(&fresh);
+            embi_damage_init(&fresh);
+            embi_damage_compute(&fresh, &l[i], &l[i + 1], 1.0f, 100, 100, false);
+            EMB_CHECK(kept.any == fresh.any && kept.full == fresh.full && kept.area == fresh.area &&
+                      kept.rects.len == fresh.rects.len);
+            for (uint32_t k = 0; k < kept.rects.len && k < fresh.rects.len; k++) {
+                EMB_CHECK(memcmp(&kept.rects.data[k], &fresh.rects.data[k], sizeof kept.rects.data[k]) == 0);
+            }
+        }
+        /* the damage set by something else drops the hashes; the next compare hashes the old list afresh */
+        embi_damage_set_full(&kept, 100, 100, 1);
+        EMB_CHECK(!kept.hash_valid);
+        embi_damage_compute_kept(&kept, &l[3], &l[0], 1.0f, 100, 100, false);
+        embi_damage_compute(&fresh, &l[3], &l[0], 1.0f, 100, 100, false);
+        EMB_CHECK(kept.area == fresh.area && kept.rects.len == fresh.rects.len);
+        const float one[1][4] = {{0, 0, 5, 5}};
+        embi_damage_set_page_rects(&kept, one, 1, 1.0f, 100, 100);
+        EMB_CHECK(!kept.hash_valid);
+    }
+    /* hashes of a list of another length than the old list of the compare are not used (a view out of step) */
+    embi_damage_compute_kept(&kept, &l[0], &l[1], 1.0f, 100, 100, false);
+    embi_damage_compute_kept(&kept, &l[2], &l[3], 1.0f, 100, 100, false);
+    embi_damage_compute(&fresh, &l[2], &l[3], 1.0f, 100, 100, false);
+    EMB_CHECK(kept.area == fresh.area && kept.rects.len == fresh.rects.len && kept.area > 0);
+    /* a stale kept list (another list of the same length than the one the hashes belong to) is the caller's to drop: after a
+     * forced full the hashes are gone */
+    embi_damage_compute_kept(&kept, &l[0], &l[1], 1.0f, 100, 100, true);
+    EMB_CHECK(kept.full && !kept.hash_valid);
+    embi_damage_free(&kept);
+    embi_damage_free(&fresh);
+    for (int i = 0; i < 4; i++) {
+        embi_dl_free(&l[i]);
+    }
+}
+
+/* A longest match is kept for the exact damage: two unique items that swap places around many equal ones. A match anchored on the
+ * unique items would line up the two of them and leave the equal ones unmatched; the exact damage must leave them alone. */
+EMB_TEST(the_exact_damage_uses_a_longest_match)
+{
+    fillspec fa[102], fb[102];
+    fa[0] = (fillspec){{0, 0, 10, 10}, PH_RED};
+    fb[101] = fa[0];
+    fa[101] = (fillspec){{400, 0, 10, 10}, PH_BLUE};
+    fb[0] = fa[101];
+    for (int i = 1; i < 101; i++) {
+        fa[i] = fb[i] = (fillspec){{200, 0, 10, 10}, PH_GREEN};
+    }
+    embi_dl a, b;
+    build(&a, fa, 102);
+    build(&b, fb, 102);
+    embi_damage ex;
+    embi_damage_init(&ex);
+    embi_damage_compute_exact(&ex, &a, &b, 1.0f, 600, 100);
+    EMB_CHECK(ex.any && !ex.full);
+    for (uint32_t i = 0; i < ex.rects.len; i++) {
+        EMB_CHECK(ex.rects.data[i].x1 <= 12 || ex.rects.data[i].x0 >= 398); /* the equal items at x 200 are not damaged */
+    }
+    embi_damage_free(&ex);
+    embi_dl_free(&a);
+    embi_dl_free(&b);
+}
+
+/* A list that comes in the opposite order of the other: every match leaves two big stretches to match again. Matching is
+ * bounded in depth, so it takes about the time of one level, and the damage still covers the exact damage. */
+EMB_TEST(a_reversed_long_list_is_matched_in_bounded_time)
+{
+    enum { N = 20000 };
+    fillspec *fa = SDL_malloc(N * sizeof *fa), *fb = SDL_malloc(N * sizeof *fb);
+    EMB_REQUIRE(fa != nullptr && fb != nullptr);
+    for (uint32_t i = 0; i < N; i++) {
+        fa[i] = (fillspec){{(float)(i % 100) * 12.0f, (float)(i / 100) * 3.0f, 10, 10}, 0xFF000000u | (i * 2654435u & 0xFFFFFFu)};
+    }
+    for (uint32_t i = 0; i < N; i++) {
+        fb[i] = fa[N - 1 - i];
+    }
+    embi_dl a, b;
+    build(&a, fa, N);
+    build(&b, fb, N);
+    embi_damage dmg, ex;
+    embi_damage_init(&dmg);
+    embi_damage_init(&ex);
+    const uint64_t t0 = SDL_GetTicks();
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 1200, 720, false);
+    const uint64_t ms = SDL_GetTicks() - t0;
+    EMB_CHECK(ms < 1500); /* a match as deep as the list is long took many seconds */
+    embi_damage_compute_exact(&ex, &a, &b, 1.0f, 1200, 720);
+    EMB_CHECK(dmg.any && covers_exact(&dmg, &ex));
+    embi_damage_free(&dmg);
+    embi_damage_free(&ex);
+    embi_dl_free(&a);
+    embi_dl_free(&b);
+    SDL_free(fa);
+    SDL_free(fb);
 }
 
 EMB_TEST_MAIN()

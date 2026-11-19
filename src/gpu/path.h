@@ -34,6 +34,8 @@ typedef struct embi_path embi_path;
  * default, 1/64 px. Returns nullptr on allocation failure. */
 [[nodiscard]] embi_path *embi_path_create(float tolerance);
 void embi_path_destroy(embi_path *p);
+/* A copy of p: the same segments, subpaths, tolerance and current point, under an identity of its own. nullptr for nullptr. */
+[[nodiscard]] embi_path *embi_path_clone(const embi_path *p);
 /* Removes every segment. The path keeps its identity, so the blob cache sees the change. */
 void embi_path_clear(embi_path *p);
 

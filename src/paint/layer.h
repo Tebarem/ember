@@ -54,6 +54,10 @@ bool embi_layer_wants_cache(const struct embi_style *s, bool scroller, float exc
 /* A hash of item i of dl with its rect moved by (-ox, -oy) (the origin of the frame it is hashed in). Two items with the
  * same hash paint the same pixels at the same place relative to that origin. */
 uint64_t embi_layer_item_hash(const embi_dl *d, uint32_t i, float ox, float oy);
+/* As embi_layer_item_hash at the origin, without the clips of the item's chain that cut none of its pixels (grown by the fringe and
+ * the overhang of its text): two items with this hash draw the same pixels, whatever such clips are. The retained scene keys its
+ * chunks by it. */
+uint64_t embi_layer_item_hash_cut(const embi_dl *d, uint32_t i);
 /* A hash of the items in [first, end) of dl that is the same for a layer whose content only moved (the items'
  * rects are taken relative to the smallest drawable origin of the range, so a scroll offset does not change it).
  * Transforms and clip rects are hashed as they are. */

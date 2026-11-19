@@ -561,4 +561,44 @@ EMB_TEST(an_entry_that_was_never_rendered_is_dropped_by_its_key_even_in_use)
     embi_layer_cache_free(&c);
 }
 
+/* A group (30,y)..(60,y+30) under a clip rect cr with corner radius rad; the hash of the group and of its first item. */
+static uint64_t clipped_group_hash(const float cr[4], float rad, float y, uint64_t *item_cut)
+{
+    gl g;
+    gl_init(&g);
+    const float radii[4] = {rad, rad, rad, rad};
+    uint32_t clip = embi_pb_clip(&g.p, cr, radii, 0, 0);
+    uint32_t b = group_at(&g, 30, y, 0.5f, 0, clip);
+    const uint64_t h = group_hash(&g, b, 2.0f, 1, nullptr, nullptr);
+    if (item_cut != nullptr) {
+        *item_cut = embi_layer_item_hash_cut(&g.dl, b + 1);
+    }
+    gl_free(&g);
+    return h;
+}
+
+EMB_TEST(a_group_the_clip_does_not_cut_has_the_same_content_under_any_such_clip)
+{
+    uint64_t ia, ib;
+    /* a panel that got wider or taller around the group: the same picture */
+    const float wa[4] = {0, 0, 400, 400}, wb[4] = {0, 0, 520, 400}, wc[4] = {-10, -20, 430, 700};
+    const uint64_t ha = clipped_group_hash(wa, 0, 100, &ia);
+    EMB_CHECK(ha == clipped_group_hash(wb, 0, 100, &ib) && ia == ib);
+    EMB_CHECK(ha == clipped_group_hash(wc, 0, 100, &ib) && ia == ib);
+    /* a rounded clip whose corners are far from the group counts the same */
+    const uint64_t hr = clipped_group_hash(wa, 12, 100, &ia);
+    EMB_CHECK(hr == clipped_group_hash(wb, 12, 100, &ib) && ia == ib);
+    EMB_CHECK(hr == ha);
+    /* the clip cuts at the group's top edge: another place of the cut is another picture */
+    const float ca[4] = {0, 0, 400, 110}, cb[4] = {0, 0, 400, 115}, cc[4] = {0, 0, 400, 400};
+    const uint64_t hca = clipped_group_hash(ca, 0, 100, &ia);
+    EMB_CHECK(hca != clipped_group_hash(cb, 0, 100, &ib) && ia != ib);
+    EMB_CHECK(hca != clipped_group_hash(cc, 0, 100, &ib) && ia != ib);
+    /* the group sits in a corner of a rounded clip: the radius reaches it, and so does a change of the corner */
+    const float k1[4] = {20, 90, 400, 400}, k2[4] = {22, 90, 400, 400};
+    const uint64_t hk = clipped_group_hash(k1, 16, 100, &ia);
+    EMB_CHECK(hk != clipped_group_hash(k2, 16, 100, &ib) && ia != ib);
+    EMB_CHECK(hk != clipped_group_hash(k1, 8, 100, &ib) && ia != ib);
+}
+
 EMB_TEST_MAIN()

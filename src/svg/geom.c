@@ -21,6 +21,11 @@ void svgp_free(embi_path *p)
     embi_path_destroy(p);
 }
 
+embi_path *svgp_clone(const embi_path *p)
+{
+    return embi_path_clone(p);
+}
+
 bool svgp_move(embi_path *p, float x, float y)
 {
     return embi_path_move_to(p, x, y);
