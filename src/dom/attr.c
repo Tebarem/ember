@@ -564,7 +564,10 @@ const embi_atom *embi_el_classes(embi_element *el, uint32_t *count)
         if (idx >= 0 && a->entries[idx].value.len) {
             embi_sb sb = {nullptr, 0, 0};
             embi_dstr_append_utf8(&sb, a->entries[idx].value);
+            /* the first classes on the stack: a class list toggled on every row of a list is parsed again each time */
+            embi_atom few[16];
             EMBI_VEC(embi_atom) toks = {nullptr, 0, 0};
+            uint32_t nt = 0;
             uint32_t i = 0;
             while (i < sb.len) {
                 while (i < sb.len && is_ascii_ws((unsigned char)sb.data[i])) {
@@ -575,13 +578,24 @@ const embi_atom *embi_el_classes(embi_element *el, uint32_t *count)
                     i++;
                 }
                 if (i > start) {
-                    embi_vec_push(&toks, embi_atom_intern(sb.data + start, i - start));
+                    embi_atom t = embi_atom_intern(sb.data + start, i - start);
+                    if (nt < 16) {
+                        few[nt] = t;
+                    } else {
+                        if (toks.len == 0) {
+                            for (uint32_t k = 0; k < 16; k++) {
+                                embi_vec_push(&toks, few[k]);
+                            }
+                        }
+                        embi_vec_push(&toks, t);
+                    }
+                    nt++;
                 }
             }
-            if (toks.len) {
-                a->classes = embi_slab_alloc(el->base.doc->slab, (size_t)toks.len * sizeof(embi_atom));
-                SDL_memcpy(a->classes, toks.data, (size_t)toks.len * sizeof(embi_atom));
-                a->nclass = toks.len;
+            if (nt) {
+                a->classes = embi_slab_alloc(el->base.doc->slab, (size_t)nt * sizeof(embi_atom));
+                SDL_memcpy(a->classes, nt <= 16 ? few : toks.data, (size_t)nt * sizeof(embi_atom));
+                a->nclass = nt;
             }
             embi_vec_free(&toks);
             embi_sb_free(&sb);

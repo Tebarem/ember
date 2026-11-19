@@ -147,10 +147,23 @@ typedef struct embi_paint_work {
     uint32_t rebuilt; /* stacking contexts it built again */
     uint64_t full;    /* whole lists built so far (also those an incremental call made: a restack, many changed contexts) */
     uint64_t batches; /* calls so far that built many contexts again in one pass and copied the rest of the list */
+    uint64_t restacks; /* calls so far where contexts came or went in place, without a build of the whole list */
+    uint32_t came, went; /* the last call: the stacking contexts that came and went in place */
 } embi_paint_work;
 void embi_paint_cache_work(const embi_paint_cache *c, embi_paint_work *out);
+
+/* The bounds of the item it of d with its clips (page px), padded by pad on each side: embi_layer_item_bounds_pad(d, it, true,
+ * pad, out), without the math library calls (bounds.c). False when it shows nothing. */
+bool embi_paint_item_bounds(const embi_dl *d, const embi_ditem *it, float pad, float out[4]);
+/* embi_layer_group_mode(d, begin, end) (an enum embi_group_mode), computed with embi_paint_item_bounds and stopping at the
+ * first overlap: the renderer asks it for every group of every frame. */
+int embi_paint_group_mode(const embi_dl *d, uint32_t begin, uint32_t end);
 /* Whether two lists draw the same: the items, the contexts and the clips and transforms they name, compared by content. */
 bool embi_dl_equal(const embi_dl *a, const embi_dl *b);
+/* The same, but the translation of a transform that moves with the same scroll container on both sides may differ by a few
+ * float ulps (a scroll adds the change of the offset to a list, a build composes the offset): what EMBER_VERIFY_INCREMENTAL
+ * compares with. */
+bool embi_dl_equal_scrolled(const embi_dl *a, const embi_dl *b);
 
 /* ---- Patches below the context grain ---- */
 

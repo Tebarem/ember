@@ -200,6 +200,10 @@ void embi_layout_cold_stats_get(const embi_layout_engine *e, const embi_document
  * the layout. */
 void embi_layout_frag_set_scroll(embi_layout_engine *e, const embi_document *doc, embi_frag *f,
                                  float sx, float sy);
+/* A value that changes whenever embi_layout_frag_set_scroll changes an offset of the document (and when its layout state is
+ * made): a display list built at one value holds the offsets of every fragment, those that had none to show among them.
+ * 0 when the document has no layout state; never repeated otherwise. */
+uint64_t embi_layout_scroll_epoch(embi_layout_engine *e, const embi_document *doc);
 
 /* Writes an indented text dump of the fragment tree (box kind, element tag, id, class, rect and
  * text pieces). Used for debugging and by the layout fixtures. */

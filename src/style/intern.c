@@ -11,6 +11,9 @@
 /* ------------------------------------------------------------------ layout */
 
 embi_layout embi_g_layout;
+uint32_t embi_g_prop_at[EMBI_PROP_COUNT];
+static_assert(offsetof(struct embi_style, groups) == EMBI_STYLE_GROUPS_AT, "embi_style_value reads the groups at this offset");
+static_assert(offsetof(struct embi_style_group, vals) == EMBI_STYLE_GROUP_VALS_AT, "embi_style_value reads the values here");
 bool embi_g_layout_built;
 
 static uint32_t group_key_index(const char *name, bool inherited, const char **names,
@@ -66,6 +69,7 @@ void embi_style_engine_init_layout(void)
     for (uint32_t p = 1; p < EMBI_PROP_COUNT; p++) {
         if (embi_g_layout.gid[p] != EMBI_STYLE_NO_GROUP) {
             embi_g_layout.props[embi_g_layout.gid[p]][embi_g_layout.slot[p]] = (uint16_t)p;
+            embi_g_prop_at[p] = ((uint32_t)embi_g_layout.gid[p] + 1u) << 16 | embi_g_layout.slot[p];
         }
     }
     embi_g_layout_built = true;

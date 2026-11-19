@@ -22,9 +22,14 @@
 /* The per-document state of the engine, or nullptr when the document is not attached. */
 embi_docstate *embi_style_ds_find(embi_style_engine *e, embi_document *doc)
 {
+    embi_docstate *last = e->ds_last;
+    if (last != nullptr && last->doc == doc) {
+        return last; /* the painter and the animation layer ask for the same document thousands of times a frame */
+    }
     uint64_t v = 0;
     if (embi_hashmap_get(&e->docs, (uint64_t)(uintptr_t)doc, &v)) {
-        return (embi_docstate *)(uintptr_t)v;
+        e->ds_last = (embi_docstate *)(uintptr_t)v;
+        return e->ds_last;
     }
     return nullptr;
 }
@@ -846,7 +851,8 @@ const embi_style *embi_style_generated(embi_style_engine *e, embi_element *el, e
     }
     embi_docstate *ds = embi_style_ds_find(e, el->base.doc);
     uint64_t v = 0;
-    if (ds != nullptr && embi_hashmap_len(&ds->pseudo) > 0 &&
+    /* only the pseudo-elements some style was ever stored for (ds->pe_seen) can have one */
+    if (ds != nullptr && (ds->pe_seen & (1u << pe)) != 0 && embi_hashmap_len(&ds->pseudo) > 0 &&
         embi_hashmap_get(&ds->pseudo, ((uint64_t)(uintptr_t)el << 4) | pe, &v)) {
         return (const embi_style *)(uintptr_t)v;
     }
@@ -948,6 +954,7 @@ const embi_style *embi_style_get(embi_style_engine *e, embi_element *el, embi_se
     const embi_style *ps = compute_pseudo_chain(e, ds, el, pe, e->hooks.state != nullptr ? &e->hooks : nullptr);
     if (ps != nullptr) {
         embi_hashmap_put(&ds->pseudo, key, (uint64_t)(uintptr_t)ps);
+        ds->pe_seen |= 1u << pe;
     }
     return ps;
 }
@@ -1173,7 +1180,7 @@ static uint16_t stored_prop(const embi_style *s, embi_prop_id prop)
     return (uint16_t)prop;
 }
 
-const embi_value *embi_style_value(const embi_style *s, embi_prop_id prop)
+const embi_value *embi_style_value_slow(const embi_style *s, embi_prop_id prop)
 {
     if (s == nullptr) {
         return nullptr;

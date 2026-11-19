@@ -48,6 +48,13 @@ void embi_damage_free(embi_damage *d);
 void embi_damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
                          uint32_t view_h, bool force_full);
 
+/* As embi_damage_compute, with the rects of the items that changed as they are: not merged, not joined into one bounding box
+ * when there are many or they cover much of the view (full only for planes and filters), and a layer whose content grew or
+ * shrank damages only what came or went in it, not all of it. A damage that covers each of them covers every pixel the lists
+ * differ in; the rects of embi_damage_compute also hold pixels that did not change. */
+void embi_damage_compute_exact(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
+                               uint32_t view_h);
+
 /* Adds to d the bounds of every image item of cur whose URL match accepts (an animated image that changed its frame:
  * the item hash is the same but the pixels are not). d is merged again like a compute's output. Does nothing for a full
  * redraw. */

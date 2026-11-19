@@ -284,9 +284,8 @@ void cv_sync_size(embi_element *el, bool force)
 void embi_impl_canvas_attr_changed(embi_bind_ctx *c, embi_element *el, embi_atom local)
 {
     (void)c;
-    embi_str n = embi_atom_str(local);
-    if (((n.len == 5 && memcmp(n.ptr, "width", 5) == 0) || (n.len == 6 && memcmp(n.ptr, "height", 6) == 0)) &&
-        embi_canvas_find(el) != nullptr) {
+    /* atoms are unique: the names compare as ids (every attribute change of the page comes here) */
+    if ((local == EMBI_ATOM_width || local == EMBI_ATOM_height) && embi_canvas_find(el) != nullptr) {
         cv_sync_size(el, true);
     }
 }

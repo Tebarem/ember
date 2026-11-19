@@ -573,6 +573,31 @@ EMB_TEST(scene_region_and_growth)
             SDL_free(tmp);
         }
     }
+    /* and one frame of more chunks than the smallest buffers hold (a scene of a few hundred items fits in them) */
+    {
+        embi_scene_begin_frame(sc);
+        SDL_GPUCommandBuffer *gcmd = SDL_AcquireGPUCommandBuffer(rg.dev);
+        const embi_dev_rect none = {0, 0, 0, 0};
+        embi_frame *gf = embi_frame_begin_scene(rg.r, rg.w, rg.h, 1.0f, false, none);
+        EMB_REQUIRE(gf != nullptr);
+        for (uint32_t copy = 0; copy < 8; copy++) {
+            for (uint32_t k = 0; k < SCENE_ITEMS; k += CHUNK_ITEMS) {
+                const uint32_t end = k + CHUNK_ITEMS < SCENE_ITEMS ? k + CHUNK_ITEMS : SCENE_ITEMS;
+                const uint64_t key = embi_hash64(0x99000u + copy * 1000u + k);
+                if (!embi_frame_chunk_use(gf, key, 0)) {
+                    embi_frame_chunk_begin(gf);
+                    for (uint32_t i = k; i < end; i++) {
+                        scene_item(&rg, gf, i, RGBA(5 + copy, 2, 3, 255));
+                    }
+                    embi_frame_chunk_end(gf, key, 0, nullptr);
+                }
+            }
+        }
+        embi_frame_end(gf, gcmd, rg.tex, true, RGBA(250, 250, 240, 255));
+        embi_scene_end_frame(sc);
+        SDL_SubmitGPUCommandBuffer(gcmd);
+        SDL_free(srig_read(&rg));
+    }
     g_salt = 0;
     uint32_t draws = 0;
     uint8_t *full = render_scene(&rg, RGBA(230, 20, 20, 255), &draws);

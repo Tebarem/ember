@@ -2140,7 +2140,7 @@ void embi_doc_counts(const embi_doc *d, uint32_t *boxes, uint32_t *frags)
 
 int embi_doc_group_mode(const embi_dl *d, uint32_t begin, uint32_t end)
 {
-    return (int)embi_layer_group_mode(d, begin, end);
+    return embi_paint_group_mode(d, begin, end);
 }
 
 /* ------------------------------------------------------------------ layout dump (debugging) */
@@ -2182,8 +2182,15 @@ void embi_doc_dump_layout(const embi_doc *d)
 /* W6e: whether the element is a <style> or a <link> (a link's rel is checked when the sheets are collected). */
 static bool is_sheet_element(const embi_node *n)
 {
-    return n != nullptr && embi_is_element(n) &&
-           (named(embi_as_element((embi_node *)(uintptr_t)n), "style") || named(embi_as_element((embi_node *)(uintptr_t)n), "link"));
+    if (n == nullptr || !embi_is_element(n)) {
+        return false;
+    }
+    if (n->name == EMBI_ATOM_style || n->name == EMBI_ATOM_link) {
+        return true;
+    }
+    /* the name's text once (the atom table locks for each look-up): every attribute change of the page comes here */
+    const embi_str s = embi_atom_str(n->name);
+    return embi_str_ieq(s, EMBI_STR("style")) || embi_str_ieq(s, EMBI_STR("link"));
 }
 
 /* Marks the sheets stale when the run of siblings a..b (or something below it) holds a <style> or a <link>. */

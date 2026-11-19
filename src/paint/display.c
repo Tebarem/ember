@@ -57,6 +57,7 @@ void embi_dl_reset(embi_dl *d)
     d->xforms.len = 1;
     embi_vec_clear(&d->scrolls);
     d->cur_scroll = 0;
+    d->xf_keep = 0;
     d->scroll_rigid = false;
 }
 

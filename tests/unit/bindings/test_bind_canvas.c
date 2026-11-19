@@ -82,6 +82,11 @@ EMB_TEST(bind_canvas_width_reset_clears_state)
     EMB_CHECK(js_true(e, SETUP "ctx.fillStyle = '#123456'; ctx.lineWidth = 7; ctx.translate(5, 6); cv.width = cv.width;"
                               "ctx.fillStyle === '#000000' && ctx.lineWidth === 1 && ctx.getTransform().e === 0"));
     EMB_CHECK(js_true(e, "ctx.save(); ctx.lineWidth = 3; cv.height = 10; ctx.restore(); ctx.lineWidth === 1"));
+    /* the attributes set by name reset it too, the width and the height alike */
+    EMB_CHECK(js_true(e, "ctx.lineWidth = 4; cv.setAttribute('width', '30'); ctx.lineWidth === 1"));
+    EMB_CHECK(js_true(e, "ctx.lineWidth = 5; cv.setAttribute('height', '12'); ctx.lineWidth === 1 &&"
+                         " ctx.getImageData(0, 0, 30, 12).data.length === 30 * 12 * 4"));
+    EMB_CHECK(js_true(e, "ctx.lineWidth = 6; cv.setAttribute('title', 'x'); ctx.lineWidth === 6"));
     env_free(e);
 }
 

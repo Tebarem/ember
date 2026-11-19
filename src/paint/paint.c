@@ -335,8 +335,8 @@ void embi_pb_radii_mask(const embi_pst *p, const embi_style *s, float w, float h
     for (int i = 0; i < 4; i++) {
         r[i] = 0.0f;
         const embi_value *v = embi_style_value(s, k_radius[i]);
-        if (v == nullptr || (zero & (1u << i)) != 0) {
-            continue;
+        if (v == nullptr || (zero & (1u << i)) != 0 || ((v->kind == EMBI_V_LENGTH || v->kind == EMBI_V_PERCENT) && v->num == 0.0)) {
+            continue; /* (the initial 0 of most boxes) */
         }
         const embi_value *a = v, *b = v;
         if (v->kind == EMBI_V_LIST && v->list.n >= 1) {
@@ -1346,8 +1346,10 @@ static uint64_t node_order_key(const embi_node *n)
  * keys word by word gives that order; an ancestor's key is a prefix of its descendants' keys, so it sorts first.
  * A generated box (pb non-null, its pe set) is keyed as its originating element plus one final pair that sorts before
  * every real child (::before, ::marker) or after every one (::after); the pair carries the pseudo's own order when the
- * originating element is a flex or grid container, where the pseudo is an item. */
-static uint32_t build_key(embi_pst *p, const embi_node *n, const embi_box *pb)
+ * originating element is a flex or grid container, where the pseudo is an item.
+ * With stop non-null, the levels stop below it (the entries of one scope are its descendants: the levels from the root down to it
+ * are the same in every key and decide nothing). *hit says whether the walk met stop. */
+static uint32_t build_key(embi_pst *p, const embi_node *n, const embi_box *pb, const embi_node *stop, bool *hit)
 {
     uint32_t start = p->keys.len;
     if (pb != nullptr && pb->pe != 0) {
@@ -1357,10 +1359,12 @@ static uint32_t build_key(embi_pst *p, const embi_node *n, const embi_box *pb)
         embi_vec_push(&p->keys, after ? UINT64_MAX : 0);
     }
     uint32_t base = p->keys.len;
-    for (const embi_node *q = n; q->parent != nullptr; q = q->parent) {
+    const embi_node *q = n;
+    for (; q->parent != nullptr && q != stop; q = q->parent) {
         embi_vec_push(&p->keys, node_ordered(q->parent) ? node_order_key(q) : 0);
         embi_vec_push(&p->keys, (uint64_t)sib_index(p, q) + 1);
     }
+    *hit = q == stop;
     /* reverse the ancestor pairs; the pseudo pair (if any) stays last, so rotate it after */
     uint32_t len = p->keys.len - base;
     for (uint32_t i = 0, j = len / 2; i + 1 < j; i++, j--) {
@@ -1384,8 +1388,11 @@ static uint32_t build_key(embi_pst *p, const embi_node *n, const embi_box *pb)
 }
 
 /* Gives the n entries of v their keys (pushed on p->keys above its length on entry; the caller truncates them) when
- * every one has an element; otherwise none gets one and the sort keeps the gathered order. */
-static void key_entries(embi_pst *p, embi_pent *v, uint32_t n, bool (*node_of)(const embi_pent *, const embi_node **))
+ * every one has an element; otherwise none gets one and the sort keeps the gathered order. scope: the element of the scope
+ * they were gathered in, or nullptr: the keys are taken below it when every entry is under it (the rows of a long list do not
+ * walk up to the root and index their siblings), from the root otherwise. */
+static void key_entries(embi_pst *p, embi_pent *v, uint32_t n, bool (*node_of)(const embi_pent *, const embi_node **),
+                        const embi_node *scope)
 {
     bool all = true;
     for (uint32_t i = 0; i < n && all; i++) {
@@ -1393,18 +1400,35 @@ static void key_entries(embi_pst *p, embi_pent *v, uint32_t n, bool (*node_of)(c
         all = node_of(&v[i], &nd);
     }
     uint32_t base = p->keys.len;
-    for (uint32_t i = 0; i < n; i++) {
-        const embi_node *nd = nullptr;
-        v[i].klen = 0;
-        v[i].koff = base;
-        if (all && node_of(&v[i], &nd)) {
-            v[i].koff = p->keys.len;
-            v[i].klen = build_key(p, nd, v[i].f->box);
+    for (int pass = scope != nullptr ? 0 : 1; pass < 2; pass++) {
+        const embi_node *stop = pass == 0 ? scope : nullptr;
+        bool under = true;
+        p->keys.len = base;
+        for (uint32_t i = 0; i < n; i++) {
+            const embi_node *nd = nullptr;
+            v[i].klen = 0;
+            v[i].koff = base;
+            if (all && node_of(&v[i], &nd)) {
+                bool hit = false;
+                v[i].koff = p->keys.len;
+                v[i].klen = build_key(p, nd, v[i].f->box, stop, &hit);
+                under = under && (stop == nullptr || hit);
+            }
+        }
+        if (under) {
+            break;
         }
     }
     for (uint32_t i = 0; i < n; i++) {
         v[i].kp = (all && p->keys.data != nullptr) ? p->keys.data + v[i].koff : nullptr;
     }
+}
+
+/* The element of the scope f (the box of a context or a positioned box) its units are keyed below, or nullptr (a generated box
+ * or an anonymous one: the keys go up to the root). */
+static const embi_node *scope_node(const embi_frag *f)
+{
+    return f != nullptr && f->box != nullptr && f->box->el != nullptr && f->box->pe == 0 ? &f->box->el->base : nullptr;
 }
 
 static bool unit_node_of(const embi_pent *e, const embi_node **out)
@@ -1601,7 +1625,7 @@ static void walk_pos(embi_pst *p, const embi_frag *f, float ox, float oy, uint32
     gather_scope(p, f, ox, oy, xf, clip);
     uint32_t end = p->units.len;
     if (end - start > 1) {
-        key_entries(p, p->units.data + start, end - start, unit_node_of);
+        key_entries(p, p->units.data + start, end - start, unit_node_of, scope_node(f));
         qsort(p->units.data + start, end - start, sizeof(embi_pent), cmp_unit);
     }
     for (uint32_t i = start; i < end; i++) {
@@ -2236,7 +2260,7 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
     size_t end = p->pend.len;
     uint32_t kmark = p->keys.len;
     if (end > mark + 1) {
-        key_entries(p, &p->pend.data[mark], (uint32_t)(end - mark), unit_node_of);
+        key_entries(p, &p->pend.data[mark], (uint32_t)(end - mark), unit_node_of, scope_node(f));
         qsort(&p->pend.data[mark], end - mark, sizeof(embi_pent), cmp_pent);
     }
     /* Step 2: negative z-index. The entries are copied out before recursing, since the list may grow. */
@@ -2623,6 +2647,151 @@ void embi_paint_reenter(embi_pst *p, const embi_frag *f, float kx, float ky, uin
         return;
     }
     paint_ctx(p, f, kx, ky, xf_parent, clip_parent, parent_ctx);
+}
+
+void embi_paint_reenter_unit(embi_pst *p, const embi_frag *f, float kx, float ky, uint32_t xf, uint32_t clip)
+{
+    p->d->cur_scroll = embi_pb_xform_scroll(p->d, xf);
+    embi_pent u;
+    memset(&u, 0, sizeof u);
+    u.f = f;
+    u.ox = kx;
+    u.oy = ky;
+    u.xform = xf;
+    u.clip = clip;
+    paint_unit(p, u);
+}
+
+static bool node_within(const embi_node *n, const embi_node *top)
+{
+    for (; n != nullptr; n = n->parent) {
+        if (n == top) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool frag_within(const embi_frag *k, const embi_frag *top)
+{
+    for (; k != nullptr; k = k->parent) {
+        if (k == top) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool embi_paint_restack_flat(const embi_frag *f)
+{
+    if (f == nullptr || f->kind != EMBI_FK_BOX || f->box == nullptr || f->box->style == nullptr || f->inl != 0 || f->cut != 0 ||
+        f->parent == nullptr || (f->box->flags & EMBI_BF_ABSPOS) != 0 || embi_frag_z_index(f) != 0 ||
+        embi_pb_kw(f->box->style, EMBI_PROP_position) != EMBI_KW_relative) {
+        return false;
+    }
+    /* the subtree in tree order, down to the stacking contexts it holds (what they nest is theirs) */
+    const embi_frag *k = embi_frag_first(f);
+    while (k != nullptr) {
+        bool down = true;
+        if (k->kind == EMBI_FK_BOX && k->box != nullptr) {
+            if ((k->flags & EMBI_FF_STACKING) != 0) {
+                if (embi_frag_z_index(k) != 0) {
+                    return false; /* it paints from the lists of the nearest context: f's or the one around f */
+                }
+                down = false;
+            }
+            if (k->box->style != nullptr && embi_pb_kw(k->box->style, EMBI_PROP_position) == EMBI_KW_fixed) {
+                return false;
+            }
+        }
+        const embi_frag *c = down && k->kind != EMBI_FK_TEXT ? embi_frag_first(k) : nullptr;
+        if (c != nullptr) {
+            k = c;
+            continue;
+        }
+        while (k != f && k->next == nullptr) {
+            k = k->parent;
+        }
+        k = k == f ? nullptr : k->next;
+    }
+    const embi_element *S = f->box->el;
+    if (S == nullptr) {
+        return false;
+    }
+    /* every fragment of the subtree (the contexts it nests too: the run of f paints them) paints for S or an element inside it:
+     * the marker of a list item around f, painted in f's first line, is the item's */
+    k = embi_frag_first(f);
+    while (k != nullptr) {
+        const embi_element *el = k->box != nullptr ? embi_pb_frag_element(k) : nullptr;
+        if (el != nullptr && !node_within(&el->base, &S->base)) {
+            return false;
+        }
+        const embi_frag *c = k->kind != EMBI_FK_TEXT ? embi_frag_first(k) : nullptr;
+        if (c != nullptr) {
+            k = c;
+            continue;
+        }
+        while (k != f && k->next == nullptr) {
+            k = k->parent;
+        }
+        k = k == f ? nullptr : k->next;
+    }
+    /* every box generated for S and inside it (pseudo-elements, markers and anonymous boxes too) that has a fragment has it in
+     * f's subtree: a box laid out outside f (a fixed box, whose fragment hangs off the root or its containing block) is not
+     * painted with f's run */
+    const embi_box *top = f->box;
+    const embi_box *b = embi_box_first(top);
+    while (b != nullptr) {
+        if (!embi_box_is_text(b) && b->frag != nullptr && !frag_within(b->frag, f)) {
+            return false;
+        }
+        const embi_box *c = embi_box_first(b);
+        if (c != nullptr) {
+            b = c;
+            continue;
+        }
+        while (b != top && b->next == nullptr) {
+            b = b->parent;
+        }
+        b = b == top ? nullptr : b->next;
+    }
+    /* the same by the DOM, for an element whose box is not in that box tree */
+    const embi_node *n = S->base.first_child;
+    while (n != nullptr) {
+        if (n->type == EMBI_NODE_ELEMENT) {
+            const embi_box *eb = (const embi_box *)((const embi_element *)n)->box;
+            if (eb != nullptr && !embi_box_is_text(eb) && eb->frag != nullptr && !frag_within(eb->frag, f)) {
+                return false;
+            }
+        }
+        if (n->first_child != nullptr) {
+            n = n->first_child;
+            continue;
+        }
+        while (n != &S->base && n->next == nullptr) {
+            n = n->parent;
+        }
+        n = n == &S->base ? nullptr : n->next;
+    }
+    return true;
+}
+
+bool embi_paint_ctx_grouped(const embi_pst *p, const embi_frag *f)
+{
+    const embi_style *s = fstyle(f);
+    const bool root_ctx = f == p->root && p->html != nullptr;
+    const embi_style *es = root_ctx ? fstyle(p->html) : s;
+    float alpha = root_ctx ? embi_pb_opacity(s) * embi_pb_opacity(es) : frag_alpha(p, f, s);
+    if (alpha < 1.0f || es == nullptr || embi_style_opacity_anim(es)) {
+        return true;
+    }
+    const embi_value *fv = embi_style_value(es, EMBI_PROP_filter);
+    if (fv != nullptr && fv->kind == EMBI_V_FILTERS && fv->filters.n > 0) {
+        return true;
+    }
+    embi_pcomp cc;
+    embi_pb_comp_scan(es, &cc);
+    return embi_pb_comp_group(&cc) || cc.backdrop_root || p->bg_deferred;
 }
 
 void embi_pb_paint_foreign(embi_pst *p, const embi_element *fo, uint32_t xf, uint32_t clip)

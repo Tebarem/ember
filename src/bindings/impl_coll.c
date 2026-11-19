@@ -3,8 +3,10 @@
  * DOMRectList. These are views: wrappers whose record names an owner (the element or the root of
  * the collection), so they keep the owner alive and go stale with it.
  *
- * Live collections cache their node list and refresh it when the context's mutation epoch moves.
- * The cached pointers are only read after a refresh, so a node that was freed by a mutation is
+ * Live collections cache their node list and refresh it when the context's mutation epoch moves (the
+ * tree epoch for the kinds whose members depend on the tree and the element names alone: an attribute
+ * change, such as a class list toggled on every child, leaves them as they are). The cached pointers
+ * are only read after a refresh, so a node that was freed by a mutation (a child list change) is
  * never touched.
  */
 #include "bindings/impl.h"
@@ -239,16 +241,24 @@ static bool is_ascii_ws(char ch)
     return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\f' || ch == '\r';
 }
 
+/* Whether the members of a collection of this kind depend on attributes (the others change only with the
+ * child lists: the names of elements do not change). */
+static bool reads_attrs(uint32_t kind)
+{
+    return kind == EMBI_COLL_CLASS || kind == EMBI_COLL_LINKS || kind == EMBI_COLL_ANCHORS;
+}
+
 /* Refreshes the cached items. Returns the (possibly moved) block. */
 static coll *coll_refresh(embi_bind_ctx *c, embi_bind_obj *bo)
 {
     coll *cl = bo->owned;
-    if (cl->epoch == c->mut_epoch) {
+    const uint32_t epoch = reads_attrs(cl->kind) ? c->mut_epoch : c->tree_epoch;
+    if (cl->epoch == epoch) {
         return cl;
     }
     embi_node *root = embi_bind_owner_node(bo);
     cl->n = 0;
-    cl->epoch = c->mut_epoch;
+    cl->epoch = epoch;
     if (!root) {
         return cl;
     }

@@ -803,6 +803,7 @@ static void obs_children(void *ctx, embi_node *parent, embi_node *fa, embi_node 
     (void)lr;
     embi_bind_ctx *c = ctx;
     c->mut_epoch++;
+    c->tree_epoch++;
     if (c->active && fr && !(c->active->flags & EMBI_NF_CONNECTED)) {
         c->active = nullptr;
     }

@@ -513,4 +513,30 @@ EMB_TEST(a_content_handler_attribute_of_a_css_event_is_noted)
     embi_document_free(d);
 }
 
+/* Class lists around the 16 classes kept on the stack while parsing: every class is there, in order, duplicates included. */
+EMB_TEST(attr_class_lists_of_many_classes)
+{
+    embi_document *d = embi_document_new(true);
+    embi_element *el = make(d, S("div"));
+    static const uint32_t counts[] = {1, 15, 16, 17, 33, 40};
+    for (uint32_t k = 0; k < sizeof counts / sizeof counts[0]; k++) {
+        char buf[512];
+        int len = 0;
+        for (uint32_t i = 0; i < counts[k]; i++) {
+            len += SDL_snprintf(buf + len, sizeof buf - (size_t)len, "%sc%u", i ? (i % 3 ? " " : "	 ") : "", i % 37);
+        }
+        EMB_REQUIRE(embi_el_set_attribute(el, S("class"), v8(d, buf)) == EMBI_DOM_OK);
+        uint32_t n = 0;
+        const embi_atom *list = embi_el_classes(el, &n);
+        EMB_CHECK_EQ_INT(n, counts[k]);
+        EMB_REQUIRE(list != nullptr);
+        for (uint32_t i = 0; i < n; i++) {
+            char want[8];
+            const int wl = SDL_snprintf(want, sizeof want, "c%u", i % 37);
+            EMB_CHECK(list[i] == embi_atom_intern(want, (uint32_t)wl));
+        }
+    }
+    embi_document_free(d);
+}
+
 EMB_TEST_MAIN()
