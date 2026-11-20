@@ -2,7 +2,10 @@
  * Partial redraw equals a full redraw (W4d): the damage rects of damage.c, rendered as region
  * frames over the previous frame's pixels (W4b's embi_frame_begin_region with clear), give the same pixels as a full frame
  * of the new list. Cases: one box changes, one text changes between equal-width glyphs, a scroll of a clipped container,
- * several separate changes, and an unchanged frame that records no GPU work.
+ * several separate changes, fills that move or change size (rounded, under a rounded clip, scaled, with a clip that moves,
+ * by fractions of a px in spaces scaled up and down), overlapping fills that move and swap,
+ * a border that changes color (its ring), many changes merged into a short list, and an unchanged frame that records no
+ * GPU work.
  *
  * The lists are built here item by item, not from a page: the paint headers (layout, CSS) and the renderer header define
  * clashing names, so this translation unit includes the display list types (paint/dl.h) and the damage functions only.
@@ -97,21 +100,29 @@ static void submit_and_wait(rctx *c, SDL_GPUCommandBuffer *cmd)
     }
 }
 
+/* The frame's transform for transform xi of the list (0 is the identity). */
+static uint32_t replay_xform(embi_frame *f, const embi_dl *d, uint32_t xi)
+{
+    return xi > 0 && xi < d->xforms.len ? embi_frame_xform(f, d->xforms.data[xi].m) : 0;
+}
+
 /* Replays the list into the frame: the clip chain (parents first, as the list stores it), then the items this test
- * builds (solid fills and text). Other kinds draw nothing here. */
+ * builds (solid fills, solid borders and text), each in its transform. Other kinds draw nothing here. */
 static void replay(embi_frame *f, const embi_dl *d, embi_text *t)
 {
     uint32_t *cm = SDL_calloc(d->clips.len + 1, sizeof *cm);
     EMB_REQUIRE(cm != nullptr);
     for (uint32_t c = 1; c < d->clips.len; c++) {
         const embi_dclip *k = &d->clips.data[c];
-        cm[c] = embi_frame_clip(f, k->rect, k->radii, 0, k->parent < c ? cm[k->parent] : 0);
+        cm[c] = embi_frame_clip(f, k->rect, k->radii, replay_xform(f, d, k->xform), k->parent < c ? cm[k->parent] : 0);
     }
     for (uint32_t i = 0; i < d->items.len; i++) {
         const embi_ditem *it = &d->items.data[i];
         uint32_t cl = it->clip < d->clips.len ? cm[it->clip] : 0;
         if (it->kind == EMBI_DI_FILL) {
-            embi_frame_fill(f, it->rect, it->radii, it->colors[0], 0, cl);
+            embi_frame_fill(f, it->rect, it->radii, it->colors[0], replay_xform(f, d, it->xform), cl);
+        } else if (it->kind == EMBI_DI_BORDER) {
+            embi_frame_border(f, it->rect, it->radii, it->widths, it->colors, replay_xform(f, d, it->xform), cl);
         } else if (it->kind == EMBI_DI_TEXT) {
             const embi_lay_shaped *run = (const embi_lay_shaped *)d->runs.data[it->aux];
             embi_tshim_draw(t, f, run, it->f[0], it->f[1], it->colors[0], 0, cl);
@@ -443,6 +454,208 @@ EMB_TEST(separate_changes_partial_redraw_equals_full_redraw)
     SDL_free(partial);
     SDL_free(full);
     embi_damage_free(&dm);
+    list_free(&a);
+    list_free(&b);
+    rctx_close(&c);
+}
+
+/* Damages a to b, draws b over a's pixels in the damage only, and checks that equals a full frame of b. The damage must not
+ * be a full redraw; its area is returned. */
+static uint64_t partial_equals_full(rctx *c, const embi_dl *a, const embi_dl *b, uint32_t *nrects)
+{
+    embi_damage dm;
+    embi_damage_init(&dm);
+    embi_damage_compute(&dm, a, b, 1.0f, TW, TH, false);
+    EMB_CHECK(dm.any && !dm.full);
+    draw_full(c, a);
+    draw_damage(c, b, &dm);
+    uint8_t *partial = readback(c);
+    draw_full(c, b);
+    uint8_t *full = readback(c);
+    check_same(partial, full);
+    SDL_free(partial);
+    SDL_free(full);
+    const uint64_t area = dm.area;
+    *nrects = dm.rects.len;
+    embi_damage_free(&dm);
+    return area;
+}
+
+static void list_rfill(embi_dl *d, float x, float y, float w, float h, float rad, uint32_t rgba, uint32_t xform, uint32_t clip)
+{
+    list_fill(d, x, y, w, h, rgba, clip);
+    embi_ditem *it = &d->items.data[d->items.len - 1];
+    for (int k = 0; k < 4; k++) {
+        it->radii[k] = rad;
+    }
+    it->xform = xform;
+}
+
+static uint32_t list_xform(embi_dl *d, float sx, float sy, float tx, float ty)
+{
+    embi_dxform x = {{sx, 0, 0, sy, tx, ty}, 0};
+    embi_vec_push(&d->xforms, x);
+    return d->xforms.len - 1;
+}
+
+/* Fills that keep their color and corners but move or change size (a splitter drag) damage strips along the edges that
+ * moved, not both boxes: rounded ones, one under a rounded clip, one in a scaled space with fractional edges. */
+EMB_TEST(moved_and_resized_fills_partial_redraw_equals_full_redraw)
+{
+    rctx c;
+    if (!rctx_open(&c)) {
+        return;
+    }
+    embi_dl a, b;
+    list_init(&a);
+    list_init(&b);
+    list_fill(&a, 0, 0, TW, TH, PH_WHITE, 0);
+    list_fill(&b, 0, 0, TW, TH, PH_WHITE, 0);
+    /* a rounded panel moved by (3, 2) */
+    list_rfill(&a, 10, 10, 70, 50, 8, PH_RED, 0, 0);
+    list_rfill(&b, 13, 12, 70, 50, 8, PH_RED, 0, 0);
+    /* a square fill that grows to the right under a rounded clip that cuts it */
+    uint32_t ka = list_clip(&a, 90, 10, 100, 60), kb = list_clip(&b, 90, 10, 100, 60);
+    for (int k = 0; k < 4; k++) {
+        a.clips.data[ka].radii[k] = 14;
+        b.clips.data[kb].radii[k] = 14;
+    }
+    list_fill(&a, 85, 5, 60, 70, PH_BLUE, ka);
+    list_fill(&b, 85, 5, 110, 70, PH_BLUE, kb);
+    /* a fill in a scaled space whose edges move by a fraction of a px */
+    uint32_t xa = list_xform(&a, 1.5f, 1.25f, 0.3f, 0.6f), xb = list_xform(&b, 1.5f, 1.25f, 0.3f, 0.6f);
+    list_rfill(&a, 10, 70, 40, 30, 3, PH_GREEN, xa, 0);
+    list_rfill(&b, 10.7f, 70, 41.3f, 30.4f, 3, PH_GREEN, xb, 0);
+    /* a fill whose clip moves while the fill stays */
+    uint32_t qa = list_clip(&a, 110, 100, 60, 60), qb = list_clip(&b, 104, 100, 66, 57);
+    list_fill(&a, 100, 95, 80, 80, PH_BLACK, qa);
+    list_fill(&b, 100, 95, 80, 80, PH_BLACK, qb);
+    uint32_t n = 0;
+    const uint64_t area = partial_equals_full(&c, &a, &b, &n);
+    /* far less than the boxes the fills cover (about 3500 + 6600 + 4300 + 3600 px) */
+    EMB_CHECK(area > 0 && area < 9000);
+    EMB_CHECK(n >= 1 && n <= 16);
+    list_free(&a);
+    list_free(&b);
+    rctx_close(&c);
+}
+
+/* A border whose color changes damages its ring, not its box; the middle is drawn by what is under it. */
+EMB_TEST(border_change_damages_its_ring_partial_redraw_equals_full_redraw)
+{
+    rctx c;
+    if (!rctx_open(&c)) {
+        return;
+    }
+    embi_dl a, b;
+    list_init(&a);
+    list_init(&b);
+    embi_dl *ls[2] = {&a, &b};
+    for (int i = 0; i < 2; i++) {
+        list_fill(ls[i], 0, 0, TW, TH, PH_WHITE, 0);
+        list_fill(ls[i], 30, 30, 140, 140, PH_GREEN, 0);
+        embi_ditem it;
+        memset(&it, 0, sizeof it);
+        it.kind = EMBI_DI_BORDER;
+        it.rect[0] = 20;
+        it.rect[1] = 20;
+        it.rect[2] = 160;
+        it.rect[3] = 160;
+        for (int k = 0; k < 4; k++) {
+            it.widths[k] = (float)(3 + k);
+            it.radii[k] = 12;
+            it.colors[k] = i == 0 ? PH_RED : PH_BLUE;
+            it.styles[k] = EMBI_DS_SOLID;
+        }
+        embi_vec_push(&ls[i]->items, it);
+    }
+    uint32_t n = 0;
+    const uint64_t area = partial_equals_full(&c, &a, &b, &n);
+    EMB_CHECK(n == 4);
+    EMB_CHECK(area > 0 && area < 162 * 162 / 2); /* the ring, not the box */
+    list_free(&a);
+    list_free(&b);
+    rctx_close(&c);
+}
+
+/* Many small changes over the view: the damage is a list of at most 16 rects, and it covers what changed. */
+EMB_TEST(many_changes_merge_to_a_short_list_partial_redraw_equals_full_redraw)
+{
+    rctx c;
+    if (!rctx_open(&c)) {
+        return;
+    }
+    embi_dl a, b;
+    list_init(&a);
+    list_init(&b);
+    list_fill(&a, 0, 0, TW, TH, PH_WHITE, 0);
+    list_fill(&b, 0, 0, TW, TH, PH_WHITE, 0);
+    static const uint32_t cols[3] = {PH_RED, PH_BLUE, PH_BLACK};
+    for (uint32_t i = 0; i < 60; i++) {
+        const float x = 4.0f + (float)(i % 10) * 19.0f, y = 4.0f + (float)(i / 10) * 32.0f;
+        list_rfill(&a, x, y, 12, 10, 2, cols[i % 3], 0, 0);
+        if (i % 4 == 0) {
+            list_rfill(&b, x + 2, y, 12, 10, 2, cols[i % 3], 0, 0); /* moved */
+        } else if (i % 4 == 1) {
+            list_rfill(&b, x, y, 12, 10, 2, PH_GREEN, 0, 0); /* recolored */
+        } else {
+            list_rfill(&b, x, y, 12, 10, 2, cols[i % 3], 0, 0);
+        }
+    }
+    uint32_t n = 0;
+    (void)partial_equals_full(&c, &a, &b, &n);
+    EMB_CHECK(n >= 1 && n <= 16);
+    list_free(&a);
+    list_free(&b);
+    rctx_close(&c);
+}
+
+/* Fills that move by fractions of a px, in spaces scaled up and down: the antialiased fringe of each edge, before and after,
+ * lies inside the damage. */
+EMB_TEST(fractional_moves_in_scaled_spaces_partial_redraw_equals_full_redraw)
+{
+    rctx c;
+    if (!rctx_open(&c)) {
+        return;
+    }
+    embi_dl a, b;
+    list_init(&a);
+    list_init(&b);
+    list_fill(&a, 0, 0, TW, TH, PH_WHITE, 0);
+    list_fill(&b, 0, 0, TW, TH, PH_WHITE, 0);
+    list_rfill(&a, 10.3f, 10.6f, 50.2f, 30.1f, 0, PH_RED, 0, 0);
+    list_rfill(&b, 11.05f, 10.15f, 49.9f, 30.95f, 0, PH_RED, 0, 0);
+    const uint32_t ua = list_xform(&a, 4.0f, 4.0f, 0.37f, 0.81f), ub = list_xform(&b, 4.0f, 4.0f, 0.37f, 0.81f);
+    list_rfill(&a, 20.1f, 15.2f, 10.3f, 8.15f, 1.5f, PH_BLUE, ua, 0);
+    list_rfill(&b, 20.33f, 15.05f, 10.6f, 8.3f, 1.5f, PH_BLUE, ub, 0);
+    const uint32_t da = list_xform(&a, 0.5f, 0.5f, 0.2f, 0.3f), db = list_xform(&b, 0.5f, 0.5f, 0.2f, 0.3f);
+    list_rfill(&a, 20.5f, 300.25f, 150.5f, 60.75f, 9, PH_BLACK, da, 0);
+    list_rfill(&b, 21.7f, 299.4f, 151.1f, 61.2f, 9, PH_BLACK, db, 0);
+    uint32_t n = 0;
+    (void)partial_equals_full(&c, &a, &b, &n);
+    list_free(&a);
+    list_free(&b);
+    rctx_close(&c);
+}
+
+/* Two overlapping fills that move and change their order: the overlap changes color, and is damaged. */
+EMB_TEST(fills_that_move_and_swap_partial_redraw_equals_full_redraw)
+{
+    rctx c;
+    if (!rctx_open(&c)) {
+        return;
+    }
+    embi_dl a, b;
+    list_init(&a);
+    list_init(&b);
+    list_fill(&a, 0, 0, TW, TH, PH_WHITE, 0);
+    list_fill(&b, 0, 0, TW, TH, PH_WHITE, 0);
+    list_rfill(&a, 20, 20, 80, 80, 4, PH_RED, 0, 0);
+    list_rfill(&a, 60, 60, 80, 80, 4, PH_BLUE, 0, 0);
+    list_rfill(&b, 62, 60, 80, 80, 4, PH_BLUE, 0, 0);
+    list_rfill(&b, 22, 20, 80, 80, 4, PH_RED, 0, 0);
+    uint32_t n = 0;
+    (void)partial_equals_full(&c, &a, &b, &n);
     list_free(&a);
     list_free(&b);
     rctx_close(&c);

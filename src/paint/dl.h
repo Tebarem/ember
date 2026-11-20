@@ -357,6 +357,11 @@ uint32_t embi_dl_share_path(embi_dl *d, uint32_t pi);
 void embi_dl_take_paths(embi_dl *dst, const embi_dl *src);
 /* Drops the entries of the table from n on (their references). */
 void embi_dl_trim_paths(embi_dl *d, uint32_t n);
+/* A reference to a path held outside a list (the SVG item cache keeps the paths of what it keeps): taken and dropped. */
+void embi_dpath_retain(const embi_dpath *p);
+void embi_dpath_release(embi_dpath *p);
+/* Adds to the table a reference to the path p holds (one more reference) and returns its index. */
+uint32_t embi_dl_add_path_ref(embi_dl *d, const embi_dpath *p);
 
 void embi_dl_init(embi_dl *d);
 /* Empties the list and keeps its arrays. */

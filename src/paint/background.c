@@ -1771,7 +1771,7 @@ void embi_pb_replaced(embi_pst *p, const embi_frag *f, const embi_box *b, const 
         embi_svg_env env;
         embi_pb_svg_env(p, &env);
         const uint32_t items0 = p->d->items.len, fx0 = p->d->fx_items;
-        embi_svg_paint(&env, p->d, b->el, cb, xf, clip);
+        embi_svg_paint_cached(p->svgc, &env, p->d, b->el, cb, xf, clip);
         if (p->d->fx_items != fx0) {
             /* R4e: a blend group inside the svg counts for the isolation of the stacking context that holds it (composite.c) */
             for (uint32_t i = items0; i < p->d->items.len; i++) {

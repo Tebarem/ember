@@ -121,6 +121,21 @@ static inline void embi_svg_paint_image(const embi_svg_env *env, embi_dl *dl, co
     (void)xform;
     (void)clip;
 }
+typedef struct embi_svg_icache embi_svg_icache;
+static inline void embi_svg_paint_cached(embi_svg_icache *c, const embi_svg_env *env, embi_dl *dl, const embi_element *svg,
+                                         const float box[4], uint32_t xform, uint32_t clip)
+{
+    (void)c;
+    embi_svg_paint(env, dl, svg, box, xform, clip);
+}
+static inline embi_svg_icache *embi_svg_icache_create(void)
+{
+    return nullptr;
+}
+static inline void embi_svg_icache_free(embi_svg_icache *c)
+{
+    (void)c;
+}
 #else
 /* ------------------------------------------------------------------ painting */
 
@@ -128,6 +143,27 @@ static inline void embi_svg_paint_image(const embi_svg_env *env, embi_dl *dl, co
  * the display list transform index xform maps to the page, and clip is the list clip to start from. */
 void embi_svg_paint(const embi_svg_env *env, embi_dl *dl, const embi_element *svg, const float box[4], uint32_t xform,
                     uint32_t clip);
+
+/* The items of inline svg subtrees kept by content (icache.c): embi_svg_paint_cached paints like embi_svg_paint, and a
+ * subtree whose nodes, element styles, box size and environment equal those of one painted before gets the items that
+ * one made, with the table entries they name, appended as the walk would have made them: the matrices are made again from
+ * the matrix and clip this call places the subtree with, so the same subtree moved, scrolled or clipped is a hit. A subtree
+ * whose painting reads anything else (a reference into the document, text, images, foreignObject, effects) is walked every
+ * time. A subtree is kept on its second miss, and the entries stay within a byte budget (the least recently used go). The
+ * cache retains the styles of what it keeps (released by embi_svg_icache_clear and embi_svg_icache_free, which must come
+ * before the style engine goes) and holds a reference to the paths. */
+typedef struct embi_svg_icache embi_svg_icache;
+typedef struct embi_svg_icache_stats {
+    uint64_t hits, misses, stores, uncached;
+    uint32_t entries;
+    size_t bytes; /* what the entries hold (kept under a budget) */
+} embi_svg_icache_stats;
+embi_svg_icache *embi_svg_icache_create(void);
+void embi_svg_icache_free(embi_svg_icache *c);
+void embi_svg_icache_clear(embi_svg_icache *c);
+void embi_svg_icache_get_stats(const embi_svg_icache *c, embi_svg_icache_stats *out);
+void embi_svg_paint_cached(embi_svg_icache *c, const embi_svg_env *env, embi_dl *dl, const embi_element *svg, const float box[4],
+                           uint32_t xform, uint32_t clip);
 
 /* R4e: a CSS mask-image or clip-path of an html box (or of any box with a layout box) that names an SVG mask or clipPath
  * of the document (url(#id)). Appends to dl the items of the referenced element for the box with border box bbox (x, y, w,

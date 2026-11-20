@@ -13,16 +13,21 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Rects beyond this count are replaced by their bounding box before merging (the merge is quadratic). */
-#define DAMAGE_RECTS_MAX 64u
+/* Rects beyond this count are replaced by their bounding box before merging. */
+#define DAMAGE_RECTS_MAX 1024u
+/* The rects a merged damage keeps at most (the draw replays the list once per rect). */
+#define DAMAGE_RECTS_OUT 16u
 
 typedef EMBI_VEC(uint32_t) u32vec;
+typedef embi_hashvec u64vec;
+typedef EMBI_VEC(int32_t) i32vec;
 
 /* The items of a list grouped by stacking context: group g holds order[start[g] .. start[g + 1]), in item order.
  * Group ctxs.len is the items no context covers (only possible for an empty context table). */
 typedef struct dgroups {
     u32vec order;
     u32vec start;
+    u32vec owner, fill; /* scratch */
     uint32_t groups;
 } dgroups;
 
@@ -40,40 +45,39 @@ static void dgroups_build(dgroups *g, const embi_dl *d)
     uint32_t n = d->items.len;
     uint32_t nc = d->ctxs.len;
     g->groups = nc + 1;
-    u32vec owner = {nullptr, 0, 0};
-    u32_fill(&owner, n, nc);
+    u32vec *owner = &g->owner;
+    u32_fill(owner, n, nc);
     /* Contexts are created parent first, so a nested context overwrites its parent's items. */
     for (uint32_t k = 0; k < nc; k++) {
         const embi_dctx *c = &d->ctxs.data[k];
         uint32_t end = c->end < n ? c->end : n;
         for (uint32_t i = c->first; i < end; i++) {
-            owner.data[i] = k;
+            owner->data[i] = k;
         }
     }
     u32_fill(&g->start, g->groups + 1, 0);
     for (uint32_t i = 0; i < n; i++) {
-        g->start.data[owner.data[i] + 1]++;
+        g->start.data[owner->data[i] + 1]++;
     }
     for (uint32_t k = 0; k < g->groups; k++) {
         g->start.data[k + 1] += g->start.data[k];
     }
-    u32vec fill = {nullptr, 0, 0};
-    u32_fill(&fill, g->groups, 0);
+    u32_fill(&g->fill, g->groups, 0);
     for (uint32_t k = 0; k < g->groups; k++) {
-        fill.data[k] = g->start.data[k];
+        g->fill.data[k] = g->start.data[k];
     }
     u32_fill(&g->order, n, 0);
     for (uint32_t i = 0; i < n; i++) {
-        g->order.data[fill.data[owner.data[i]]++] = i;
+        g->order.data[g->fill.data[owner->data[i]]++] = i;
     }
-    embi_vec_free(&owner);
-    embi_vec_free(&fill);
 }
 
 static void dgroups_free(dgroups *g)
 {
     embi_vec_free(&g->order);
     embi_vec_free(&g->start);
+    embi_vec_free(&g->owner);
+    embi_vec_free(&g->fill);
     g->groups = 0;
 }
 
@@ -89,6 +93,331 @@ static void dgroup_seg(const dgroups *g, uint32_t k, const uint32_t **seg, uint3
     /* No pointer arithmetic on an empty order (its data may be null, which UBSan reports even for an offset of 0). */
     *seg = *n > 0 ? g->order.data + g->start.data[k] : nullptr;
 }
+
+/* ------------------------------------------------------------------ the tables of one list */
+
+/* What a compute knows of the transform and clip tables of one list, made as they are asked for: the hash of a transform's
+ * matrix, and per clip the hash of its own rect, radii and matrix, its own box, and the box of its chain (each clip's rect
+ * mapped by its matrix, intersected out to the root). */
+typedef struct dclip {
+    uint64_t sh;  /* the hash of its rect, radii and matrix */
+    float ob[4];  /* its rect mapped by its matrix (x0, y0, x1, y1, canvas px) */
+    float cb[4];  /* the box of its chain */
+    uint8_t st;   /* 0 not made, 1 made, 2 made and the chain leaves nothing */
+    bool trans;   /* its matrix only translates and its radii are numbers (clip_cuts can tell that it leaves a box whole) */
+    bool plain;   /* it and every clip out from it is an axis-aligned rect with square corners: the chain is its box */
+} dclip;
+
+typedef struct dtab {
+    const embi_dl *d;
+    float fringe;           /* one device px, in canvas px */
+    u64vec xh;              /* per transform: its hash, 0 until made */
+    EMBI_VEC(dclip) cl;     /* per clip */
+} dtab;
+
+static const float k_identity[6] = {1, 0, 0, 1, 0, 0};
+
+static const float *xform_m(const embi_dl *d, uint32_t xi)
+{
+    return xi < d->xforms.len ? d->xforms.data[xi].m : k_identity;
+}
+
+/* The axis-aligned box of the rect x0, y0, x1, y1 mapped by the transform m (CSS order a b c d e f). */
+static void map_bbox(const float m[6], const float r[4], float out[4])
+{
+    if (m[1] == 0.0f && m[2] == 0.0f) {
+        const float x0 = m[0] * r[0] + m[4], x1 = m[0] * r[2] + m[4];
+        const float y0 = m[3] * r[1] + m[5], y1 = m[3] * r[3] + m[5];
+        out[0] = fminf(x0, x1);
+        out[2] = fmaxf(x0, x1);
+        out[1] = fminf(y0, y1);
+        out[3] = fmaxf(y0, y1);
+        return;
+    }
+    float xs[4], ys[4];
+    xs[0] = m[0] * r[0] + m[2] * r[1] + m[4];
+    ys[0] = m[1] * r[0] + m[3] * r[1] + m[5];
+    xs[1] = m[0] * r[2] + m[2] * r[1] + m[4];
+    ys[1] = m[1] * r[2] + m[3] * r[1] + m[5];
+    xs[2] = m[0] * r[0] + m[2] * r[3] + m[4];
+    ys[2] = m[1] * r[0] + m[3] * r[3] + m[5];
+    xs[3] = m[0] * r[2] + m[2] * r[3] + m[4];
+    ys[3] = m[1] * r[2] + m[3] * r[3] + m[5];
+    out[0] = out[2] = xs[0];
+    out[1] = out[3] = ys[0];
+    for (int i = 1; i < 4; i++) {
+        out[0] = fminf(out[0], xs[i]);
+        out[1] = fminf(out[1], ys[i]);
+        out[2] = fmaxf(out[2], xs[i]);
+        out[3] = fmaxf(out[3], ys[i]);
+    }
+}
+
+static void dtab_begin(dtab *t, const embi_dl *d, float scale)
+{
+    t->d = d;
+    t->fringe = 1.0f / (scale > 0.0f ? scale : 1.0f);
+    const uint32_t nx = d->xforms.len, nc = d->clips.len;
+    embi_vec_reserve(&t->xh, nx);
+    if (nx > 0) {
+        memset(t->xh.data, 0, (size_t)nx * sizeof *t->xh.data);
+    }
+    t->xh.len = nx;
+    embi_vec_reserve(&t->cl, nc);
+    for (uint32_t k = 0; k < nc; k++) {
+        t->cl.data[k].st = 0;
+    }
+    t->cl.len = nc;
+}
+
+static void dtab_free(dtab *t)
+{
+    embi_vec_free(&t->xh);
+    embi_vec_free(&t->cl);
+}
+
+static uint64_t xform_hash(dtab *t, uint32_t xi)
+{
+    if (xi >= t->xh.len) {
+        return embi_hash_bytes(k_identity, sizeof k_identity, 0x7A11) | 1u; /* none: the identity */
+    }
+    if (t->xh.data[xi] == 0) {
+        t->xh.data[xi] = embi_hash_bytes(t->d->xforms.data[xi].m, sizeof t->d->xforms.data[xi].m, 0x7A11) | 1u;
+    }
+    return t->xh.data[xi];
+}
+
+/* Makes what the compute knows of clip c, and of the clips out from it that are not made yet. */
+static void clip_make(dtab *t, uint32_t c)
+{
+    const embi_dl *d = t->d;
+    uint32_t chain[64], n = 0;
+    while (c != 0 && c < d->clips.len && t->cl.data[c].st == 0 && n < 64) {
+        chain[n++] = c;
+        c = d->clips.data[c].parent;
+    }
+    if (n == 64 && c != 0 && c < d->clips.len && t->cl.data[c].st == 0) {
+        clip_make(t, c); /* a chain deeper than the stack: the outer part first */
+    }
+    while (n > 0) {
+        const uint32_t k = chain[--n];
+        const embi_dclip *cl = &d->clips.data[k];
+        dclip *o = &t->cl.data[k];
+        const uint32_t p = cl->parent;
+        const dclip *po = p != 0 && p < d->clips.len ? &t->cl.data[p] : nullptr;
+        const float *m = xform_m(d, cl->xform);
+        struct {
+            float rect[4], radii[4], m[6];
+        } key;
+        memcpy(key.rect, cl->rect, sizeof key.rect);
+        memcpy(key.radii, cl->radii, sizeof key.radii);
+        memcpy(key.m, m, sizeof key.m);
+        o->sh = embi_hash_bytes(&key, sizeof key, 0xC11F) | 1u;
+        const float cr[4] = {cl->rect[0], cl->rect[1], cl->rect[0] + cl->rect[2], cl->rect[1] + cl->rect[3]};
+        map_bbox(m, cr, o->ob);
+        bool radii_ok = true, square = true;
+        for (int q = 0; q < 4; q++) {
+            radii_ok = radii_ok && cl->radii[q] >= 0.0f;
+            square = square && cl->radii[q] == 0.0f;
+        }
+        o->trans = radii_ok && m[0] == 1.0f && m[3] == 1.0f && m[1] == 0.0f && m[2] == 0.0f;
+        o->plain = square && m[1] == 0.0f && m[2] == 0.0f && (po == nullptr || po->plain);
+        memcpy(o->cb, o->ob, sizeof o->cb);
+        uint8_t st = 1;
+        if (po != nullptr) {
+            if (po->st == 2) {
+                st = 2;
+            } else {
+                o->cb[0] = fmaxf(o->cb[0], po->cb[0]);
+                o->cb[1] = fmaxf(o->cb[1], po->cb[1]);
+                o->cb[2] = fminf(o->cb[2], po->cb[2]);
+                o->cb[3] = fminf(o->cb[3], po->cb[3]);
+            }
+        }
+        if (!(o->cb[2] > o->cb[0]) || !(o->cb[3] > o->cb[1])) {
+            st = 2;
+        }
+        o->st = st;
+    }
+}
+
+static const dclip *clip_of(dtab *t, uint32_t c)
+{
+    if (c == 0 || c >= t->cl.len) {
+        return nullptr;
+    }
+    if (t->cl.data[c].st == 0) {
+        clip_make(t, c);
+    }
+    return &t->cl.data[c];
+}
+
+/* The box of the clip chain c in out; false when the chain leaves nothing. No clip gives an unbounded box. */
+static bool clip_box(dtab *t, uint32_t c, float out[4])
+{
+    const dclip *o = clip_of(t, c);
+    if (o == nullptr) {
+        out[0] = out[1] = -INFINITY;
+        out[2] = out[3] = INFINITY;
+        return true;
+    }
+    if (o->st == 2) {
+        return false;
+    }
+    memcpy(out, o->cb, sizeof o->cb);
+    return true;
+}
+
+/* Whether clip k (of list d) may leave some pixel of the box u (canvas px) out: a clip with more than a translation always
+ * may; a rounded one may where the box meets a corner's square (as layer.c's clip_cuts). */
+static bool clip_cuts(const embi_dl *d, uint32_t k, const dclip *o, const float u[4])
+{
+    if (!o->trans) {
+        return true;
+    }
+    const float *cb = o->ob;
+    if (!(cb[0] <= u[0] && cb[1] <= u[1] && cb[2] >= u[2] && cb[3] >= u[3])) {
+        return true;
+    }
+    const float *r = d->clips.data[k].radii; /* top left, top right, bottom right, bottom left */
+    return (r[0] > 0.0f && u[0] < cb[0] + r[0] && u[1] < cb[1] + r[0]) ||
+           (r[1] > 0.0f && u[2] > cb[2] - r[1] && u[1] < cb[1] + r[1]) ||
+           (r[2] > 0.0f && u[2] > cb[2] - r[2] && u[3] > cb[3] - r[2]) ||
+           (r[3] > 0.0f && u[0] < cb[0] + r[3] && u[3] > cb[3] - r[3]);
+}
+
+/* The margin of an item's damage: one device px (the antialiased fringe of a rounded or transformed item can touch a pixel
+ * just outside the floor/ceil box of its mapped rect), and for text a quarter of its height as well (glyphs overhang their
+ * fragment: italics, negative bearings, accents). */
+static float item_pad_t(const dtab *t, const embi_ditem *it)
+{
+    float pad = t->fringe;
+    if (it->kind == EMBI_DI_TEXT) {
+        pad += 0.25f * fabsf(it->rect[3]);
+    }
+    return pad;
+}
+
+/* The hash of the clips of item it that may leave out some pixel it draws (its mapped box grown by its margin and one more
+ * device px), from the item out. A clip that leaves all of them in does not change what the item draws, so an item whose
+ * scroller or panel only changed size around it keeps its hash. An item that draws nothing of its own (a layer marker) has
+ * all its clips in the hash. */
+static uint64_t cut_hash(dtab *t, const embi_ditem *it)
+{
+    const embi_dl *d = t->d;
+    if (it->clip == 0 || it->clip >= d->clips.len) {
+        return 0;
+    }
+    float u[4];
+    bool have = false;
+    if (embi_layer_drawable(it->kind) && it->rect[2] > 0.0f && it->rect[3] > 0.0f) {
+        const float r[4] = {it->rect[0], it->rect[1], it->rect[0] + it->rect[2], it->rect[1] + it->rect[3]};
+        map_bbox(xform_m(d, it->xform), r, u);
+        const float pad = item_pad_t(t, it) + t->fringe;
+        u[0] -= pad;
+        u[1] -= pad;
+        u[2] += pad;
+        u[3] += pad;
+        have = true;
+    }
+    uint64_t h = 0;
+    for (uint32_t c = it->clip; c != 0 && c < d->clips.len; c = d->clips.data[c].parent) {
+        const dclip *o = clip_of(t, c);
+        if (!have || clip_cuts(d, c, o, u)) {
+            h = (h ^ o->sh) * 0x9E3779B97F4A7C15ull + 0x632BE59BD9B4E019ull; /* the order counts: a hash of a sequence */
+        }
+    }
+    return h;
+}
+
+/* 64x64 to 128-bit multiply, folded to 64 bits (the wyhash step). */
+static uint64_t mum(uint64_t a, uint64_t b)
+{
+#if defined(__SIZEOF_INT128__)
+    unsigned __int128 p = (unsigned __int128)a * b;
+    return (uint64_t)p ^ (uint64_t)(p >> 64);
+#else
+    const uint64_t ha = a >> 32, la = (uint32_t)a, hb = b >> 32, lb = (uint32_t)b;
+    const uint64_t rh = ha * hb, rm0 = ha * lb, rm1 = hb * la, rl = la * lb;
+    const uint64_t t = rl + (rm0 << 32);
+    uint64_t c = t < rl;
+    const uint64_t lo = t + (rm1 << 32);
+    c += lo < t;
+    return lo ^ (rh + (rm0 >> 32) + (rm1 >> 32) + c);
+#endif
+}
+
+/* A hash of the bytes of an item record, 16 bytes a step (as wyhash). */
+static uint64_t record_hash(const embi_ditem *k, uint64_t seed)
+{
+    static_assert(sizeof *k == 124, "the steps below read 7 x 16 + 12 bytes");
+    const unsigned char *p = (const unsigned char *)k;
+    uint64_t h = seed ^ 0xA0761D6478BD642Full;
+    for (int i = 0; i < 7; i++) {
+        uint64_t a, b;
+        memcpy(&a, p + 16 * i, 8);
+        memcpy(&b, p + 16 * i + 8, 8);
+        h = mum(a ^ h ^ 0xE7037ED1A0B428DBull, b ^ 0x8EBC6AF09C88C6E3ull);
+    }
+    uint64_t a, b = 0;
+    memcpy(&a, p + 112, 8);
+    memcpy(&b, p + 120, 4);
+    h = mum(a ^ h ^ 0xE7037ED1A0B428DBull, b ^ 0x589965CC75374CC3ull);
+    return mum(h ^ 0xA0761D6478BD642Full, 124u ^ 0xE7037ED1A0B428DBull);
+}
+
+/* The hash of item i of t's list: equal for two items that draw the same pixels. The fields are hashed as they are, with the
+ * table references replaced by what they name (the matrix, the clips that cut the item, the stops, the path, the URL). */
+static uint64_t item_hash_fast(dtab *t, uint32_t i)
+{
+    const embi_dl *d = t->d;
+    const embi_ditem *it = &d->items.data[i];
+    if (it->kind == EMBI_DI_SHADOW || it->kind == EMBI_DI_BACKDROP ||
+        (it->kind == EMBI_DI_LAYER_BEGIN && (it->aux3 > 0 || it->sub == EMBI_LS_COMPOSITE))) {
+        return embi_layer_item_hash(d, i, 0.0f, 0.0f); /* what they name in the shadow, filter and clip path tables */
+    }
+    embi_ditem k = *it;
+    ((unsigned char *)&k)[offsetof(embi_ditem, styles) + sizeof k.styles] = 0; /* the padding byte */
+    k.xform = 0;
+    k.clip = 0;
+    k.aux = 0;
+    k.aux2 = 0;
+    k.aux3 = 0;
+    uint64_t h = record_hash(&k, xform_hash(t, it->xform) ^ (cut_hash(t, it) * 0x9E3779B97F4A7C15ull));
+    switch (it->kind) {
+    case EMBI_DI_LAYER_END:
+        h = embi_hash64(h ^ (uint64_t)((int64_t)it->aux - (int64_t)i));
+        break;
+    case EMBI_DI_IMAGE: {
+        embi_str u = embi_dl_url(d, it->aux);
+        h = embi_hash_bytes(u.ptr, u.len, h);
+        if (u.len > 13 && memcmp(u.ptr, "ember-canvas:", 13) == 0) {
+            h = embi_hash64(h ^ it->aux2); /* the canvas version */
+        }
+        break;
+    }
+    case EMBI_DI_PATH:
+        if (it->aux < d->paths.len) {
+            h = embi_hash64(h ^ d->paths.data[it->aux].hash);
+        }
+        if (it->aux3 > 0 && it->aux2 < d->stops.len) {
+            const uint32_t n = it->aux3 < d->stops.len - it->aux2 ? it->aux3 : d->stops.len - it->aux2;
+            h = embi_hash_bytes(&d->stops.data[it->aux2], (size_t)n * sizeof *d->stops.data, h);
+        }
+        break;
+    case EMBI_DI_GRADIENT:
+        if (it->aux2 > 0 && it->aux < d->stops.len) {
+            const uint32_t n = it->aux2 < d->stops.len - it->aux ? it->aux2 : d->stops.len - it->aux;
+            h = embi_hash_bytes(&d->stops.data[it->aux], (size_t)n * sizeof *d->stops.data, h);
+        }
+        break;
+    default:
+        break;
+    }
+    return h;
+}
+
+/* ------------------------------------------------------------------ rects */
 
 /* The output of one compute: the view and the scale, and the rects being collected. */
 typedef struct dctx {
@@ -114,26 +443,83 @@ static void push_rect(dctx *c, float x0, float y0, float x1, float y1)
     }
 }
 
-/* Adds the bounds of item i of d (its clipped bounds) when it has any. The item's own box is grown by one device px first:
- * the antialiased fringe of a rounded or transformed item can touch a pixel just outside the floor/ceil box of its mapped
- * rect. A text item also grows by a quarter of its height: glyphs overhang their fragment (italics, negative bearings,
- * accents). The clips are not grown, so damage never leaves the clip a change is made in. */
-static void add_item(dctx *c, const embi_dl *d, uint32_t i)
+/* Damages the part r (x0, y0, x1, y1 in the item's own space) of item it: mapped by its transform, grown by pad, cut by its
+ * clip chain. The clips are not grown, so damage never leaves the clip a change is made in. */
+static void add_part(dctx *c, dtab *t, const embi_ditem *it, const float r[4], float pad)
 {
-    const embi_ditem *it = &d->items.data[i];
+    if (!(r[2] > r[0]) || !(r[3] > r[1])) {
+        return;
+    }
+    float b[4], cb[4];
+    map_bbox(xform_m(t->d, it->xform), r, b);
+    if (!clip_box(t, it->clip, cb)) {
+        return;
+    }
+    const float x0 = fmaxf(b[0] - pad, cb[0]), y0 = fmaxf(b[1] - pad, cb[1]);
+    const float x1 = fminf(b[2] + pad, cb[2]), y1 = fminf(b[3] + pad, cb[3]);
+    if (x1 > x0 && y1 > y0) { /* a box the clips leave no area of damages nothing */
+        push_rect(c, x0, y0, x1, y1);
+    }
+}
+
+/* The margin of an item's damage: one device px (the antialiased fringe of a rounded or transformed item can touch a pixel
+ * just outside the floor/ceil box of its mapped rect), and for text a quarter of its height as well (glyphs overhang their
+ * fragment: italics, negative bearings, accents). */
+static float item_pad(const dctx *c, const embi_ditem *it)
+{
     float pad = 1.0f / (c->scale > 0.0f ? c->scale : 1.0f);
     if (it->kind == EMBI_DI_TEXT) {
         pad += 0.25f * it->rect[3];
     }
-    float b[4];
-    if (embi_layer_item_bounds_pad(d, it, true, pad, b)) {
-        push_rect(c, b[0], b[1], b[2], b[3]);
-    }
+    return pad;
 }
 
-/* Adds the bounds of every drawable item in [lo, hi] of d: the content of a group that changed. */
-static void add_range(dctx *c, const embi_dl *d, uint32_t lo, uint32_t hi)
+/* The ring a border item draws in, as the depth of each side (top, right, bottom, left): the side's width, or the radius of a
+ * corner of that side where that is larger (the inner edge of a rounded corner curves in by the radius). A border draws
+ * nothing inside it. False when the ring is not clearly less than the box, which is then damaged whole. */
+static bool border_ring(const embi_ditem *it, float s[4])
 {
+    const float *w = it->widths, *r = it->radii; /* widths top, right, bottom, left; radii tl, tr, br, bl */
+    s[0] = fmaxf(w[0], fmaxf(r[0], r[1]));
+    s[1] = fmaxf(w[1], fmaxf(r[1], r[2]));
+    s[2] = fmaxf(w[2], fmaxf(r[2], r[3]));
+    s[3] = fmaxf(w[3], fmaxf(r[3], r[0]));
+    for (int k = 0; k < 4; k++) {
+        if (!(s[k] >= 0.0f) || !isfinite(s[k])) {
+            return false;
+        }
+    }
+    return s[0] + s[2] < 0.5f * it->rect[3] && s[1] + s[3] < 0.5f * it->rect[2];
+}
+
+/* Adds the bounds of item i of t's list (its clipped bounds, grown by item_pad) when it has any. A border adds only its ring. */
+static void add_item(dctx *c, dtab *t, uint32_t i)
+{
+    const embi_ditem *it = &t->d->items.data[i];
+    if (!embi_layer_drawable(it->kind)) {
+        return;
+    }
+    const float r[4] = {it->rect[0], it->rect[1], it->rect[0] + it->rect[2], it->rect[1] + it->rect[3]};
+    const float pad = item_pad(c, it);
+    float s[4];
+    if (it->kind == EMBI_DI_BORDER && border_ring(it, s)) {
+        const float top[4] = {r[0], r[1], r[2], r[1] + s[0]};
+        const float bottom[4] = {r[0], r[3] - s[2], r[2], r[3]};
+        const float left[4] = {r[0], r[1] + s[0], r[0] + s[3], r[3] - s[2]};
+        const float right[4] = {r[2] - s[1], r[1] + s[0], r[2], r[3] - s[2]};
+        add_part(c, t, it, top, pad);
+        add_part(c, t, it, bottom, pad);
+        add_part(c, t, it, left, pad);
+        add_part(c, t, it, right, pad);
+        return;
+    }
+    add_part(c, t, it, r, pad);
+}
+
+/* Adds the bounds of every drawable item in [lo, hi] of t's list: the content of a group that changed. */
+static void add_range(dctx *c, dtab *t, uint32_t lo, uint32_t hi)
+{
+    const embi_dl *d = t->d;
     if (d->items.len == 0) {
         return;
     }
@@ -141,7 +527,7 @@ static void add_range(dctx *c, const embi_dl *d, uint32_t lo, uint32_t hi)
         hi = d->items.len - 1;
     }
     for (uint32_t i = lo; i <= hi && i < d->items.len; i++) {
-        add_item(c, d, i);
+        add_item(c, t, i);
     }
 }
 
@@ -172,13 +558,13 @@ static uint32_t layer_partner(const embi_dl *d, uint32_t i)
     return i;
 }
 
-/* A layer marker at index i of d covers the items between it and its partner. */
-static void add_layer(dctx *c, const embi_dl *d, uint32_t i)
+/* A layer marker at index i of t's list covers the items between it and its partner. */
+static void add_layer(dctx *c, dtab *t, uint32_t i)
 {
-    uint32_t other = layer_partner(d, i);
+    uint32_t other = layer_partner(t->d, i);
     uint32_t lo = other < i ? other : i;
     uint32_t hi = other < i ? i : other;
-    add_range(c, d, lo, hi);
+    add_range(c, t, lo, hi);
 }
 
 static bool is_layer(const embi_ditem *it)
@@ -187,23 +573,23 @@ static bool is_layer(const embi_ditem *it)
 }
 
 /* The bounds of the markers of a group segment (their ranges are damaged when the group changed). */
-static void add_markers(dctx *c, const embi_dl *d, const uint32_t *seg, uint32_t n)
+static void add_markers(dctx *c, dtab *t, const uint32_t *seg, uint32_t n)
 {
     for (uint32_t j = 0; j < n; j++) {
-        if (is_layer(&d->items.data[seg[j]])) {
-            add_layer(c, d, seg[j]);
+        if (is_layer(&t->d->items.data[seg[j]])) {
+            add_layer(c, t, seg[j]);
         }
     }
 }
 
-static void add_group_all(dctx *c, const embi_dl *d, const uint32_t *seg, uint32_t n)
+static void add_group_all(dctx *c, dtab *t, const uint32_t *seg, uint32_t n)
 {
     for (uint32_t j = 0; j < n; j++) {
-        if (!is_layer(&d->items.data[seg[j]])) {
-            add_item(c, d, seg[j]);
+        if (!is_layer(&t->d->items.data[seg[j]])) {
+            add_item(c, t, seg[j]);
         }
     }
-    add_markers(c, d, seg, n);
+    add_markers(c, t, seg, n);
 }
 
 static bool rect_touch(const embi_drect *a, const embi_drect *b)
@@ -216,16 +602,169 @@ static uint64_t rect_area(const embi_drect *r)
     return (uint64_t)(r->x1 - r->x0) * (uint64_t)(r->y1 - r->y0);
 }
 
+static embi_drect rect_join(const embi_drect *a, const embi_drect *b)
+{
+    embi_drect r;
+    r.x0 = a->x0 < b->x0 ? a->x0 : b->x0;
+    r.y0 = a->y0 < b->y0 ? a->y0 : b->y0;
+    r.x1 = a->x1 > b->x1 ? a->x1 : b->x1;
+    r.y1 = a->y1 > b->y1 ? a->y1 : b->y1;
+    return r;
+}
+
 static embi_drect bbox_of(const embi_drect *r, uint32_t n)
 {
     embi_drect b = r[0];
     for (uint32_t i = 1; i < n; i++) {
-        b.x0 = b.x0 < r[i].x0 ? b.x0 : r[i].x0;
-        b.y0 = b.y0 < r[i].y0 ? b.y0 : r[i].y0;
-        b.x1 = b.x1 > r[i].x1 ? b.x1 : r[i].x1;
-        b.y1 = b.y1 > r[i].y1 ? b.y1 : r[i].y1;
+        b = rect_join(&b, &r[i]);
     }
     return b;
+}
+
+/* What joining a and b into their bounding box adds to the area they cover apart (negative when they overlap). */
+static int64_t join_cost(const embi_drect *a, const embi_drect *b)
+{
+    const embi_drect j = rect_join(a, b);
+    return (int64_t)rect_area(&j) - (int64_t)rect_area(a) - (int64_t)rect_area(b);
+}
+
+/* Sorts the rects by x0 (a shell sort: there are at most DAMAGE_RECTS_MAX). */
+static void sort_x0(embi_drect *r, uint32_t n)
+{
+    static const uint32_t gaps[] = {701, 301, 132, 57, 23, 10, 4, 1};
+    for (uint32_t g = 0; g < sizeof gaps / sizeof gaps[0]; g++) {
+        const uint32_t gap = gaps[g];
+        for (uint32_t i = gap; i < n; i++) {
+            const embi_drect v = r[i];
+            uint32_t j = i;
+            while (j >= gap && r[j - gap].x0 > v.x0) {
+                r[j] = r[j - gap];
+                j -= gap;
+            }
+            r[j] = v;
+        }
+    }
+}
+
+/* Joins the rects that touch where their bounding box covers no more than the two do apart (one inside the other, a box and
+ * its copy moved by a few px, two pieces of one strip), until none is left to join. */
+static uint32_t join_free(embi_drect *r, uint32_t n)
+{
+    bool joined = true;
+    for (int pass = 0; joined && pass < 3 && n > 1; pass++) {
+        joined = false;
+        sort_x0(r, n);
+        for (uint32_t i = 0; i < n; i++) {
+            if (r[i].x1 <= r[i].x0) {
+                continue; /* joined into another */
+            }
+            for (uint32_t j = i + 1; j < n && r[j].x0 <= r[i].x1; j++) {
+                if (r[j].x1 > r[j].x0 && rect_touch(&r[i], &r[j]) && join_cost(&r[i], &r[j]) <= 0) {
+                    r[i] = rect_join(&r[i], &r[j]);
+                    r[j].x1 = r[j].x0;
+                    joined = true;
+                }
+            }
+        }
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (r[i].x1 > r[i].x0) {
+                r[k++] = r[i];
+            }
+        }
+        n = k;
+    }
+    return n;
+}
+
+/* Joins pairs of rects, the pair whose bounding box adds the least area first, until max are left. */
+static uint32_t join_to(embi_drect *r, uint32_t n, uint32_t max)
+{
+    if (n <= max) {
+        return n;
+    }
+    enum { CAP = 64, GX = 8, GY = 8 };
+    if (n > CAP) {
+        /* by place first: the rects in each cell of a grid over their bounds (by their centre) join into one */
+        const embi_drect b = bbox_of(r, n);
+        const int64_t w = (int64_t)b.x1 - b.x0 + 1, h = (int64_t)b.y1 - b.y0 + 1;
+        embi_drect cell[GX * GY];
+        bool used[GX * GY] = {false};
+        for (uint32_t i = 0; i < n; i++) {
+            const int64_t cx = ((int64_t)r[i].x0 + r[i].x1) / 2 - b.x0, cy = ((int64_t)r[i].y0 + r[i].y1) / 2 - b.y0;
+            const uint32_t k = (uint32_t)(cy * GY / h) * GX + (uint32_t)(cx * GX / w);
+            cell[k] = used[k] ? rect_join(&cell[k], &r[i]) : r[i];
+            used[k] = true;
+        }
+        n = 0;
+        for (uint32_t k = 0; k < GX * GY; k++) {
+            if (used[k]) {
+                r[n++] = cell[k];
+            }
+        }
+        n = join_free(r, n);
+        if (n <= max) {
+            return n;
+        }
+    }
+    /* the best partner of each rect, kept up to date as pairs join */
+    uint32_t best[CAP];
+    int64_t cost[CAP];
+    for (uint32_t i = 0; i < n; i++) {
+        cost[i] = INT64_MAX;
+        for (uint32_t j = 0; j < n; j++) {
+            const int64_t c = j != i ? join_cost(&r[i], &r[j]) : INT64_MAX;
+            if (c < cost[i]) {
+                cost[i] = c;
+                best[i] = j;
+            }
+        }
+    }
+    while (n > max) {
+        uint32_t a = 0;
+        for (uint32_t i = 1; i < n; i++) {
+            if (cost[i] < cost[a]) {
+                a = i;
+            }
+        }
+        uint32_t b = best[a];
+        r[a] = rect_join(&r[a], &r[b]);
+        /* b goes: the last rect takes its place */
+        n--;
+        if (b != n) {
+            r[b] = r[n];
+            cost[b] = cost[n];
+            best[b] = best[n];
+            for (uint32_t i = 0; i < n; i++) {
+                if (best[i] == n) {
+                    best[i] = b;
+                }
+            }
+            if (a == n) {
+                a = b;
+            }
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            if (i == a || best[i] == a || best[i] == b) {
+                /* its partner changed or went: looked for again */
+                cost[i] = INT64_MAX;
+                for (uint32_t j = 0; j < n; j++) {
+                    const int64_t c = j != i ? join_cost(&r[i], &r[j]) : INT64_MAX;
+                    if (c < cost[i]) {
+                        cost[i] = c;
+                        best[i] = j;
+                    }
+                }
+            } else {
+                const int64_t c = join_cost(&r[i], &r[a]);
+                if (c < cost[i]) {
+                    cost[i] = c;
+                    best[i] = a;
+                }
+            }
+        }
+    }
+    return n;
 }
 
 /* Merges the collected rects (see damage.h) and sets full, any and area. exact: the rects are kept as they were collected (no
@@ -242,43 +781,28 @@ static void finish(embi_damage *out, int32_t vw, int32_t vh, bool exact)
         out->any = out->rects.len > 0;
         return;
     }
-    /* Overlapping rects join until none overlap; past DAMAGE_RECTS_MAX they become their bounding box. */
     embi_drect *r = out->rects.data;
     uint32_t n = out->rects.len;
     if (n > DAMAGE_RECTS_MAX) {
         r[0] = bbox_of(r, n);
         n = 1;
     }
-    bool merged = true;
-    while (merged && n > 1) {
-        merged = false;
-        for (uint32_t i = 0; i < n && !merged; i++) {
-            for (uint32_t j = i + 1; j < n; j++) {
-                if (rect_touch(&r[i], &r[j])) {
-                    r[i].x0 = r[i].x0 < r[j].x0 ? r[i].x0 : r[j].x0;
-                    r[i].y0 = r[i].y0 < r[j].y0 ? r[i].y0 : r[j].y0;
-                    r[i].x1 = r[i].x1 > r[j].x1 ? r[i].x1 : r[j].x1;
-                    r[i].y1 = r[i].y1 > r[j].y1 ? r[i].y1 : r[j].y1;
-                    r[j] = r[n - 1];
-                    n--;
-                    merged = true;
-                    break;
-                }
-            }
-        }
-    }
-    /* More than half the view damaged: one rect, the bounding box. */
+    /* A list of rects, at most DAMAGE_RECTS_OUT, when it covers clearly less than their bounding box; else the box. */
+    n = join_free(r, n);
+    n = join_to(r, n, DAMAGE_RECTS_OUT);
     uint64_t sum = 0;
     for (uint32_t i = 0; i < n; i++) {
         sum += rect_area(&r[i]);
     }
-    if (n > 1 && sum * 2 > view_area) {
-        r[0] = bbox_of(r, n);
-        n = 1;
+    if (n > 1) {
+        const embi_drect b = bbox_of(r, n);
+        if (sum * 4 > rect_area(&b) * 3) {
+            r[0] = b;
+            n = 1;
+            sum = rect_area(&b);
+        }
     }
-    for (uint32_t i = 0; i < n; i++) {
-        out->area += rect_area(&r[i]);
-    }
+    out->area = sum;
     out->rects.len = n;
     if (out->area * 10 > view_area * 6) {
         out->full = true;
@@ -288,33 +812,40 @@ static void finish(embi_damage *out, int32_t vw, int32_t vh, bool exact)
     out->any = out->full || out->rects.len > 0;
 }
 
-void embi_damage_init(embi_damage *d)
-{
-    memset(d, 0, sizeof *d);
-}
-
-void embi_damage_free(embi_damage *d)
-{
-    embi_vec_free(&d->rects);
-    embi_vec_free(&d->item_hash);
-    d->hash_valid = false;
-    d->full = false;
-    d->any = false;
-    d->area = 0;
-    d->changed = 0;
-}
-
 /* ------------------------------------------------------------------ alignment */
 
-typedef embi_hashvec u64vec;
-typedef EMBI_VEC(int32_t) i32vec;
+/* A value of the two sequences being anchored: how often it occurs in each, and where it occurs last. */
+typedef struct hent {
+    uint64_t h;
+    uint32_t ia, ib; /* the last index in a and in b */
+    uint32_t na, nb; /* occurrences in a and in b */
+} hent;
+
+/* The work arrays of a match (lcs_match): the table of values of an anchoring, the table of a longest common subsequence. Each is
+ * done with before the match recurses. */
+typedef struct dlcs {
+    EMBI_VEC(hent) ht;
+    EMBI_VEC(uint16_t) dp;
+    u32vec pairs;
+} dlcs;
 
 /* Scratch arrays reused across the groups of one compute. */
 typedef struct dscratch {
+    dlcs lcs;
     u64vec ha, hb, sp, sc; /* group item hashes of both sides; context signatures of both sides */
     i32vec ma, mb, cp, cc; /* match results for items and for contexts */
+    u32vec head, next;     /* the fills of a stretch being paired (diff_gap) */
+    u32vec pk, pmin;       /* diff_gap: the new fill each old one is paired with, and the least of those after it */
     bool exact;            /* the matches must be longest ones */
 } dscratch;
+
+/* The work arrays of a compute, kept on the embi_damage between computes. */
+struct embi_damage_scratch {
+    dgroups gp, gc;
+    dscratch sc;
+    dtab tp, tc;
+    u64vec h; /* the hashes of a list whose kept hashes are not taken */
+};
 
 static void u64_fill(u64vec *v, uint32_t n)
 {
@@ -342,110 +873,78 @@ static void i32_fill(i32vec *v, uint32_t n)
 /* Added to the depth of a match that must be a longest one (the exact damage): it anchors only where the table would be too large. */
 #define LCS_EXACT 0x10000u
 
-typedef struct hent {
-    uint64_t h;
-    uint32_t i;
-} hent;
+static void lcs_match_d(dlcs *lw, const uint64_t *a, uint32_t na, const uint64_t *b, uint32_t nb, int32_t *ma, int32_t *mb,
+                        uint32_t depth);
 
-static int hent_cmp(const void *pa, const void *pb)
+/* The entry of value h in the table of cap (a power of two) entries, empty (na == nb == 0) when it is not there. */
+static hent *hent_at(hent *t, uint32_t cap, uint64_t h)
 {
-    const hent *a = pa, *b = pb;
-    return a->h < b->h ? -1 : a->h > b->h ? 1 : (a->i < b->i ? -1 : a->i > b->i);
+    uint32_t k = (uint32_t)(embi_hash64(h) & (cap - 1u));
+    while ((t[k].na != 0 || t[k].nb != 0) && t[k].h != h) {
+        k = (k + 1u) & (cap - 1u);
+    }
+    return &t[k];
 }
-
-static void lcs_match_d(const uint64_t *a, uint32_t na, const uint64_t *b, uint32_t nb, int32_t *ma, int32_t *mb, uint32_t depth);
 
 /* Matches the middle a[0, m) and b[0, n) (after the common prefix and suffix are cut off) through the values that occur once in
  * each: the longest run of them in the same order anchors the match, and what lies between two anchors is matched on its own,
  * so a table (m x n) is only made for the stretches between anchors. The result is a common subsequence, not always a longest
  * one. False when there are no such values (the caller makes the table). */
-static bool lcs_anchor(const uint64_t *a, uint32_t m, const uint64_t *b, uint32_t n, int32_t *ma, int32_t *mb, uint32_t depth)
+static bool lcs_anchor(dlcs *lw, const uint64_t *a, uint32_t m, const uint64_t *b, uint32_t n, int32_t *ma, int32_t *mb,
+                       uint32_t depth)
 {
-    hent *ea = embi_alloc((size_t)(m + n) * sizeof *ea);
-    if (ea == nullptr) {
-        return false;
+    uint32_t cap = 16;
+    while (cap < 2u * (m + n)) {
+        cap *= 2u;
     }
-    hent *eb = ea + m;
+    embi_vec_reserve(&lw->ht, cap);
+    hent *t = lw->ht.data;
+    memset(t, 0, (size_t)cap * sizeof *t);
     for (uint32_t i = 0; i < m; i++) {
-        ea[i] = (hent){a[i], i};
+        hent *e = hent_at(t, cap, a[i]);
+        e->h = a[i];
+        e->ia = i;
+        e->na++;
     }
     for (uint32_t j = 0; j < n; j++) {
-        eb[j] = (hent){b[j], j};
+        hent *e = hent_at(t, cap, b[j]);
+        e->h = b[j];
+        e->ib = j;
+        e->nb++;
     }
-    qsort(ea, m, sizeof *ea, hent_cmp);
-    qsort(eb, n, sizeof *eb, hent_cmp);
     /* pairs (i, j) of values unique in both, in the order of i */
-    uint32_t *pj = embi_alloc((size_t)(m + 1) * sizeof *pj); /* pj[i]: the j of a[i], or UINT32_MAX */
+    /* the pairs' i, then their j, then the predecessor, then tail[l]: the last pair of the best run of length l + 1 */
+    embi_vec_reserve(&lw->pairs, (m + 1) * 4u);
+    uint32_t *pi = lw->pairs.data;
     uint32_t np = 0;
-    if (pj == nullptr) {
-        embi_free(ea, (size_t)(m + n) * sizeof *ea);
-        return false;
-    }
     for (uint32_t i = 0; i < m; i++) {
-        pj[i] = UINT32_MAX;
-    }
-    uint32_t x = 0, y = 0;
-    while (x < m && y < n) {
-        if (ea[x].h < eb[y].h) {
-            x++;
-        } else if (ea[x].h > eb[y].h) {
-            y++;
-        } else {
-            const uint64_t h = ea[x].h;
-            uint32_t x1 = x, y1 = y;
-            while (x1 < m && ea[x1].h == h) {
-                x1++;
-            }
-            while (y1 < n && eb[y1].h == h) {
-                y1++;
-            }
-            if (x1 - x == 1 && y1 - y == 1) {
-                pj[ea[x].i] = eb[y].i;
-                np++;
-            }
-            x = x1;
-            y = y1;
+        const hent *e = hent_at(t, cap, a[i]);
+        if (e->na == 1 && e->nb == 1) {
+            pi[np++] = i;
         }
     }
-    embi_free(ea, (size_t)(m + n) * sizeof *ea);
+    uint32_t *pjj = pi + m + 1, *prev = pi + 2 * (m + 1);
+    for (uint32_t k = 0; k < np; k++) {
+        pjj[k] = hent_at(t, cap, a[pi[k]])->ib;
+    }
     if (np == 0) {
-        embi_free(pj, (size_t)(m + 1) * sizeof *pj);
         return false;
     }
     /* the longest increasing run of j over the pairs in the order of i (patience sorting) */
-    uint32_t *pi = embi_alloc((size_t)np * 3 * sizeof *pi); /* the pairs' i, then their j, then the predecessor */
-    if (pi == nullptr) {
-        embi_free(pj, (size_t)(m + 1) * sizeof *pj);
-        return false;
-    }
-    uint32_t *pjj = pi + np, *prev = pi + 2 * np;
-    uint32_t k = 0;
-    for (uint32_t i = 0; i < m; i++) {
-        if (pj[i] != UINT32_MAX) {
-            pi[k] = i;
-            pjj[k] = pj[i];
-            k++;
-        }
-    }
-    embi_free(pj, (size_t)(m + 1) * sizeof *pj);
-    uint32_t *tail = embi_alloc((size_t)np * sizeof *tail); /* tail[l]: the last pair of the best run of length l + 1 */
-    if (tail == nullptr) {
-        embi_free(pi, (size_t)np * 3 * sizeof *pi);
-        return false;
-    }
+    uint32_t *tail = pi + 3 * (m + 1);
     uint32_t len = 0;
-    for (uint32_t t = 0; t < np; t++) {
+    for (uint32_t k = 0; k < np; k++) {
         uint32_t lo = 0, hi = len;
         while (lo < hi) {
             const uint32_t mid = (lo + hi) / 2;
-            if (pjj[tail[mid]] < pjj[t]) {
+            if (pjj[tail[mid]] < pjj[k]) {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        prev[t] = lo > 0 ? tail[lo - 1] : UINT32_MAX;
-        tail[lo] = t;
+        prev[k] = lo > 0 ? tail[lo - 1] : UINT32_MAX;
+        tail[lo] = k;
         if (lo == len) {
             len++;
         }
@@ -456,12 +955,10 @@ static bool lcs_anchor(const uint64_t *a, uint32_t m, const uint64_t *b, uint32_
     for (uint32_t j = 0; j < n; j++) {
         mb[j] = -1;
     }
-    for (uint32_t t = tail[len - 1]; t != UINT32_MAX; t = prev[t]) {
-        ma[pi[t]] = (int32_t)pjj[t];
-        mb[pjj[t]] = (int32_t)pi[t];
+    for (uint32_t k = tail[len - 1]; k != UINT32_MAX; k = prev[k]) {
+        ma[pi[k]] = (int32_t)pjj[k];
+        mb[pjj[k]] = (int32_t)pi[k];
     }
-    embi_free(tail, (size_t)np * sizeof *tail);
-    embi_free(pi, (size_t)np * 3 * sizeof *pi);
     /* the stretches between two anchors (and before the first, after the last) */
     uint32_t ai = 0, bj = 0;
     for (;;) {
@@ -471,7 +968,7 @@ static bool lcs_anchor(const uint64_t *a, uint32_t m, const uint64_t *b, uint32_
         }
         be = ae < m ? (uint32_t)ma[ae] : n;
         if (ae - ai > 0 && be > bj) {
-            lcs_match_d(a + ai, ae - ai, b + bj, be - bj, ma + ai, mb + bj, depth + 1);
+            lcs_match_d(lw, a + ai, ae - ai, b + bj, be - bj, ma + ai, mb + bj, depth + 1);
             for (uint32_t i = ai; i < ae; i++) {
                 if (ma[i] >= 0) {
                     ma[i] += (int32_t)bj;
@@ -495,7 +992,8 @@ static bool lcs_anchor(const uint64_t *a, uint32_t m, const uint64_t *b, uint32_
 /* Aligns the sequences a (na) and b (nb) by value: ma[i] is the index in b matched with a[i], or -1; mb is the inverse.
  * A longest common subsequence, after trimming the common prefix and suffix; when the differing middle is too large for
  * the table it stays unmatched (and is damaged whole by the caller). */
-static void lcs_match_d(const uint64_t *a, uint32_t na, const uint64_t *b, uint32_t nb, int32_t *ma, int32_t *mb, uint32_t depth)
+static void lcs_match_d(dlcs *lw, const uint64_t *a, uint32_t na, const uint64_t *b, uint32_t nb, int32_t *ma, int32_t *mb,
+                        uint32_t depth)
 {
     for (uint32_t i = 0; i < na; i++) {
         ma[i] = -1;
@@ -520,7 +1018,7 @@ static void lcs_match_d(const uint64_t *a, uint32_t na, const uint64_t *b, uint3
         return;
     }
     if ((uint64_t)(m + 1) * (uint64_t)(n + 1) > (depth >= LCS_EXACT ? LCS_CELLS_MAX : LCS_ANCHOR_CELLS) &&
-        depth % LCS_EXACT < LCS_ANCHOR_DEPTH && lcs_anchor(a + pre, m, b + pre, n, ma + pre, mb + pre, depth)) {
+        depth % LCS_EXACT < LCS_ANCHOR_DEPTH && lcs_anchor(lw, a + pre, m, b + pre, n, ma + pre, mb + pre, depth)) {
         for (uint32_t i = pre; i < pre + m; i++) {
             if (ma[i] >= 0) {
                 ma[i] += (int32_t)pre;
@@ -539,10 +1037,9 @@ static void lcs_match_d(const uint64_t *a, uint32_t na, const uint64_t *b, uint3
     /* t[i][j]: the common subsequence length of a[pre + i ..) and b[pre + j ..); at most min(m, n) <= 1024. */
     uint32_t w = n + 1;
     size_t cells = (size_t)(m + 1) * w;
-    uint16_t *t = embi_calloc(cells, sizeof *t);
-    if (t == nullptr) {
-        return;
-    }
+    embi_vec_reserve(&lw->dp, (uint32_t)cells);
+    uint16_t *t = lw->dp.data;
+    memset(t, 0, cells * sizeof *t);
     for (uint32_t i = m; i-- > 0;) {
         for (uint32_t j = n; j-- > 0;) {
             if (a[pre + i] == b[pre + j]) {
@@ -566,30 +1063,270 @@ static void lcs_match_d(const uint64_t *a, uint32_t na, const uint64_t *b, uint3
             j++;
         }
     }
-    embi_free(t, cells * sizeof *t);
 }
 
 /* Damages the bounds of an item that has no counterpart in the other list. A layer marker damages the whole group it
  * opens or closes. */
-static void add_unmatched(dctx *c, const embi_dl *d, uint32_t i)
+static void add_unmatched(dctx *c, dtab *t, uint32_t i)
 {
-    if (is_layer(&d->items.data[i])) {
-        add_layer(c, d, i);
+    if (is_layer(&t->d->items.data[i])) {
+        add_layer(c, t, i);
     } else {
-        add_item(c, d, i);
+        add_item(c, t, i);
     }
 }
 
-static void lcs_match(const uint64_t *a, uint32_t na, const uint64_t *b, uint32_t nb, int32_t *ma, int32_t *mb, bool exact)
+static void lcs_match(dscratch *sc, const uint64_t *a, uint32_t na, const uint64_t *b, uint32_t nb, int32_t *ma, int32_t *mb)
 {
     /* The exact damage (the check of a patch against the full diff) needs a longest match; the normal damage may anchor. */
-    lcs_match_d(a, na, b, nb, ma, mb, exact ? LCS_EXACT : 0u);
+    lcs_match_d(&sc->lcs, a, na, b, nb, ma, mb, sc->exact ? LCS_EXACT : 0u);
+}
+
+/* Two fills, of the old list and of the new one, that differ in where they are only: the same color. What a fill draws at a
+ * pixel is its color times the coverage of its own box and of each clip of its chain there, and the coverage of a box (with
+ * its rounded corners) changes only near its edges. So a fill that keeps its place among the matched items around it changes
+ * only the pixels near the edges that moved, of its box or of one of its clips, which are what it damages (fill_delta), not
+ * both its boxes. */
+enum { FILL_PARTS_MAX = 16 };
+typedef struct fill_part {
+    float r[4];  /* x0, y0, x1, y1, canvas px */
+    float er[4]; /* per edge (x0, y0, x1, y1): the larger radius of its two corners, canvas px */
+    float corner[6]; /* the radius of each corner (tl, tr, br, bl) in its own space, and the x and y scale of the space */
+} fill_part;
+typedef struct fill_shape {
+    fill_part p[FILL_PARTS_MAX]; /* the fill's box, then its clips from the fill out */
+    uint32_t n;
+    float eff[4]; /* what they leave: the box of the pixels the fill may draw */
+    bool own[4];  /* that side of eff is the fill's own edge, not a clip's (its fringe goes beyond: a clip cuts) */
+} fill_shape;
+
+static void part_of(fill_part *p, const float m[6], const float r[4], const float rad[4])
+{
+    map_bbox(m, r, p->r);
+    const float s = fmaxf(fabsf(m[0]), fabsf(m[3]));
+    p->er[0] = s * fmaxf(rad[0], rad[3]);
+    p->er[1] = s * fmaxf(rad[0], rad[1]);
+    p->er[2] = s * fmaxf(rad[1], rad[2]);
+    p->er[3] = s * fmaxf(rad[2], rad[3]);
+    memcpy(p->corner, rad, 4 * sizeof(float));
+    p->corner[4] = m[0];
+    p->corner[5] = m[3];
+}
+
+/* The shape of fill it of t's list as fill_delta compares it: its box and the boxes of its clips, all axis-aligned (matrices
+ * that only scale and translate). False when it is not such a shape, or draws nothing. */
+static bool fill_shape_of(dtab *t, const embi_ditem *it, fill_shape *s)
+{
+    const embi_dl *d = t->d;
+    const float *m = xform_m(d, it->xform);
+    if (m[1] != 0.0f || m[2] != 0.0f) {
+        return false;
+    }
+    const float r[4] = {it->rect[0], it->rect[1], it->rect[0] + it->rect[2], it->rect[1] + it->rect[3]};
+    part_of(&s->p[0], m, r, it->radii);
+    s->n = 1;
+    memcpy(s->eff, s->p[0].r, sizeof s->eff);
+    for (uint32_t c = it->clip; c != 0 && c < d->clips.len; c = d->clips.data[c].parent) {
+        const embi_dclip *k = &d->clips.data[c];
+        const float *km = xform_m(d, k->xform);
+        if (s->n == FILL_PARTS_MAX || km[1] != 0.0f || km[2] != 0.0f) {
+            return false;
+        }
+        for (int q = 0; q < 4; q++) {
+            if (!(k->radii[q] >= 0.0f)) {
+                return false;
+            }
+        }
+        const float kr[4] = {k->rect[0], k->rect[1], k->rect[0] + k->rect[2], k->rect[1] + k->rect[3]};
+        fill_part *p = &s->p[s->n++];
+        part_of(p, km, kr, k->radii);
+        s->eff[0] = fmaxf(s->eff[0], p->r[0]);
+        s->eff[1] = fmaxf(s->eff[1], p->r[1]);
+        s->eff[2] = fminf(s->eff[2], p->r[2]);
+        s->eff[3] = fminf(s->eff[3], p->r[3]);
+    }
+    for (int e = 0; e < 4; e++) {
+        if (!isfinite(s->eff[e])) {
+            return false;
+        }
+        bool own = true;
+        for (uint32_t k = 1; k < s->n && own; k++) {
+            own = e < 2 ? s->p[k].r[e] < s->p[0].r[e] : s->p[k].r[e] > s->p[0].r[e];
+        }
+        s->own[e] = own;
+    }
+    return s->eff[2] > s->eff[0] && s->eff[3] > s->eff[1];
+}
+
+/* Whether fill a of tp's list and fill b of tc's list draw the same color with the same corners, in shapes of as many parts
+ * that overlap; the shapes are made. */
+static bool fill_pair(dtab *tp, const embi_ditem *a, dtab *tc, const embi_ditem *b, fill_shape *sa, fill_shape *sb)
+{
+    static_assert(offsetof(embi_ditem, clip) < offsetof(embi_ditem, rect), "the references come before the rect");
+    const size_t r1 = offsetof(embi_ditem, rect) + sizeof a->rect;
+    const unsigned char *pa = (const unsigned char *)a, *pb = (const unsigned char *)b;
+    if (a->kind != EMBI_DI_FILL || b->kind != EMBI_DI_FILL || memcmp(pa, pb, offsetof(embi_ditem, styles) + sizeof a->styles) != 0 ||
+        memcmp(pa + r1, pb + r1, sizeof(embi_ditem) - r1) != 0) {
+        return false;
+    }
+    if (!fill_shape_of(tp, a, sa) || !fill_shape_of(tc, b, sb) || sa->n != sb->n) {
+        return false;
+    }
+    for (uint32_t k = 0; k < sa->n; k++) {
+        if (memcmp(sa->p[k].corner, sb->p[k].corner, sizeof sa->p[k].corner) != 0) { /* each corner, not the edges' */
+            return false;
+        }
+    }
+    return sa->eff[0] < sb->eff[2] && sb->eff[0] < sa->eff[2] && sa->eff[1] < sb->eff[3] && sb->eff[1] < sa->eff[3];
+}
+
+/* Damages what changed between the paired fills a (shape sa) and b (sb): for each part (the box, each clip) and each of its
+ * edges that moved, the strip between the edge's two places, as deep as the radius of the corners on that edge (a rounded
+ * corner follows its two edges), across what the two shapes leave, with the margin of the antialiased fringe. A pixel away from
+ * those strips has the same coverage of every part before and after, so the same color. Each strip is cut to the box of each
+ * shape (grown by the fringe where the edge is the fill's own), where that shape may draw. */
+static void fill_delta(dctx *c, const dtab *tp, const fill_shape *sa, const fill_shape *sb)
+{
+    const float pad = tp->fringe;
+    float ua[4], ub[4];
+    for (int e = 0; e < 4; e++) {
+        const float g = e < 2 ? -pad : pad;
+        ua[e] = sa->eff[e] + (sa->own[e] ? g : 0.0f);
+        ub[e] = sb->eff[e] + (sb->own[e] ? g : 0.0f);
+    }
+    for (uint32_t k = 0; k < sa->n; k++) {
+        const float *ra = sa->p[k].r, *rb = sb->p[k].r, *er = sa->p[k].er;
+        for (int e = 0; e < 4; e++) {
+            if (ra[e] == rb[e]) {
+                continue;
+            }
+            float lo = fminf(ra[e], rb[e]), hi = fmaxf(ra[e], rb[e]);
+            if (e < 2) {
+                hi += er[e];
+            } else {
+                lo -= er[e];
+            }
+            /* the strip, where either shape may draw */
+            const bool vertical = e % 2 == 0; /* an x edge: the strip runs down */
+            for (int side = 0; side < 2; side++) {
+                const float *u = side == 0 ? ua : ub;
+                const float s[4] = {vertical ? lo - pad : u[0], vertical ? u[1] : lo - pad, vertical ? hi + pad : u[2],
+                                    vertical ? u[3] : hi + pad};
+                push_rect(c, fmaxf(s[0], u[0]), fmaxf(s[1], u[1]), fminf(s[2], u[2]), fminf(s[3], u[3]));
+            }
+        }
+    }
+}
+
+/* Damages one stretch of unmatched items between two matched ones: sa[0, na) of the old list and sb[0, nb) of the new one. A
+ * fill of one side paired with a fill of the other (fill_pair, in order, each of the new side's fills once) damages what
+ * changed between the two (fill_delta) when the pairs keep their order; the other items damage their bounds. Both fills keep their place among the matched
+ * items around them, and the unmatched items between them are damaged whole. */
+static void diff_gap(dctx *c, dscratch *sc, dtab *tp, const uint32_t *sa, uint32_t na, dtab *tc, const uint32_t *sb, uint32_t nb)
+{
+    /* the new side's fills by their paint (kind, color, corners and the rest but where they are), each one's next in a bucket */
+    uint32_t nf = 0;
+    for (uint32_t k = 0; k < nb; k++) {
+        nf += tc->d->items.data[sb[k]].kind == EMBI_DI_FILL;
+    }
+    uint32_t cap = 0;
+    bool any_a = false;
+    for (uint32_t i = 0; i < na && !any_a; i++) {
+        any_a = tp->d->items.data[sa[i]].kind == EMBI_DI_FILL;
+    }
+    if (nf > 0 && any_a) {
+        cap = 8;
+        while (cap < 2u * nf) {
+            cap *= 2u;
+        }
+        embi_vec_reserve(&sc->head, cap);
+        sc->head.len = cap;
+        for (uint32_t q = 0; q < cap; q++) {
+            sc->head.data[q] = UINT32_MAX;
+        }
+        embi_vec_reserve(&sc->next, nb);
+        sc->next.len = nb;
+        for (uint32_t k = nb; k-- > 0;) {
+            const embi_ditem *b = &tc->d->items.data[sb[k]];
+            sc->next.data[k] = UINT32_MAX;
+            if (b->kind == EMBI_DI_FILL) {
+                const uint32_t q = (uint32_t)(b->colors[0] * 0x9E3779B1u) & (cap - 1u);
+                sc->next.data[k] = sc->head.data[q]; /* in order: the bucket's first is the earliest */
+                sc->head.data[q] = k;
+            }
+        }
+    }
+    /* each old fill's partner, in order */
+    if (cap > 0) {
+        embi_vec_reserve(&sc->pk, na);
+        sc->pk.len = na;
+    }
+    for (uint32_t i = 0; i < na; i++) {
+        const embi_ditem *a = &tp->d->items.data[sa[i]];
+        bool done = false;
+        if (cap > 0) {
+            sc->pk.data[i] = UINT32_MAX;
+        }
+        if (cap > 0 && a->kind == EMBI_DI_FILL) {
+            const uint32_t q = (uint32_t)(a->colors[0] * 0x9E3779B1u) & (cap - 1u);
+            uint32_t *link = &sc->head.data[q];
+            for (uint32_t k = *link; k != UINT32_MAX; link = &sc->next.data[k], k = *link) {
+                const embi_ditem *b = &tc->d->items.data[sb[k]];
+                fill_shape fa, fb;
+                if (fill_pair(tp, a, tc, b, &fa, &fb)) {
+                    *link = sc->next.data[k]; /* paired: out of the bucket */
+                    sc->next.data[k] = UINT32_MAX - 1u;
+                    sc->pk.data[i] = k;
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if (!done) {
+            add_unmatched(c, tp, sa[i]);
+        }
+    }
+    /* A pair keeps the strips only when it keeps its order among the other pairs: two fills that overlap and change their
+     * order change the color of the overlap, which no edge strip holds. A pair whose partner comes before the partner of an
+     * earlier pair, or after that of a later one, damages both boxes. */
+    if (cap > 0) {
+        embi_vec_reserve(&sc->pmin, na + 1u);
+        sc->pmin.len = na + 1u;
+        sc->pmin.data[na] = UINT32_MAX;
+        for (uint32_t i = na; i-- > 0;) {
+            const uint32_t k = sc->pk.data[i];
+            sc->pmin.data[i] = k < sc->pmin.data[i + 1] ? k : sc->pmin.data[i + 1];
+        }
+        uint32_t pmax = 0;
+        bool any = false;
+        for (uint32_t i = 0; i < na; i++) {
+            const uint32_t k = sc->pk.data[i];
+            if (k == UINT32_MAX) {
+                continue;
+            }
+            const bool ordered = (!any || pmax < k) && k < sc->pmin.data[i + 1];
+            pmax = !any || k > pmax ? k : pmax;
+            any = true;
+            fill_shape fa, fb;
+            if (ordered && fill_pair(tp, &tp->d->items.data[sa[i]], tc, &tc->d->items.data[sb[k]], &fa, &fb)) {
+                fill_delta(c, tp, &fa, &fb);
+            } else {
+                add_unmatched(c, tp, sa[i]);
+                add_unmatched(c, tc, sb[k]);
+            }
+        }
+    }
+    for (uint32_t k = 0; k < nb; k++) {
+        if (cap == 0 || sc->next.data[k] != UINT32_MAX - 1u) {
+            add_unmatched(c, tc, sb[k]);
+        }
+    }
 }
 
 /* Compares one pair of groups (the item indices sa of prev and sb of cur, in item order) by aligning their item hashes.
  * hp and hc are the per-item hashes of the two lists. */
-static void diff_group(dctx *c, dscratch *sc, const embi_dl *prev, const uint64_t *hp, const uint32_t *sa, uint32_t na,
-                       const embi_dl *cur, const uint64_t *hc, const uint32_t *sb, uint32_t nb)
+static void diff_group(dctx *c, dscratch *sc, dtab *tp, const uint64_t *hp, const uint32_t *sa, uint32_t na, dtab *tc,
+                       const uint64_t *hc, const uint32_t *sb, uint32_t nb)
 {
     if (na == 0 && nb == 0) {
         return;
@@ -604,28 +1341,51 @@ static void diff_group(dctx *c, dscratch *sc, const embi_dl *prev, const uint64_
     for (uint32_t j = 0; j < nb; j++) {
         sc->hb.data[j] = hc[sb[j]];
     }
-    lcs_match(sc->ha.data, na, sc->hb.data, nb, sc->ma.data, sc->mb.data, sc->exact);
-    uint32_t ua = 0, ub = 0;
-    for (uint32_t j = 0; j < na; j++) {
-        if (sc->ma.data[j] < 0) {
-            ua++;
-            add_unmatched(c, prev, sa[j]);
+    lcs_match(sc, sc->ha.data, na, sc->hb.data, nb, sc->ma.data, sc->mb.data);
+    /* the stretches of unmatched items between two matched ones (the match keeps the order of both sides) */
+    uint32_t i = 0, j = 0, ua = 0, ub = 0;
+    for (;;) {
+        uint32_t i1 = i, j1 = j;
+        while (i1 < na && sc->ma.data[i1] < 0) {
+            i1++;
         }
-    }
-    for (uint32_t j = 0; j < nb; j++) {
-        if (sc->mb.data[j] < 0) {
-            ub++;
-            add_unmatched(c, cur, sb[j]);
+        while (j1 < nb && sc->mb.data[j1] < 0) {
+            j1++;
         }
+        if (i1 > i || j1 > j) {
+            diff_gap(c, sc, tp, sa + i, i1 - i, tc, sb + j, j1 - j);
+            ua += i1 - i;
+            ub += j1 - j;
+        }
+        if (i1 >= na || j1 >= nb) {
+            /* the match is over on one side, so on both: what is left of the other is unmatched (none, for a valid match) */
+            for (uint32_t k = i1; k < na; k++) {
+                if (sc->ma.data[k] >= 0) {
+                    continue;
+                }
+                add_unmatched(c, tp, sa[k]);
+                ua++;
+            }
+            for (uint32_t k = j1; k < nb; k++) {
+                if (sc->mb.data[k] >= 0) {
+                    continue;
+                }
+                add_unmatched(c, tc, sb[k]);
+                ub++;
+            }
+            break;
+        }
+        i = i1 + 1;
+        j = j1 + 1;
     }
     c->out->changed += ua > ub ? ua : ub;
 }
 
-static void list_hashes(const embi_dl *d, u64vec *h)
+static void list_hashes(dtab *t, u64vec *h)
 {
-    u64_fill(h, d->items.len);
-    for (uint32_t i = 0; i < d->items.len; i++) {
-        h->data[i] = embi_layer_item_hash(d, i, 0.0f, 0.0f);
+    u64_fill(h, t->d->items.len);
+    for (uint32_t i = 0; i < t->d->items.len; i++) {
+        h->data[i] = item_hash_fast(t, i);
     }
 }
 
@@ -721,6 +1481,52 @@ void embi_damage_set_page_rects(embi_damage *out, const float (*r)[4], uint32_t 
     finish(out, (int32_t)view_w, (int32_t)view_h, false);
 }
 
+void embi_damage_init(embi_damage *d)
+{
+    memset(d, 0, sizeof *d);
+}
+
+static void dscratch_free(dscratch *sc)
+{
+    embi_vec_free(&sc->ha);
+    embi_vec_free(&sc->hb);
+    embi_vec_free(&sc->sp);
+    embi_vec_free(&sc->sc);
+    embi_vec_free(&sc->ma);
+    embi_vec_free(&sc->mb);
+    embi_vec_free(&sc->cp);
+    embi_vec_free(&sc->cc);
+    embi_vec_free(&sc->head);
+    embi_vec_free(&sc->next);
+    embi_vec_free(&sc->pk);
+    embi_vec_free(&sc->pmin);
+    embi_vec_free(&sc->lcs.ht);
+    embi_vec_free(&sc->lcs.dp);
+    embi_vec_free(&sc->lcs.pairs);
+}
+
+void embi_damage_free(embi_damage *d)
+{
+    if (d->scratch != nullptr) {
+        struct embi_damage_scratch *w = d->scratch;
+        dgroups_free(&w->gp);
+        dgroups_free(&w->gc);
+        dscratch_free(&w->sc);
+        dtab_free(&w->tp);
+        dtab_free(&w->tc);
+        embi_vec_free(&w->h);
+        embi_free(w, sizeof *w);
+        d->scratch = nullptr;
+    }
+    embi_vec_free(&d->rects);
+    embi_vec_free(&d->item_hash);
+    d->hash_valid = false;
+    d->full = false;
+    d->any = false;
+    d->area = 0;
+    d->changed = 0;
+}
+
 static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
                            uint32_t view_h, bool force_full, bool exact, bool kept)
 {
@@ -749,23 +1555,31 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
         return;
     }
     dctx c = {out, scale, vw, vh};
-    dgroups gp, gc;
-    memset(&gp, 0, sizeof gp);
-    memset(&gc, 0, sizeof gc);
-    dgroups_build(&gp, prev);
-    dgroups_build(&gc, cur);
-    dscratch sc;
-    memset(&sc, 0, sizeof sc);
-    sc.exact = exact;
-    u64vec hp = {nullptr, 0, 0}, hc = {nullptr, 0, 0};
-    const bool reuse = had_hashes && out->item_hash.len == prev->items.len;
-    if (reuse) {
-        hp = out->item_hash; /* taken over: the vector goes back below */
-        out->item_hash = (u64vec){nullptr, 0, 0};
-    } else {
-        list_hashes(prev, &hp);
+    if (out->scratch == nullptr) {
+        out->scratch = embi_calloc(1, sizeof *out->scratch);
     }
-    list_hashes(cur, &hc);
+    struct embi_damage_scratch *w = out->scratch;
+    dgroups *gpp = &w->gp, *gcp = &w->gc;
+    dgroups_build(gpp, prev);
+    dgroups_build(gcp, cur);
+    dscratch *scp = &w->sc;
+    scp->exact = exact;
+    dtab *tp = &w->tp, *tc = &w->tc;
+    dtab_begin(tp, prev, scale);
+    dtab_begin(tc, cur, scale);
+    /* hp: the hashes of prev (kept from the last compare, or made into the scratch); hc: those of cur, made into the vector the
+     * damage keeps for the next compare */
+    u64vec hp, hc = out->item_hash;
+    out->item_hash = (u64vec){nullptr, 0, 0};
+    const bool reuse = had_hashes && hc.len == prev->items.len;
+    if (reuse) {
+        hp = hc;
+        hc = w->h;
+    } else {
+        list_hashes(tp, &w->h);
+        hp = w->h;
+    }
+    list_hashes(tc, &hc);
     if (exact) {
         exact_hashes(prev, &hp);
         exact_hashes(cur, &hc);
@@ -774,6 +1588,8 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
      * indices of the rest, which must not damage them. Contexts that differ between two anchors are paired by position
      * and compared item by item (items aligned by hash too); the leftovers are damaged whole. The last group of each
      * list (the items no context covers) pairs with its counterpart. */
+    const dgroups gp = *gpp, gc = *gcp;
+    dscratch sc = *scp;
     uint32_t np = gp.groups - 1, nc = gc.groups - 1;
     u64_fill(&sc.sp, np);
     u64_fill(&sc.sc, nc);
@@ -791,7 +1607,7 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
         dgroup_seg(&gc, k, &seg, &n);
         sc.sc.data[k] = group_signature(hc.data, seg, n);
     }
-    lcs_match(sc.sp.data, np, sc.sc.data, nc, sc.cp.data, sc.cc.data, exact);
+    lcs_match(&sc, sc.sp.data, np, sc.sc.data, nc, sc.cp.data, sc.cc.data);
     uint32_t i = 0, j = 0;
     while (i < np || j < nc) {
         uint32_t i0 = i, j0 = j;
@@ -808,21 +1624,21 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
             uint32_t na, nb;
             dgroup_seg(&gp, i0 + k, &sa, &na);
             dgroup_seg(&gc, j0 + k, &sb, &nb);
-            diff_group(&c, &sc, prev, hp.data, sa, na, cur, hc.data, sb, nb);
+            diff_group(&c, &sc, tp, hp.data, sa, na, tc, hc.data, sb, nb);
         }
         for (uint32_t k = both; k < rp; k++) {
             const uint32_t *sa;
             uint32_t na;
             dgroup_seg(&gp, i0 + k, &sa, &na);
             out->changed += na;
-            add_group_all(&c, prev, sa, na);
+            add_group_all(&c, tp, sa, na);
         }
         for (uint32_t k = both; k < rc; k++) {
             const uint32_t *sb;
             uint32_t nb;
             dgroup_seg(&gc, j0 + k, &sb, &nb);
             out->changed += nb;
-            add_group_all(&c, cur, sb, nb);
+            add_group_all(&c, tc, sb, nb);
         }
         if (i < np && j < nc) { /* an anchor: two identical contexts */
             i++;
@@ -835,26 +1651,25 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
     uint32_t na, nb;
     dgroup_seg(&gp, np, &sa, &na);
     dgroup_seg(&gc, nc, &sb, &nb);
-    diff_group(&c, &sc, prev, hp.data, sa, na, cur, hc.data, sb, nb);
-    if (!exact && kept) {
-        /* the hashes of cur are those of the next compare's prev (exact hashes are not: they hold the chain of layers) */
-        embi_vec_free(&out->item_hash);
-        out->item_hash = hc;
-        hc = (u64vec){nullptr, 0, 0};
-        out->hash_valid = true;
+    diff_group(&c, &sc, tp, hp.data, sa, na, tc, hc.data, sb, nb);
+    /* a large match table is not kept between computes */
+    if (sc.lcs.dp.cap > 32768u) {
+        embi_vec_free(&sc.lcs.dp);
     }
-    embi_vec_free(&hp);
-    embi_vec_free(&hc);
-    embi_vec_free(&sc.ha);
-    embi_vec_free(&sc.hb);
-    embi_vec_free(&sc.sp);
-    embi_vec_free(&sc.sc);
-    embi_vec_free(&sc.ma);
-    embi_vec_free(&sc.mb);
-    embi_vec_free(&sc.cp);
-    embi_vec_free(&sc.cc);
-    dgroups_free(&gp);
-    dgroups_free(&gc);
+    if (sc.lcs.ht.cap > 8192u) {
+        embi_vec_free(&sc.lcs.ht);
+    }
+    if (sc.lcs.pairs.cap > 16384u) {
+        embi_vec_free(&sc.lcs.pairs);
+    }
+    *scp = sc; /* the vectors it grew */
+    /* the hashes of cur are those of the next compare's prev (exact hashes are not: they hold the chain of layers); the vector
+     * of prev's goes back to the scratch */
+    if (reuse) {
+        w->h = hp;
+    }
+    out->item_hash = hc;
+    out->hash_valid = !exact && kept;
     finish(out, vw, vh, exact);
     /* Filters and backdrop filters (R3a) read pixels beyond the item that changed (a blur spreads, a backdrop depends on
      * everything under it), so any change on a page that has them redraws the whole view. Pages without them are
@@ -892,13 +1707,19 @@ void embi_damage_add_images(embi_damage *d, const embi_dl *cur, float scale, uin
     }
     dctx c = {d, scale, (int32_t)view_w, (int32_t)view_h};
     uint32_t before = d->rects.len;
+    dtab t;
+    memset(&t, 0, sizeof t);
     for (uint32_t i = 0; i < cur->items.len; i++) {
         const embi_ditem *it = &cur->items.data[i];
         if (it->kind == EMBI_DI_IMAGE && match(user, embi_dl_url(cur, it->aux))) {
-            add_item(&c, cur, i);
+            if (t.d == nullptr) {
+                dtab_begin(&t, cur, scale);
+            }
+            add_item(&c, &t, i);
             d->changed++;
         }
     }
+    dtab_free(&t);
     if (d->rects.len != before) {
         finish(d, (int32_t)view_w, (int32_t)view_h, false);
     }

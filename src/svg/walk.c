@@ -136,6 +136,7 @@ bool svg_ref_id(embi_str t, embi_str *id)
 
 embi_element *svg_ref_element(const embi_document *doc, embi_str ref)
 {
+    svg_icache_note_ref();
     embi_str id;
     if (doc == nullptr || !svg_ref_id(ref, &id)) {
         return nullptr;
@@ -491,10 +492,12 @@ uint32_t svg_em_xform(svg_ctx *c, const float m[6])
     if (d->xforms.len > 0 && d->xforms.len - 1u >= d->xf_keep) {
         const embi_dxform *l = &d->xforms.data[d->xforms.len - 1];
         if (memcmp(l->m, x.m, sizeof x.m) == 0 && l->scroll == x.scroll) {
+            svg_icache_note_xform(m, d->xforms.len - 1);
             return d->xforms.len - 1;
         }
     }
     embi_vec_push(&d->xforms, x);
+    svg_icache_note_xform(m, d->xforms.len - 1);
     return d->xforms.len - 1;
 }
 

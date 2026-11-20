@@ -188,6 +188,8 @@ struct embi_paint_cache {
     bool rigid0;          /* the master depended on the scroll offsets when the call began (scroll_rigid) */
     embi_dl old;          /* rebuild_whole: the master it builds over, kept until the contexts built again are compared */
     embi_thash thash;     /* the content hashes of the text items of the layout the master is for */
+    struct embi_svg_icache *svgc; /* the items of inline svg subtrees, by content (svg.h): kept across layouts */
+    embi_hashmap ctl_phase;       /* EMBER_VERIFY_INCREMENTAL: the caret phase each control was painted with (embi_pst) */
     EMBI_VEC(bunit) b_units; /* rebuild_batch: the contexts it builds, and the arrays it assembles the list after in */
     embi_pctx_vec b_rec;
     embi_prec_vec b_prec;
@@ -208,6 +210,8 @@ embi_paint_cache *embi_paint_cache_create(void)
     embi_paint_cache *c = embi_calloc(1, sizeof *c);
     embi_dl_init(&c->master);
     c->ctlc = embi_ctlc_create();
+    c->svgc = embi_svg_icache_create();
+    embi_hashmap_init(&c->ctl_phase);
     return c;
 }
 
@@ -252,6 +256,8 @@ void embi_paint_cache_free(embi_paint_cache *c)
     embi_vec_free(&c->targets);
     embi_pscratch_free(&c->sc);
     embi_ctlc_free(c->ctlc);
+    embi_svg_icache_free(c->svgc);
+    embi_hashmap_free(&c->ctl_phase);
     embi_vec_free(&c->s_items);
     embi_vec_free(&c->s_ctxs);
     embi_vec_free(&c->s_rec);
@@ -767,6 +773,8 @@ static bool full_build(embi_paint_cache *c, const embi_layout_engine *e, const e
     p.ctlc = c->ctlc;
     p.sc = &c->sc;
     p.thash = &c->thash;
+    p.svgc = c->svgc;
+    p.ctl_phase = embi_incr_verify_mode() != 0 ? &c->ctl_phase : nullptr;
     uint32_t vclip;
     if (!embi_paint_begin(&p, m, e, doc, cfg, true, &vclip)) {
         return false;
@@ -796,6 +804,8 @@ static void build_fresh(embi_paint_cache *c, const embi_layout_engine *e, const 
     p.unrec = fun;
     p.ctlc = c->ctlc;
     p.sc = &c->sc;
+    p.ctl_phase = &c->ctl_phase; /* each control in the phase the list it is compared with shows it in */
+    p.ctl_phase_replay = true;
     uint32_t vclip;
     if (!embi_paint_begin(&p, fresh, e, doc, cfg, true, &vclip)) {
         return;
@@ -1152,6 +1162,8 @@ static bool rebuild_ctx(embi_paint_cache *c, const embi_layout_engine *e, const 
     p.ctlc = c->ctlc;
     p.sc = &c->sc;
     p.thash = &c->thash;
+    p.svgc = c->svgc;
+    p.ctl_phase = embi_incr_verify_mode() != 0 ? &c->ctl_phase : nullptr;
     uint32_t vclip;
     bool ok = embi_paint_begin(&p, &s, e, doc, cfg, false, &vclip);
     if (ok) {
@@ -1366,6 +1378,8 @@ static bool plan_open(embi_paint_cache *c, const embi_layout_engine *e, const em
     pl->p.sc = &c->sc;
     pl->p.ctlc = c->ctlc;
     pl->p.thash = &c->thash;
+    pl->p.svgc = c->svgc;
+    pl->p.ctl_phase = embi_incr_verify_mode() != 0 ? &c->ctl_phase : nullptr;
     pl->scale = cfg != nullptr && cfg->scale > 0.0f ? cfg->scale : 1.0f;
     uint32_t vclip;
     if (!embi_paint_begin(&pl->p, &pl->s, e, doc, cfg, false, &vclip)) {
@@ -2365,6 +2379,8 @@ static bool rebuild_batch(embi_paint_cache *c, const embi_layout_engine *e, cons
     p.ctlc = c->ctlc;
     p.sc = &c->sc;
     p.thash = &c->thash;
+    p.svgc = c->svgc;
+    p.ctl_phase = embi_incr_verify_mode() != 0 ? &c->ctl_phase : nullptr;
     uint32_t vclip;
     const bool begun = embi_paint_begin(&p, &s, e, doc, cfg, false, &vclip);
     bool ok = begun;
@@ -4423,7 +4439,8 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
             c->pdmg.data[0] = u;
         }
     }
-    if (used && embi_incr_verify_mode() != 0) {
+    if (embi_incr_verify_mode() != 0) {
+        /* a full build is checked too: it takes kept items (the svg item cache) where a fresh build walks */
         embi_dl fresh;
         memset(&fresh, 0, sizeof fresh);
         embi_prec_vec fprec = {0};
@@ -4432,7 +4449,8 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
         build_fresh(c, e, doc, cfg, &fresh, &fprec, &fun);
         const char *diff = nullptr;
         if (!embi_dl_equal_scrolled(out, &fresh)) {
-            embi_incr_verify_fail("paint: an incrementally rebuilt display list differs from a full build");
+            embi_incr_verify_fail(used ? "paint: an incrementally rebuilt display list differs from a full build"
+                                       : "paint: a display list built with kept items differs from a fresh build");
         } else if ((diff = state_diff(c, out, &fprec, &fun)) != nullptr) {
             embi_incr_verify_fail(diff);
         } else if (c->dmg_ok && prev_len <= prev_list->items.len) {

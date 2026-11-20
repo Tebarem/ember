@@ -238,6 +238,12 @@ typedef struct embi_pst {
     uint64_t run_epoch;           /* the layout's run epoch the build is for */
     embi_pscratch *sc;            /* the scratch of the walk kept by the caller across builds, or nullptr */
     embi_thash *thash;            /* the content hashes of text kept by the caller, or nullptr */
+    struct embi_svg_icache *svgc; /* the items of inline svg subtrees kept by the caller (svg.h), or nullptr */
+    /* EMBER_VERIFY_INCREMENTAL: the caret blink phase each control was painted with, by element (nullptr: not kept). A build
+     * that compares with the list writes it; the fresh build of the check (ctl_phase_replay) paints each control in the
+     * phase the list shows it in, since the phase follows the clock and two builds may fall on both sides of a blink. */
+    embi_hashmap *ctl_phase;
+    bool ctl_phase_replay;
 } embi_pst;
 
 /* W6b: the setup of embi_paint_document, split so that paint/incr.c can build one stacking context again. begin fills p

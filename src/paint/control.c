@@ -170,6 +170,20 @@ static void option_label_sb(const embi_element *opt, embi_sb *out)
     embi_sb_free(&raw);
 }
 
+/* The caret blink phase of a control the build paints (see embi_pst.ctl_phase): kept, or taken from what was kept. */
+static void ctl_phase(embi_pst *p, const embi_element *el, embi_paint_ctl *c)
+{
+    if (p->ctl_phase == nullptr) {
+        return;
+    }
+    uint64_t v = 0;
+    if (!p->ctl_phase_replay) {
+        (void)embi_hashmap_put(p->ctl_phase, (uint64_t)(uintptr_t)el, c->caret_on ? 1u : 0u);
+    } else if (embi_hashmap_get(p->ctl_phase, (uint64_t)(uintptr_t)el, &v)) {
+        c->caret_on = v != 0;
+    }
+}
+
 /* The state of el: from the callback when it knows the element, else from the attributes (the strings go into sb). */
 static void ctl_state(embi_layout_control_fn fn, void *user, const embi_element *el, embi_paint_ctl *c, embi_sb *sb)
 {
@@ -1239,6 +1253,7 @@ void embi_pb_control_pre(embi_pst *p, const embi_frag *f, const embi_box *b, con
     embi_paint_ctl c;
     embi_sb sb = {0};
     ctl_state(p->ctl_fn, p->ctl_user, b->el, &c, &sb);
+    ctl_phase(p, b->el, &c);
     paint_chrome_pre(p, s, &c, bb, xf, clip);
     embi_sb_free(&sb);
 }
@@ -1252,6 +1267,7 @@ void embi_pb_control(embi_pst *p, const embi_frag *f, const embi_box *b, const e
     embi_paint_ctl c;
     embi_sb sb = {0};
     ctl_state(p->ctl_fn, p->ctl_user, b->el, &c, &sb);
+    ctl_phase(p, b->el, &c);
     p->ctl_flags |= EMBI_PRF_CTL | (c.focused ? EMBI_PRF_FOCUSED : 0u);
     bool chrome = !appearance_none(s);
     float fs = embi_pb_fontsize(s);

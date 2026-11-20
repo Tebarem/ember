@@ -1149,4 +1149,54 @@ EMB_TEST(text_that_changes_gets_the_hash_of_its_new_text)
     ph_free(&h);
 }
 
+/* A focused text field whose caret blinks on every state query: the phase follows the clock, so two builds made one after the
+ * other may show it in either phase. */
+static bool blink_hook(void *user, const embi_element *el, void *out)
+{
+    const embi_attr *a = embi_el_get_attribute((embi_element *)(uintptr_t)el, (embi_str){"id", 2});
+    if (a == nullptr || !embi_dstr_eq_utf8(a->value, (embi_str){"in", 2})) {
+        return false;
+    }
+    uint32_t *calls = user;
+    embi_paint_ctl *c = out;
+    memset(c, 0, sizeof *c);
+    c->kind = EMBI_PCTL_TEXT;
+    c->focused = true;
+    c->caret_on = (((*calls)++ / 2u) & 1u) != 0; /* a build asks twice (the chrome, then the content) */
+    c->text = "abc";
+    c->text_len = 3;
+    c->caret = 3;
+    c->sel_a = c->sel_b = 3;
+    c->hot = -1;
+    return true;
+}
+
+/* EMBER_VERIFY_INCREMENTAL compares each list with a fresh build: the fresh build paints each control in the blink phase the
+ * list shows it in, so a blink between the two builds is no mismatch, full build or not. */
+EMB_TEST(the_verify_build_paints_the_caret_in_the_phase_of_the_list)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    ph h = ph_make("<div>a field <input id=in value=abc> and text</div><div id=x>x</div>", "");
+    uint32_t calls = 0;
+    embi_layout_set_control_hook(h.eng, blink_hook, &calls);
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cfg cfg = {nullptr, nullptr, 0xFF1A73E8u, 800.0f, 600.0f, 1.0f};
+    embi_dl out;
+    embi_dl_init(&out);
+    for (int i = 0; i < 4; i++) {
+        embi_paint_document_incr(c, &out, h.eng, h.doc, &cfg, false);
+        set_class(&h, "x", (i & 1) == 0 ? "r" : "g");
+        embi_style_resolve_document(h.style, h.doc);
+        (void)embi_layout_document(h.eng, h.doc);
+        embi_paint_document_incr(c, &out, h.eng, h.doc, &cfg, true);
+    }
+    EMB_CHECK(calls >= 8);
+    EMB_CHECK(embi_incr_verify_failures() == fails0);
+    embi_incr_set_verify(0);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
 EMB_TEST_MAIN()
