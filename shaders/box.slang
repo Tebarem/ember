@@ -637,6 +637,11 @@ float4 fsMain(VSOut i) : SV_Target
                                    px);
         }
         cov = max(cov - innerCov, 0.0);
+        if (cov <= 0.0) {
+            // Inside the hole (or outside the outer edge): nothing of the border reaches this pixel, and the work below
+            // (the side, its neighbors and their patterns) would be multiplied by zero.
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
 
         // CSS splits the border into four trapezoids along the lines from each outer corner to
         // the matching inner corner. s1..s4 are the signed cross products for those four lines.

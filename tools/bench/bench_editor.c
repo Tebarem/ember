@@ -7,7 +7,7 @@
  * setTimeout(0) task and re-renders its panels, reading layout in between: those reads force synchronous layouts).
  *
  *   bench_editor [--bundle DIR] [--messages FILE] [--rounds N] [--in-flight N] [--gpu-load N] [--hover N] [--caret N]
- *                [--scroll N] [--drag N] [--budget MS] [--system-fonts] [--quiet] [--verbose]
+ *                [--scroll N] [--drag N] [--gpu-split] [--budget MS] [--system-fonts] [--quiet] [--verbose]
  *
  * --bundle DIR     the editor bundle (index.html and its scripts and styles; default ../falcon-editor-bundle)
  * --messages FILE  the messages (default ../editor_edit_messages.jsonl)
@@ -19,6 +19,8 @@
  *                  mousemove) over N moves of 3 px, one frame after each, as a host that sends one merged move per update:
  *                  the cost of each move (the hit test, the page's handlers, the layouts they force) and of each frame
  *                  (its style, layout and display list, the observers' layouts), averaged over the moves after the first
+ * --gpu-split      with --drag: before the button is released, splits the GPU time of the last drag frame (fixed part, part per
+ *                  pixel, one kind of item at a time, several rects; the method is above split_draw)
  * --hover N        after the messages: N mouse moves in a sweep along a line through the toolbar buttons, the tabs and the rows of
  *                   the hierarchy (the rules of editor.css that have a :hover), one move and one frame at a time
  * --caret N         after the messages: focuses the hierarchy's search field and renders N frames paced at 60 Hz. The caret
@@ -487,6 +489,219 @@ static void why_text(uint32_t why, char *out, size_t cap)
     }
 }
 
+/* --gpu-split: where the GPU time of the drag's last frame goes (printed once, before the button is released). Each figure
+ * is the fence time (submit to signal, nothing else in flight) of a draw of the view's current list straight through the
+ * renderer over a damage of its own: 40 draws after 4 unmeasured ones, min / p50 / p95 / max. The damage and the list are
+ * those of the last drag frame; the view's pixels stay what the list shows, because every draw repaints what it covers from
+ * the same list. For one kind of item at a time, the list is copied with the other kinds made invisible (a fill with no
+ * alpha). */
+#define SPLIT_REPS 40
+
+static double split_draw(SDL_GPUDevice *dev, emb_view *v, const embi_dl *dl, const embi_damage *dm, embi_gfx_stats *gs)
+{
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(dev);
+    embi_gfx_target t = {0};
+    t.tex = v->tex;
+    t.w = v->dev_w;
+    t.h = v->dev_h;
+    t.scale = v->scale;
+    t.clear_rgba = embi_doc_canvas_rgba(v->doc);
+    memset(gs, 0, sizeof *gs);
+    (void)embi_gfx_draw(v->gfx, cmd, &t, dl, dm, embi_doc_group_mode, gs);
+    const uint64_t ts = SDL_GetPerformanceCounter();
+    SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    SDL_WaitForGPUFences(dev, true, &f, 1);
+    const double ms = ticks_ms(SDL_GetPerformanceCounter() - ts);
+    SDL_ReleaseGPUFence(dev, f);
+    return ms;
+}
+
+static void split_report(SDL_GPUDevice *dev, emb_view *v, const char *name, const embi_dl *dl, const embi_damage *dm)
+{
+    double ms[SPLIT_REPS];
+    embi_gfx_stats gs;
+    for (int i = 0; i < 4; i++) {
+        (void)split_draw(dev, v, dl, dm, &gs);
+    }
+    for (int i = 0; i < SPLIT_REPS; i++) {
+        ms[i] = split_draw(dev, v, dl, dm, &gs);
+    }
+    const double mn = bb_quant(ms, SPLIT_REPS, 0.0001), p50 = bb_quant(ms, SPLIT_REPS, 0.5),
+                 p95 = bb_quant(ms, SPLIT_REPS, 0.95), mx = bb_quant(ms, SPLIT_REPS, 1.0);
+    printf("  %-34s area %8" PRIu64 "  min %.3f p50 %.3f p95 %.3f max %.3f ms  (recorded %u reused %u culled %u, draws %u)\n",
+           name, dm->area, mn, p50, p95, mx, gs.items_recorded, gs.items_reused, gs.items_culled, gs.draw_calls);
+}
+
+/* A damage of the n device rects r (x0, y0, x1, y1, at most 8), at scale 1 (the bench view's). */
+static void split_rects(embi_damage *d, const int (*r)[4], uint32_t n)
+{
+    float pr[8][4];
+    for (uint32_t i = 0; i < n && i < 8; i++) {
+        for (int k = 0; k < 4; k++) {
+            pr[i][k] = (float)r[i][k];
+        }
+    }
+    embi_damage_init(d);
+    embi_damage_set_page_rects(d, pr, n, 1.0f, 0xFFFFu, 0xFFFFu);
+}
+
+/* A copy of dl whose drawable items stay visible only where keep[kind] says so (the others become fills with no alpha). */
+static embi_dl split_masked(const embi_dl *dl, const bool keep[32])
+{
+    embi_dl m = *dl;
+    m.items.data = SDL_malloc((dl->items.len > 0 ? dl->items.len : 1u) * sizeof *m.items.data);
+    m.items.cap = dl->items.len;
+    memcpy(m.items.data, dl->items.data, (size_t)dl->items.len * sizeof *m.items.data);
+    for (uint32_t i = 0; i < m.items.len; i++) {
+        embi_ditem *it = &m.items.data[i];
+        if (it->kind == EMBI_DI_LAYER_BEGIN || it->kind == EMBI_DI_LAYER_END || it->kind == EMBI_DI_BACKDROP ||
+            keep[(uint32_t)it->kind & 31u]) {
+            continue;
+        }
+        it->kind = EMBI_DI_FILL;
+        it->colors[0] = 0;
+    }
+    return m;
+}
+
+static void split_bench(SDL_GPUDevice *dev, emb_view *v)
+{
+    const embi_dl *dl = &v->dl[v->cur];
+    const embi_damage *dm = &v->damage;
+    printf("\ngpu split of the last drag frame: %u items, damage %u rect(s), area %" PRIu64 " of %" PRIu64 "\n", dl->items.len,
+           dm->rects.len, dm->area, (uint64_t)v->dev_w * v->dev_h);
+    int bb[4] = {1 << 30, 1 << 30, -(1 << 30), -(1 << 30)};
+    for (uint32_t k = 0; k < dm->rects.len; k++) {
+        const embi_drect *q = &dm->rects.data[k];
+        printf("  rect %u: %d,%d - %d,%d\n", k, q->x0, q->y0, q->x1, q->y1);
+        bb[0] = SDL_min(bb[0], q->x0);
+        bb[1] = SDL_min(bb[1], q->y0);
+        bb[2] = SDL_max(bb[2], q->x1);
+        bb[3] = SDL_max(bb[3], q->y1);
+    }
+    /* Items by kind; and the overdraw of those without a transform: their rects (page px, scale 1) inside the damage's box,
+     * summed, over the box's area (a rough figure: a border or a text fills part of its rect only). */
+    uint32_t cnt[32] = {0}, in[32] = {0}, moved[32] = {0};
+    double covered[32] = {0};
+    for (uint32_t i = 0; i < dl->items.len; i++) {
+        const embi_ditem *it = &dl->items.data[i];
+        const uint32_t kd = (uint32_t)it->kind & 31u;
+        cnt[kd]++;
+        if (it->xform != 0) {
+            moved[kd]++;
+            continue;
+        }
+        const float ix0 = SDL_max(it->rect[0], (float)bb[0]), iy0 = SDL_max(it->rect[1], (float)bb[1]);
+        const float ix1 = SDL_min(it->rect[0] + it->rect[2], (float)bb[2]);
+        const float iy1 = SDL_min(it->rect[1] + it->rect[3], (float)bb[3]);
+        if (ix1 > ix0 && iy1 > iy0) {
+            in[kd]++;
+            covered[kd] += (double)(ix1 - ix0) * (double)(iy1 - iy0);
+        }
+    }
+    const double barea = SDL_max((double)(bb[2] - bb[0]) * (double)(bb[3] - bb[1]), 1.0);
+    for (uint32_t kd = 0; kd < 32; kd++) {
+        if (cnt[kd] > 0) {
+            printf("  items of kind %2u: %4u (%u with a transform), %u untransformed ones in the box cover %.2f x its area\n", kd,
+                   cnt[kd], moved[kd], in[kd], covered[kd] / barea);
+        }
+    }
+
+    printf("  the frame as it is, three times (the noise of the method):\n");
+    for (int i = 0; i < 3; i++) {
+        split_report(dev, v, "real damage", dl, dm);
+    }
+    {
+        double ms[40];
+        for (int i = 0; i < 44; i++) {
+            SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(dev);
+            const uint64_t ts = SDL_GetPerformanceCounter();
+            SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+            SDL_WaitForGPUFences(dev, true, &f, 1);
+            if (i >= 4) {
+                ms[i - 4] = ticks_ms(SDL_GetPerformanceCounter() - ts);
+            }
+            SDL_ReleaseGPUFence(dev, f);
+        }
+        printf("  %-34s p50 %.3f p95 %.3f ms\n", "empty command buffer", bb_quant(ms, 40, 0.5), bb_quant(ms, 40, 0.95));
+    }
+    printf("  the fixed part and the part per pixel (the same list):\n");
+    embi_damage d;
+    static const int one[1][4] = {{5, 5, 6, 6}};
+    split_rects(&d, one, 1);
+    split_report(dev, v, "1 px damage", dl, &d);
+    embi_damage_free(&d);
+    static const int small[1][4] = {{5, 5, 69, 69}};
+    split_rects(&d, small, 1);
+    split_report(dev, v, "64x64 damage", dl, &d);
+    embi_damage_free(&d);
+    static const int pcts[] = {100, 50, 25, 10};
+    for (int i = 0; i < 4; i++) {
+        char nm[48];
+        const int r[1][4] = {{bb[0], bb[1], bb[0] + (bb[2] - bb[0]) * pcts[i] / 100, bb[3]}};
+        SDL_snprintf(nm, sizeof nm, "box, %d%% of its width", pcts[i]);
+        split_rects(&d, r, 1);
+        split_report(dev, v, nm, dl, &d);
+        embi_damage_free(&d);
+    }
+    for (int i = 1; i < 4; i++) {
+        char nm[48];
+        const int r[1][4] = {{bb[0], bb[1], bb[2], bb[1] + (bb[3] - bb[1]) * pcts[i] / 100}};
+        SDL_snprintf(nm, sizeof nm, "box, %d%% of its height", pcts[i]);
+        split_rects(&d, r, 1);
+        split_report(dev, v, nm, dl, &d);
+        embi_damage_free(&d);
+    }
+    embi_damage_init(&d);
+    embi_damage_set_full(&d, v->dev_w, v->dev_h, 1);
+    split_report(dev, v, "the whole view (full redraw)", dl, &d);
+    embi_damage_free(&d);
+
+    printf("  several rects (the renderer draws sparse ones one by one, in one pass):\n");
+    {
+        const int two[2][4] = {{10, 40, 210, 140}, {1000, 600, 1200, 700}};
+        split_rects(&d, two, 2);
+        split_report(dev, v, "2 rects of 200x100, far apart", dl, &d);
+        embi_damage_free(&d);
+        const int one_box[1][4] = {{10, 40, 1200, 700}};
+        split_rects(&d, one_box, 1);
+        split_report(dev, v, "their bounding box", dl, &d);
+        embi_damage_free(&d);
+    }
+
+    /* One kind at a time, recorded item by item (the retained scene would draw its chunks as they are). */
+    printf("  one kind of item at a time (real damage, retained scene off):\n");
+    embi_gfx_set_retained(v->gfx, false, false);
+    bool keep[32] = {false};
+    embi_dl none = split_masked(dl, keep);
+    split_report(dev, v, "no items (the clear and the frame)", &none, dm);
+    SDL_free(none.items.data);
+    for (uint32_t kd = 0; kd < 32; kd++) {
+        if (cnt[kd] == 0 || kd == EMBI_DI_LAYER_BEGIN || kd == EMBI_DI_LAYER_END || kd == EMBI_DI_BACKDROP) {
+            continue;
+        }
+        char nm[48];
+        memset(keep, 0, sizeof keep);
+        keep[kd] = true;
+        embi_dl only = split_masked(dl, keep);
+        SDL_snprintf(nm, sizeof nm, "only kind %u (%u items)", kd, cnt[kd]);
+        split_report(dev, v, nm, &only, dm);
+        SDL_free(only.items.data);
+        for (uint32_t k = 0; k < 32; k++) {
+            keep[k] = true;
+        }
+        keep[kd] = false;
+        embi_dl without = split_masked(dl, keep);
+        SDL_snprintf(nm, sizeof nm, "all but kind %u", kd);
+        split_report(dev, v, nm, &without, dm);
+        SDL_free(without.items.data);
+    }
+    split_report(dev, v, "all kinds (retained scene off)", dl, dm);
+    embi_gfx_set_retained(v->gfx, true, false);
+}
+
+static bool g_split;
+
 /* --drag: the per-update cost of dragging the left splitter. Each update is one mousemove (the host merged the moves of its
  * frame) and one frame. Printed per move with --verbose; the averages skip the first move (the press's styles). */
 static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, int n, bool verbose)
@@ -539,10 +754,10 @@ static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, 
                    vs.display_list_ms, vs.paint_ms, rs.last_restyled, rs.last_custom_only);
             char why[256];
             why_text(v->dbg.pwhy, why, sizeof why);
-            printf("; paint %s (rebuilt %u, items %u)%s%s; items recorded %u, passes %u/%u draws %u, damage %" PRIu64 ", damage ms %.2f, upload %" PRIu64 " B, batches %u, culled %u%s\n",
+            printf("; paint %s (rebuilt %u, items %u)%s%s; items recorded %u, passes %u/%u draws %u, damage %" PRIu64 ", damage ms %.2f, upload %" PRIu64 " B, batches %u, culled %u%s; gpu %.3f ms, damage rects %u\n",
                    pm_name(v->dbg.pmode), v->dbg.prebuilt, v->dbg.pitems, why[0] != 0 ? ", refused: " : "", why,
                    vs.items_recorded, vs.render_passes, vs.copy_passes, vs.gpu_draws, vs.damage_area, vs.damage_ms,
-                   vs.upload_bytes, vs.batches, vs.items_culled, vs.effects ? " fx" : "");
+                   vs.upload_bytes, vs.batches, vs.items_culled, vs.effects ? " fx" : "", g_last_gpu_ms, vs.damage_rects);
         }
         if (i < 0) {
             continue;
@@ -568,6 +783,9 @@ static void drag_bench(SDL_GPUDevice *dev, emb_view *v, embi_layout_engine *le, 
         for (int j = 0; j < EMBI_LAYOUT_PROF_KINDS; j++) {
             kinds[j] += p2.kinds[j] - p0.kinds[j];
         }
+    }
+    if (g_split) {
+        split_bench(dev, v);
     }
     emb_view_mouse_button(v, x0, y, EMB_BUTTON_PRIMARY, false, 0);
     (void)run_until_idle(dev, v, le, &t);
@@ -616,6 +834,8 @@ int main(int argc, char **argv)
             g_budget_ms = atof(argv[++i]);
         } else if (strcmp(argv[i], "--system-fonts") == 0) {
             system_fonts = true;
+        } else if (strcmp(argv[i], "--gpu-split") == 0) {
+            g_split = true;
         } else if (strcmp(argv[i], "--quiet") == 0) {
             quiet = true;
         } else if (strcmp(argv[i], "--verbose") == 0) {
@@ -628,7 +848,7 @@ int main(int argc, char **argv)
             g_gpu_load = SDL_max(n, 0);
         } else {
             fprintf(stderr, "usage: %s [--bundle DIR] [--messages FILE] [--rounds N] [--in-flight N] [--gpu-load N] [--hover N] [--caret N] "
-                            "[--scroll N] [--drag N] [--budget MS] [--system-fonts] [--quiet] [--verbose]\n", argv[0]);
+                            "[--scroll N] [--drag N] [--gpu-split] [--budget MS] [--system-fonts] [--quiet] [--verbose]\n", argv[0]);
             return 0;
         }
     }

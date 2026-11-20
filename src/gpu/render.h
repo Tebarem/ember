@@ -86,6 +86,17 @@ typedef struct embi_dev_rect {
                                                   uint32_t height_px, float device_scale,
                                                   embi_dev_rect damage);
 
+/* The most rects embi_frame_region_rects takes. */
+#define EMBI_REGION_RECTS 8u
+
+/* Restricts the pixels a region frame (embi_frame_begin_region or embi_frame_begin_scene with region) draws to the n rects
+ * (device px), which must not overlap and must lie inside the damage the frame began with, the bounding box of the rects:
+ * what the damage holds outside them is left as it is, and the render pass draws every batch once per rect, each with its
+ * own scissor, in the same pass. Prims are still recorded and culled over the whole damage. n < 2 or n above
+ * EMBI_REGION_RECTS leaves the frame drawing its whole damage (one draw per batch). The pixels inside the rects are the
+ * ones the damage alone would give. Call it after the begin call and before embi_frame_end. */
+void embi_frame_region_rects(embi_frame *f, const embi_dev_rect *rects, uint32_t n);
+
 /* Adds a 2x3 transform, CSS order (a, b, c, d, e, f) in local CSS px. Returns its index, which
  * is 0 for the identity. Consecutive equal transforms share one index. */
 uint32_t embi_frame_xform(embi_frame *f, const float m[6]);

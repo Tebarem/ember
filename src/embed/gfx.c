@@ -53,6 +53,12 @@
  * row that each recorded EMBI_GFX_SCENE_MISS_ITEMS items or more, three times what they reused, send the next
  * EMBI_GFX_SCENE_SKIP_DRAWS draws the direct way. */
 #define EMBI_GFX_SCENE_MIN_DAMAGE 4u
+/* A region draw is drawn rect by rect (a scissor each, in one pass: a draw per batch and rect) when its rects leave out at
+ * least 1/4 of the target of the pixels of their bounding box, and cover at most 3/4 of the box. Fewer saved pixels (hover
+ * and scroll frames) cost less than the extra draws: those are drawn over the box, one draw per batch. */
+#define EMBI_GFX_RECTS_DENSITY_NUM 3u
+#define EMBI_GFX_RECTS_DENSITY_DEN 4u
+#define EMBI_GFX_RECTS_MIN_SAVED 4u
 #define EMBI_GFX_SCENE_MISS_ITEMS 256u
 #define EMBI_GFX_SCENE_SKIP_DRAWS 7u
 /* The cached layers of opacity groups: the bytes of textures they may hold, the frames a layer nobody drew stays, and how
@@ -197,6 +203,8 @@ typedef struct seg {
     float scale;
     bool region;
     embi_dev_rect rect;
+    embi_dev_rect rects[EMBI_REGION_RECTS]; /* a region draw: the disjoint rects inside rect that are drawn (nrects >= 2), else all of rect */
+    uint32_t nrects;
     bool clear_pending;       /* the next end clears (the first frame of a target) */
     uint32_t clear_rgba;
     embi_frame *f;
@@ -515,6 +523,9 @@ static void seg_begin(seg *s)
     if (s->f != nullptr) {
         /* LCD text needs an opaque backdrop in the same target: the root target when the canvas is
          * opaque. A layer starts transparent, so text in it is drawn gray. */
+        if (s->region && s->nrects >= 2u) {
+            embi_frame_region_rects(s->f, s->rects, s->nrects);
+        }
         embi_frame_set_text_aa(s->f, (embi_text_aa)s->gx->text_aa, s->gx->animating);
         embi_frame_set_opaque_backdrop(s->f, s->depth == 0 && (s->clear_rgba >> 24) == 0xFFu);
         memset(s->xmap, 0xFF, s->nx * sizeof *s->xmap);
@@ -3029,6 +3040,62 @@ uint64_t embi_gfx_verify_failures(embi_gfx *gx, uint64_t *draws)
     return gx->verify != nullptr ? gx->verify->failures : 0;
 }
 
+/* Grows the bounding box u of the rects added so far (any: there is one) by [x0, x1) x [y0, y1). Returns true. */
+static bool union_add(bool any, int32_t u[4], int32_t x0, int32_t y0, int32_t x1, int32_t y1)
+{
+    if (!any) {
+        u[0] = x0;
+        u[1] = y0;
+        u[2] = x1;
+        u[3] = y1;
+        return true;
+    }
+    u[0] = x0 < u[0] ? x0 : u[0];
+    u[1] = y0 < u[1] ? y0 : u[1];
+    u[2] = x1 > u[2] ? x1 : u[2];
+    u[3] = y1 > u[3] ? y1 : u[3];
+    return true;
+}
+
+/* The rects of a region draw as disjoint rects (device px, inside the target): each new one is joined with every rect it
+ * overlaps (their bounding box), until nothing overlaps; overflow when more than EMBI_REGION_RECTS remain. */
+typedef struct draw_rects {
+    embi_dev_rect r[EMBI_REGION_RECTS];
+    uint32_t n;
+    bool overflow;
+} draw_rects;
+
+static void draw_rects_add(draw_rects *d, int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t tw, int32_t th)
+{
+    x0 = x0 < 0 ? 0 : x0;
+    y0 = y0 < 0 ? 0 : y0;
+    x1 = x1 > tw ? tw : x1;
+    y1 = y1 > th ? th : y1;
+    if (d->overflow || x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    for (bool joined = true; joined;) {
+        joined = false;
+        for (uint32_t i = 0; i < d->n; i++) {
+            const embi_dev_rect *q = &d->r[i];
+            if (x0 < q->x + q->w && q->x < x1 && y0 < q->y + q->h && q->y < y1) {
+                x0 = q->x < x0 ? q->x : x0;
+                y0 = q->y < y0 ? q->y : y0;
+                x1 = q->x + q->w > x1 ? q->x + q->w : x1;
+                y1 = q->y + q->h > y1 ? q->y + q->h : y1;
+                d->r[i] = d->r[--d->n];
+                joined = true;
+                break;
+            }
+        }
+    }
+    if (d->n >= EMBI_REGION_RECTS) {
+        d->overflow = true;
+        return;
+    }
+    d->r[d->n++] = (embi_dev_rect){x0, y0, x1 - x0, y1 - y0};
+}
+
 /* One pass of a draw into target (the view's texture, or the verification's copy of it): retained records the root frames
  * into the scene; prep decides the groups' layers first (a second pass of the same draw reuses the first one's). */
 static bool draw_pass(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, SDL_GPUTexture *target,
@@ -3091,49 +3158,49 @@ static bool draw_pass(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_ta
         }
     } else {
         /* One region frame over the union of the damage rects: the list is replayed once (so its layers are rendered
-         * once per frame) and the items outside the union are culled. The pixels of the union that lie outside the
-         * rects are repainted from the same list, so they come out as they were. */
+         * once per frame) and the items outside the union are culled. The rects are also kept as a list of disjoint
+         * ones (overlapping ones joined); when they cover little of the union the frame draws each batch once per rect,
+         * so the pixels between them are not drawn at all, else the pixels of the union that lie outside the rects are
+         * repainted from the same list and come out as they were. */
         bool any = false;
         int32_t u[4] = {0, 0, 0, 0};
+        draw_rects dr;
+        dr.n = 0;
+        dr.overflow = false;
         for (uint32_t k = 0; k < dm->rects.len; k++) {
             const embi_drect *q = &dm->rects.data[k];
             if (q->x1 <= q->x0 || q->y1 <= q->y0) {
                 continue;
             }
-            if (!any) {
-                u[0] = q->x0;
-                u[1] = q->y0;
-                u[2] = q->x1;
-                u[3] = q->y1;
-                any = true;
-            } else {
-                u[0] = q->x0 < u[0] ? q->x0 : u[0];
-                u[1] = q->y0 < u[1] ? q->y0 : u[1];
-                u[2] = q->x1 > u[2] ? q->x1 : u[2];
-                u[3] = q->y1 > u[3] ? q->y1 : u[3];
-            }
+            any = union_add(any, u, q->x0, q->y0, q->x1, q->y1);
+            draw_rects_add(&dr, q->x0, q->y0, q->x1, q->y1, (int32_t)t->w, (int32_t)t->h);
         }
         for (uint32_t k = 0; k < gx->mprev.len; k++) {
             const irect *q = &gx->mprev.data[k];
             if (q->x1 <= q->x0 || q->y1 <= q->y0) {
                 continue;
             }
-            if (!any) {
-                u[0] = q->x0;
-                u[1] = q->y0;
-                u[2] = q->x1;
-                u[3] = q->y1;
-                any = true;
-            } else {
-                u[0] = q->x0 < u[0] ? q->x0 : u[0];
-                u[1] = q->y0 < u[1] ? q->y0 : u[1];
-                u[2] = q->x1 > u[2] ? q->x1 : u[2];
-                u[3] = q->y1 > u[3] ? q->y1 : u[3];
-            }
+            any = union_add(any, u, q->x0, q->y0, q->x1, q->y1);
+            draw_rects_add(&dr, q->x0, q->y0, q->x1, q->y1, (int32_t)t->w, (int32_t)t->h);
         }
         if (any) {
             s.region = true;
             s.rect = (embi_dev_rect){u[0], u[1], u[2] - u[0], u[3] - u[1]};
+            s.nrects = 0;
+            if (!dr.overflow && dr.n >= 2u) {
+                uint64_t sum = 0;
+                for (uint32_t k = 0; k < dr.n; k++) {
+                    sum += (uint64_t)(dr.r[k].w) * (uint64_t)(dr.r[k].h);
+                }
+                const uint64_t box = (uint64_t)(u[2] - u[0]) * (uint64_t)(u[3] - u[1]);
+                if (sum * EMBI_GFX_RECTS_DENSITY_DEN <= box * EMBI_GFX_RECTS_DENSITY_NUM &&
+                    (box - sum) * EMBI_GFX_RECTS_MIN_SAVED >= (uint64_t)t->w * t->h) {
+                    for (uint32_t k = 0; k < dr.n; k++) {
+                        s.rects[k] = dr.r[k];
+                    }
+                    s.nrects = dr.n;
+                }
+            }
             s.cull = true;
             s.cull_rect[0] = u[0];
             s.cull_rect[1] = u[1];
