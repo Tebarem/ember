@@ -2268,13 +2268,26 @@ static void focus_here(emb_view *view, bool focused)
 
 /* ------------------------------------------------------------------ autofocus */
 
+/* Whether the element has the autofocus attribute: what getAttribute("autofocus") finds (an attribute without a prefix whose
+ * local name is autofocus; an HTML element's names are lowercase), by atom, without looking the name up. */
+static bool has_autofocus(const embi_node *n)
+{
+    const embi_attrs *a = ((const embi_element *)n)->attrs;
+    for (uint32_t i = 0; a != nullptr && i < a->len; i++) {
+        if (a->entries[i].prefix == 0 && a->entries[i].name == EMBI_ATOM_autofocus) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* The first element in tree order below root (root included) with the autofocus attribute that may take the focus. At most
  * budget nodes are looked at (an insertion of a huge subtree stays cheap). */
 static embi_element *find_autofocus(embi_node *root, uint32_t budget)
 {
     embi_node *n = root;
     while (n != nullptr && budget-- > 0) {
-        if (embi_is_element(n) && has_attr(n, "autofocus") && embi_pf_focusable((const embi_element *)n)) {
+        if (embi_is_element(n) && has_autofocus(n) && embi_pf_focusable((const embi_element *)n)) {
             return (embi_element *)n;
         }
         if (n->first_child != nullptr) {

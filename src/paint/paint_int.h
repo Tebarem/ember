@@ -325,6 +325,13 @@ int embi_paint_ctx_matrix(embi_pst *p, const embi_frag *f, float kx, float ky, u
 /* incr.c: copies the part of the last list that the walk is about to make for box k in phase ph (EMBI_SEG_UNIT: as a unit) at
  * kx, ky under xf and clip, when the layout kept k's subtree and the part is the same; false when it must be walked. */
 bool embi_pkeep_copy(embi_pst *p, const embi_frag *k, int ph, float kx, float ky, uint32_t xf, uint32_t clip);
+/* incr.c: the walk entered the scroll container k (a scroll entry is made for it): the list before's entry of the same box, if
+ * that box was laid out again since (another fragment), is taken for k's, so that the parts below it can be copied. */
+void embi_pkeep_scroll(embi_pst *p, const embi_frag *k);
+/* incr.c: whether box b is not in the layout's record (it and the boxes below it were not laid out, changed or restyled) in a
+ * build that keeps parts; false in any other build. */
+bool embi_pkeep_kept(embi_pst *p, const struct embi_box *b);
+
 /* Whether the walk's state lets a part be recorded or copied (paint.c). */
 bool embi_pseg_plain(const embi_pst *p);
 /* makes the call of record r again (into p's list, which must share the tables of the list r was made in). */

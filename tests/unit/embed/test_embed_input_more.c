@@ -315,6 +315,22 @@ EMB_TEST(autofocus_at_parse_and_at_insertion)
         rig_close(v, g, rt);
     }
     {
+        /* The attribute set by a script (any case: an HTML element's attribute names are lowercase) before the element is
+         * inserted, and the first of two inserted together; a later insertion does not move the focus again. */
+        SETUP("<!doctype html><body><button id=x>x</button>");
+        (void)embi_view_update(v);
+        (void)run(v, "var a = document.createElement('input'); a.id = 'p'; a.setAttribute('AUTOFOCUS', ''); "
+                     "var b = document.createElement('input'); b.id = 'q'; b.autofocus = true; var f = "
+                     "document.createElement('div'); f.append(a, b); document.body.appendChild(f); true");
+        (void)embi_view_update(v);
+        EMB_CHECK_EQ_STR(run(v, "document.activeElement.id"), "p");
+        (void)run(v, "document.getElementById('x').focus(); document.body.insertAdjacentHTML('beforeend', "
+                     "'<input id=r autofocus>'); true");
+        (void)embi_view_update(v);
+        EMB_CHECK_EQ_STR(run(v, "document.activeElement.id"), "x");
+        rig_close(v, g, rt);
+    }
+    {
         /* An autofocus element that cannot take the focus is skipped. */
         SETUP("<!doctype html><body><input id=d autofocus disabled><input id=ok autofocus>");
         (void)embi_view_update(v);

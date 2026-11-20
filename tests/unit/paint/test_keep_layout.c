@@ -509,6 +509,199 @@ EMB_TEST(generated_changes_of_containers_equal_a_full_build)
     ph_free(&h);
 }
 
+/* ------------------------------------------------------------------ containers laid out again around kept content */
+
+/* A page of rows, then box (styled by style: a grid of fixed rows, whose children the layout cache gives back) above a block
+ * top in a flex column of fixed height (box takes what top leaves: a new height of top lays box out again without restyling
+ * it or moving it), then container. */
+static void around_page(char *buf, size_t cap, const char *style, const char *container)
+{
+    size_t k = (size_t)snprintf(buf, cap,
+                                "<style>html,body{margin:0} .r{height:12px;background:#eef} .c{display:grid;grid-auto-rows:15px;"
+                                "width:300px;background:#ffe} .c>div{height:14px;flex:none;background:#eef;border-bottom:1px solid "
+                                "#99c} #wrap{display:flex;flex-direction:column;height:120px} #top{height:20px;flex:none;background:#ccc}"
+                                "#box{flex:1 1 0;min-height:0}%s</style>%s<div id=wrap><div id=box class=c>",
+                                style, k_rows);
+    for (int i = 0; i < 10; i++) {
+        /* the fourth is a step 6 unit (positioned), whose clip is box's */
+        k += (size_t)snprintf(buf + k, cap - k, "<div%s>inner %d <b>b</b></div>", i == 3 ? " style=position:relative;left:2px" : "",
+                              i);
+    }
+    (void)snprintf(buf + k, cap - k, "</div><div id=top></div></div>%s", container);
+}
+
+/* A scroll container that shrinks is laid out again (a new fragment), while its content stays: the parts inside it are still
+ * copied, under the new container's scroll entry. */
+EMB_TEST(a_resized_scroll_container_keeps_its_content)
+{
+    char page[4096];
+    around_page(page, sizeof page, "#box{overflow:auto}", "");
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    embi_frag *f = (embi_frag *)frag_of(embi_layout_root(h.eng, h.doc), ph_id(&h, "box"));
+    EMB_REQUIRE(f != nullptr);
+    embi_layout_frag_set_scroll(h.eng, h.doc, f, 0.0f, 7.5f);
+    keep_paint(&h, c, &out, true); /* the list before has the offset */
+    set_attr(&h, "top", "style", "height:40px");
+    embi_paint_keep_stats st = keep_once(&h, c, &out);
+    SDL_Log("resized scroll container: parts %u items %u painted %u rescrolled %u empties %u", st.parts, st.items, st.painted,
+            st.rescrolled, st.empties);
+    EMB_CHECK(equals_full(&h, &out));
+    EMB_CHECK_EQ_INT((int)st.builds, 2);
+    EMB_CHECK(st.rescrolled >= 1u);
+    EMB_CHECK(st.parts >= 10u + 4u); /* its rows and the rows above it */
+    /* and scrolled again, then smaller */
+    f = (embi_frag *)frag_of(embi_layout_root(h.eng, h.doc), ph_id(&h, "box"));
+    EMB_REQUIRE(f != nullptr);
+    embi_layout_frag_set_scroll(h.eng, h.doc, f, 0.0f, 31.25f);
+    keep_paint(&h, c, &out, true);
+    set_attr(&h, "top", "style", "height:10.5px");
+    st = keep_once(&h, c, &out);
+    EMB_CHECK(equals_full(&h, &out));
+    EMB_CHECK(st.parts >= 10u + 4u);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* A box that clips its content (overflow: hidden or clip, a border radius) changes size: its clip changes, while the parts
+ * inside it, which name the new clip, are copied. Every list equals a full build. */
+EMB_TEST(a_resized_clip_keeps_its_content)
+{
+    static const char *const styles[] = {"#box{overflow:hidden}", "#box{overflow:hidden;border-radius:9px}", "#box{overflow:clip}"};
+    for (uint32_t s = 0; s < sizeof styles / sizeof styles[0]; s++) {
+        char page[4096];
+        around_page(page, sizeof page, styles[s], "");
+        ph h = ph_make(page, "");
+        embi_paint_cache *c = embi_paint_cache_create();
+        embi_paint_cache_keep_next(c, true);
+        embi_dl out;
+        embi_dl_init(&out);
+        keep_paint(&h, c, &out, false);
+        static const char *const sizes[] = {"height:40px", "height:5px", "height:41.5px", ""};
+        for (uint32_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+            set_attr(&h, "top", "style", sizes[i]);
+            embi_paint_keep_stats st = keep_once(&h, c, &out);
+            if (i == 0) {
+                SDL_Log("resized clip (%s): parts %u items %u painted %u", styles[s], st.parts, st.items, st.painted);
+            }
+            EMB_CHECK(equals_full(&h, &out));
+            EMB_CHECK_EQ_INT((int)st.builds, (int)i + 1);
+            EMB_CHECK(st.parts >= 10u + 4u); /* its rows and the rows above it */
+        }
+        embi_dl_free(&out);
+        embi_paint_cache_free(c);
+        ph_free(&h);
+    }
+}
+
+/* Generated moves by whole and fractional pixels, transforms, clips, scroll containers and (when cached) SVG images and form
+ * controls. Every list equals a full build (without the cached ones: like the control text, see generated, an SVG image is
+ * drawn from the cache's own state) and the library's own check finds nothing. */
+static void generated_around(bool cached)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    char page[8192];
+    char tail[2048];
+    snprintf(tail, sizeof tail,
+             "<div id=tf class=c style=transform:rotate(2deg)><div>t1</div><div>t2%s</div></div>"
+             "<div id=cl class=c style=overflow:hidden;height:30px><div>c1</div><div>c2</div><div>c3</div></div>"
+             "<div id=side style=position:absolute;left:500px;top:4px;width:80px;background:#fde>side</div>%s",
+             cached ? " <svg id=sv width=40 height=14><rect id=sr width=10 height=10 fill=red /><circle cx=20 cy=7 r=5 "
+                      "fill=blue /></svg>"
+                    : "",
+             cached ? "<div class=c><div><input id=in value=typed> <button>press</button></div><div><input type=checkbox "
+                        "checked> <select><option>one</option></select></div></div>"
+                      : "");
+    around_page(page, sizeof page, "#box{overflow:auto}", tail);
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    uint32_t rng = 11u, copied = 0u, empties = 0u, rescrolled = 0u;
+    for (int step = 0; step < 300; step++) {
+        rng = rng * 1664525u + 1013904223u;
+        const uint32_t r = (rng >> 8) % (cached ? 8u : 6u), q = (rng >> 12) % 64u;
+        char v[96];
+        switch (r) {
+        case 0: /* everything below the rows moves, by whole or fractional pixels */
+            snprintf(v, sizeof v, "display:flex;flex-direction:column;margin-top:%u.%upx", q % 9u, (q & 1u) != 0 ? 5u : 0u);
+            set_attr(&h, "rows", "style", v);
+            break;
+        case 1:
+            snprintf(v, sizeof v, "transform:rotate(%udeg) translate(%u.25px,0.5px)", q % 7u, q % 3u);
+            set_attr(&h, "tf", "style", v);
+            break;
+        case 2:
+            snprintf(v, sizeof v, "overflow:hidden;height:%u.%upx", 20u + q % 30u, (q & 2u) != 0 ? 5u : 0u);
+            set_attr(&h, "cl", "style", v);
+            break;
+        case 3:
+            snprintf(v, sizeof v, "height:%upx", q % 50u);
+            set_attr(&h, "top", "style", v);
+            break;
+        case 4: {
+            embi_frag *f = (embi_frag *)frag_of(embi_layout_root(h.eng, h.doc), ph_id(&h, "box"));
+            if (f != nullptr) {
+                embi_layout_frag_set_scroll(h.eng, h.doc, f, 0.0f, (float)(q % 40u) + ((q & 4u) != 0 ? 0.375f : 0.0f));
+            }
+            break;
+        }
+        case 6:
+            snprintf(v, sizeof v, "%u", 4u + q % 12u);
+            set_attr(&h, "sr", "width", v);
+            break;
+        case 7:
+            snprintf(v, sizeof v, "%u", 30u + q % 20u);
+            set_attr(&h, "sv", "width", v);
+            break;
+        default: /* 5 */
+            snprintf(v, sizeof v, "position:absolute;left:500px;top:%u.%upx;width:80px;background:#fde", q % 20u,
+                     (q & 8u) != 0 ? 25u : 0u);
+            set_attr(&h, "side", "style", v);
+            break;
+        }
+        embi_paint_keep_stats st = keep_once(&h, c, &out);
+        if (!cached && !equals_full(&h, &out)) {
+            SDL_Log("  differs after step %d (r=%u: %s)", step, r, v);
+            EMB_REQUIRE(false);
+        }
+        copied += st.parts > 0 ? 1u : 0u;
+        empties += st.empties;
+        rescrolled += st.rescrolled;
+    }
+    embi_paint_keep_stats st;
+    embi_paint_cache_keep_stats(c, &st);
+    SDL_Log("generated around: %llu kept builds, %llu refused, %u with parts copied, %u empty parts, %u rescrolled",
+            (unsigned long long)st.builds, (unsigned long long)st.refused, copied, empties, rescrolled);
+    EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - fails0), 0);
+    EMB_CHECK(st.builds > 200u);
+    EMB_CHECK(copied > 200u);
+    EMB_CHECK(empties > 0u);
+    EMB_CHECK(rescrolled > 0u);
+    embi_incr_set_verify(0);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+EMB_TEST(generated_moves_transforms_clips_and_svg_equal_a_full_build)
+{
+    generated_around(false);
+}
+
+EMB_TEST(generated_moves_with_svg_and_form_controls)
+{
+    generated_around(true);
+}
+
 /* ------------------------------------------------------------------ the control text cache across kept builds */
 
 static void new_input(ph *h, embi_node *parent, const char *value, embi_element **out)
@@ -563,6 +756,62 @@ EMB_TEST(control_text_is_bounded_across_kept_builds)
     EMB_CHECK_EQ_INT((int)embi_paint_cache_controls(c), 1); /* the input that stays, whose items were copied */
     EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - fails0), 0);
     embi_incr_set_verify(0);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* The text items of d: their count, and the position and size of each in out (up to cap). */
+static uint32_t text_items(const embi_dl *d, float (*out)[4], uint32_t cap)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < d->items.len; i++) {
+        if (d->items.data[i].kind == EMBI_DI_TEXT) {
+            if (n < cap) {
+                memcpy(out[n], d->items.data[i].rect, sizeof out[n]);
+            }
+            n++;
+        }
+    }
+    return n;
+}
+
+/* A control's text from the control text cache: a field that wraps (a textarea) breaks its lines again when its width
+ * changes, one that does not (an input) keeps them. The text items equal those of a build with a new cache. */
+EMB_TEST(a_resized_control_breaks_its_lines_as_a_new_cache_does)
+{
+    ph h = ph_make("<textarea id=ta style=\"width:220px;height:90px;font-size:12px\">one two three four five six seven eight "
+                   "nine ten eleven twelve thirteen</textarea><input id=in style=\"width:220px\" value=\"a single line of "
+                   "text that does not wrap\">",
+                   "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    float a0[64][4];
+    const uint32_t n0 = text_items(&out, a0, 64);
+    static const char *const widths[] = {"width:70px", "width:130px", "width:221.5px"};
+    for (uint32_t w = 0; w < sizeof widths / sizeof widths[0]; w++) {
+        char v[96];
+        snprintf(v, sizeof v, "%s;height:90px;font-size:12px", widths[w]);
+        set_attr(&h, "ta", "style", v);
+        set_attr(&h, "in", "style", widths[w]);
+        keep_paint(&h, c, &out, false);
+        embi_paint_cache *c2 = embi_paint_cache_create();
+        embi_dl fresh;
+        embi_dl_init(&fresh);
+        keep_paint(&h, c2, &fresh, false);
+        float a[64][4], b[64][4];
+        const uint32_t n = text_items(&out, a, 64), m = text_items(&fresh, b, 64);
+        SDL_Log("resized controls (%s): %u text items (%u before), %u with a new cache", widths[w], n, n0, m);
+        EMB_CHECK_EQ_INT((int)n, (int)m);
+        EMB_CHECK(n <= 64u && memcmp(a, b, sizeof a[0] * (n < m ? n : m)) == 0);
+        if (w == 0) {
+            EMB_CHECK(n > n0); /* the textarea's lines broke again */
+        }
+        embi_dl_free(&fresh);
+        embi_paint_cache_free(c2);
+    }
     embi_dl_free(&out);
     embi_paint_cache_free(c);
     ph_free(&h);

@@ -1400,4 +1400,26 @@ EMB_TEST(r4e_no_leak)
     EMB_CHECK(embi_mem_live() == live);
 }
 
+/* ------------------------------------------------------------------ element tags */
+
+/* The tag of an element by its atom equals the tag by its name's text, for every static atom (the switch of svg_tag_of_atom
+ * names only those) and for names interned later. */
+EMB_TEST(svg_tag_by_atom_equals_tag_by_name)
+{
+    uint32_t tagged = 0;
+    for (embi_atom a = 1; a < EMBI_ATOM_STATIC_COUNT; a++) {
+        const uint8_t want = svg_tag_of_name(embi_atom_str(a));
+        EMB_CHECK_EQ_INT((int)svg_tag_of_atom(a), (int)want);
+        tagged += want != TG_OTHER ? 1u : 0u;
+    }
+    EMB_CHECK(tagged >= 20u);
+    static const char *const later[] = {"feGaussianBlur", "svg-x", "Rect", "tspan", "switch"};
+    for (size_t i = 0; i < sizeof later / sizeof later[0]; i++) {
+        const embi_atom a = embi_atom_intern(later[i], (uint32_t)strlen(later[i]));
+        EMB_CHECK_EQ_INT((int)svg_tag_of_atom(a), (int)svg_tag_of_name(embi_atom_str(a)));
+    }
+    EMB_CHECK_EQ_INT((int)svg_tag_of_atom(EMBI_ATOM_rect), TG_RECT);
+    EMB_CHECK_EQ_INT((int)svg_tag_of_atom(EMBI_ATOM_div), TG_OTHER);
+}
+
 EMB_TEST_MAIN()

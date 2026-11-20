@@ -30,18 +30,57 @@ static const struct {
     {"mask", TG_MASK}, {"marker", TG_MARKER}, {"view", TG_VIEW},
 };
 
-uint8_t svg_tag(const embi_element *el)
+uint8_t svg_tag_of_name(embi_str n)
 {
-    if (el == nullptr || el->base.extra != EMBI_NS_SVG) {
-        return TG_NONE;
-    }
-    embi_str n = embi_atom_str(el->base.name);
     for (size_t i = 0; i < sizeof k_tags / sizeof k_tags[0]; i++) {
         if (strlen(k_tags[i].name) == n.len && memcmp(k_tags[i].name, n.ptr, n.len) == 0) {
             return k_tags[i].tag;
         }
     }
     return TG_OTHER;
+}
+
+uint8_t svg_tag_of_atom(embi_atom a)
+{
+    /* An atom is the one id of its text, so a name of the table that is a static atom is that atom alone. */
+    switch (a) {
+    case EMBI_ATOM_svg: return TG_SVG;
+    case EMBI_ATOM_g: return TG_G;
+    case EMBI_ATOM_defs: return TG_DEFS;
+    case EMBI_ATOM_symbol: return TG_SYMBOL;
+    case EMBI_ATOM_use: return TG_USE;
+    case EMBI_ATOM_a: return TG_A;
+    case EMBI_ATOM_path: return TG_PATH;
+    case EMBI_ATOM_rect: return TG_RECT;
+    case EMBI_ATOM_circle: return TG_CIRCLE;
+    case EMBI_ATOM_ellipse: return TG_ELLIPSE;
+    case EMBI_ATOM_line: return TG_LINE;
+    case EMBI_ATOM_polyline: return TG_POLYLINE;
+    case EMBI_ATOM_polygon: return TG_POLYGON;
+    case EMBI_ATOM_image: return TG_IMAGE;
+    case EMBI_ATOM_text: return TG_TEXT;
+    case EMBI_ATOM_foreignObject: return TG_FOREIGN;
+    case EMBI_ATOM_linearGradient: return TG_LGRAD;
+    case EMBI_ATOM_radialGradient: return TG_RGRAD;
+    case EMBI_ATOM_pattern: return TG_PATTERN;
+    case EMBI_ATOM_clipPath: return TG_CLIPPATH;
+    case EMBI_ATOM_mask: return TG_MASK;
+    case EMBI_ATOM_marker: return TG_MARKER;
+    case EMBI_ATOM_view: return TG_VIEW;
+    default:
+        break;
+    }
+    /* The other static atoms name none of the table ("switch" is not one; the svg tests check every static atom against
+     * svg_tag_of_name). A name interned later is looked at by its text. */
+    return a < EMBI_ATOM_STATIC_COUNT ? TG_OTHER : svg_tag_of_name(embi_atom_str(a));
+}
+
+uint8_t svg_tag(const embi_element *el)
+{
+    if (el == nullptr || el->base.extra != EMBI_NS_SVG) {
+        return TG_NONE;
+    }
+    return svg_tag_of_atom(el->base.name);
 }
 
 bool svg_attr_sb(const embi_element *el, const char *name, embi_sb *sb)

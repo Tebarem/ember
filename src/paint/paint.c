@@ -1248,6 +1248,25 @@ static int cmp_ordk(const void *a, const void *b)
     return 0;
 }
 
+/* Whether the children of f are not in paint order as they are: f is a flex or grid container and the order of a child is below
+ * that of one before it. The paint order sorts the children by order, stably, so children in non-decreasing order keep their
+ * fragment order and are walked as they are, without push_ordered's copy and sort. */
+static bool needs_order(const embi_frag *f)
+{
+    if (!is_ordered(f)) {
+        return false;
+    }
+    int64_t prev = INT64_MIN;
+    for (const embi_frag *k = embi_frag_first(f); k != nullptr; k = k->next) {
+        const int64_t o = order_of(k);
+        if (o < prev) {
+            return true;
+        }
+        prev = o;
+    }
+    return false;
+}
+
 /* Pushes the children of the flex or grid container f onto p->ord in paint order, and returns the index of the first
  * (the caller reads up to p->ord.len, then truncates p->ord to that index). */
 static uint32_t push_ordered(embi_pst *p, const embi_frag *f)
@@ -1491,7 +1510,7 @@ static void gather_child(embi_pst *p, const embi_frag *k, float ox, float oy, ui
 /* The units of the children of f (origin ox, oy), in fragment order (order-modified for flex and grid). */
 static void gather_scope(embi_pst *p, const embi_frag *f, float ox, float oy, uint32_t xf, uint32_t clip)
 {
-    bool ord = is_ordered(f);
+    bool ord = needs_order(f);
     uint32_t start = ord ? push_ordered(p, f) : 0;
     uint32_t end = ord ? p->ord.len : 0;
     const embi_frag *k = ord ? nullptr : embi_frag_first(f);
@@ -1667,8 +1686,7 @@ static void seg_open(embi_pst *p, const embi_frag *k, int ph, float kx, float ky
     embi_pseg g;
     memset(&g, 0, sizeof g);
     g.f = k;
-    g.box = k->box;
-    embi_pshape_of(k, &g.sh);
+    g.box = k->box; /* g.sh is set when the part is closed and kept (the fragment does not change during the walk) */
     g.kx = kx;
     g.ky = ky;
     g.xf = xf;
@@ -1717,9 +1735,14 @@ static void seg_close(embi_pst *p, const seg_mark *m)
     }
     g->ok = ok ? 1u : 0u;
     if (g->i0 == g->i1 && g->r0 == g->r1 && g->c0 == g->c1 && g->x0 == g->x1 && g->s0 == g->s1 && g->u0 == g->u1 &&
-        g->end == m->si + 1u && g->scroll_out == g->cur_scroll) {
-        p->segs->len = m->si; /* a part that paints nothing is not kept: walking it again is cheap, and most parts are such */
+        g->end == m->si + 1u && g->scroll_out == g->cur_scroll && !(ok && embi_pkeep_kept(p, g->box))) {
+        /* A part that paints nothing is kept only when its box is not in the layout's record: a box laid out again (or with
+         * one of its parents) is likely to be so the next time too, and most parts are such. A kept one spares the walk of
+         * its subtree in this phase while its parent is walked (embi_pkeep_copy copies it, which adds nothing). */
+        p->segs->len = m->si;
+        return;
     }
+    embi_pshape_of(g->f, &g->sh);
 }
 
 static void paint_unit_body(embi_pst *p, embi_pent u);
@@ -1974,7 +1997,7 @@ static void walk(embi_pst *p, const embi_frag *f, float ox, float oy, uint32_t x
         float zero[4] = {0, 0, 0, 0};
         p->clamp_clip = embi_pb_clip(p, pbx, zero, xf, clip);
     }
-    bool ord = is_ordered(f);
+    bool ord = needs_order(f);
     uint32_t start = ord ? push_ordered(p, f) : 0;
     uint32_t end = ord ? p->ord.len : 0;
     const embi_frag *k = ord ? nullptr : embi_frag_first(f);
@@ -2202,7 +2225,7 @@ static void collect_child(embi_pst *p, const embi_frag *k, float ox, float oy, u
  * entered: their own children belong to them. */
 static void collect(embi_pst *p, const embi_frag *f, float ox, float oy, uint32_t xf, uint32_t clip)
 {
-    bool ord = is_ordered(f);
+    bool ord = needs_order(f);
     uint32_t start = ord ? push_ordered(p, f) : 0;
     uint32_t end = ord ? p->ord.len : 0;
     const embi_frag *k = ord ? nullptr : embi_frag_first(f);

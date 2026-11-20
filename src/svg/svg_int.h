@@ -206,6 +206,10 @@ typedef struct svg_ctx {
 } svg_ctx;
 
 uint8_t svg_tag(const embi_element *el);
+/* The tag (TG_*) of an svg element's local name: by its text, and by its atom (the same answer, without the atom table's lock
+ * for the static atoms). */
+uint8_t svg_tag_of_name(embi_str name);
+uint8_t svg_tag_of_atom(embi_atom a);
 bool svg_attr_sb(const embi_element *el, const char *name, embi_sb *sb);
 bool svg_href_sb(const embi_element *el, embi_sb *sb);
 bool svg_attr_len_raw(const embi_element *el, const char *name, svg_len *out);
