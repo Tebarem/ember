@@ -511,6 +511,15 @@ static size_t arena_bytes(const embi_lay_doc *ld)
     return t;
 }
 
+static void boxes_below(const embi_box *b, uint32_t *n, uint32_t *scroll)
+{
+    *n += embi_box_is_text(b) ? 0u : 1u;
+    *scroll += (b->flags & EMBI_BF_SCROLL) != 0 ? 1u : 0u;
+    for (const embi_box *k = embi_box_first(b); k != nullptr; k = k->next) {
+        boxes_below(k, n, scroll);
+    }
+}
+
 static uint32_t frags_below(const embi_frag *f)
 {
     uint32_t n = 1;
@@ -613,7 +622,8 @@ EMB_TEST(a_long_drag_keeps_a_bounded_cache_without_dropping_it)
     EMB_CHECK(drops == 0u);
     EMB_CHECK(ld->lc_compacts - c0 >= 3u);
     EMB_CHECK(ld->lc_freed > f0);
-    EMB_CHECK(most_bytes <= base + base / 2u);
+    /* (the arena grows between the compactions by the fragments of the entries that ended, and the reclaim gives them back) */
+    EMB_CHECK(most_bytes <= 2u * base);
     uint32_t e0 = ld->lc_evicted;
     static const int w3[] = {200, 230, 260, 300, 330, 360};
     for (uint32_t i = 0; i < 40; i++) {
@@ -694,9 +704,15 @@ EMB_TEST(an_entry_keeps_the_gutters_of_its_scroll_containers_and_a_run_its_recor
         (void)relayout(&h, page, "a drag with scrollbars");
     }
     const embi_lay_doc *ld = state(&h);
-    printf("  box states %u, gutter states %u\n", ld->lcs.len, ld->lcg.len);
+    /* (the box states are kept once, a reference giving those of its subtree: the gutter states are compared with the
+     * scroll containers and the boxes of the tree, for each entry) */
+    uint32_t nscroll = 0, nboxes = 0;
+    boxes_below(ld->root_box, &nboxes, &nscroll);
+    printf("  box states %u, gutter states %u, entries %u; the tree has %u boxes, %u scroll containers\n", ld->lcs.len,
+           ld->lcg.len, ld->lcv.len, nboxes, nscroll);
     EMB_CHECK(ld->lcg.len > 0u);
-    EMB_CHECK(ld->lcg.len * 20u < ld->lcs.len);
+    EMB_CHECK(ld->lcg.len <= ld->lcv.len * nscroll);
+    EMB_CHECK(ld->lcg.len * 20u < ld->lcv.len * nboxes);
     EMB_REQUIRE(ld->lcseg.len > 0u);
     const struct embi_lc_seg *g = &ld->lcseg.data[ld->lcseg.len - 1];
     printf("  the last run's records: %u in order, %u distinct\n", g->n, g->npool);
@@ -923,6 +939,429 @@ EMB_TEST(a_box_cut_into_columns_given_back_is_cut_again)
         EMB_CHECK((cb->tflags & EMBI_TF_SPLIT) != 0);
         EMB_CHECK(rects_of(&h, "cut") == 2u);
     }
+    done(&h);
+}
+
+/* A drag with a frame between the moves that replaces the rows of a dock, with the default thresholds: the cache compacts
+ * its arrays when they hold about twice what was live after the last compaction, so once in several runs, holds a bounded
+ * amount however long the drag goes on, and lays out what an uncached layout does. */
+EMB_TEST(compactions_come_once_in_several_runs_and_keep_the_cache_bounded)
+{
+    const char *page = dock_page(30, 20);
+    lh h = make(page, 0.0f);
+    put_rows(&h, 30, 0);
+    (void)relayout(&h, page, "the first rows");
+    const embi_lay_doc *ld = state(&h);
+    uint32_t c0 = ld->lc_compacts, r0 = ld->lc_run, drops = 0;
+    size_t early = 0, late = 0;
+    for (uint32_t i = 0; i < 240; i++) {
+        drag(&h, 150 + (int)((i * 37u) % 240u));
+        uint32_t nf = ld->n_full;
+        if (i % 60u == 0u) {
+            (void)relayout(&h, page, "a move of the drag");
+        } else {
+            (void)embi_layout_document(h.eng, h.doc);
+        }
+        /* (the box tree is built again now and then, which frees the boxes of the rows that went: incr.c) */
+        drops += ld->n_full == nf && ld->lc_xhits == 0 ? 1u : 0u;
+        put_rows(&h, 30, 1000u + i * 30u);
+        if (i % 60u == 30u) {
+            (void)relayout(&h, page, "a frame of the drag");
+        } else {
+            (void)embi_layout_document(h.eng, h.doc);
+        }
+        embi_lc_mem m;
+        embi_lay_lc_mem(ld, &m);
+        if (i >= 40 && i < 80) {
+            early = m.total > early ? m.total : early;
+        } else if (i >= 80) {
+            late = m.total > late ? m.total : late;
+        }
+    }
+    (void)relayout(&h, page, "the end of the drag");
+    uint32_t runs = ld->lc_run - r0, comps = ld->lc_compacts - c0;
+    printf("  %u runs, %u compactions, %u drops; cache bytes at most %u in moves 40 to 80, %u after\n", runs, comps, drops,
+           (unsigned)early, (unsigned)late);
+    EMB_CHECK(comps >= 4u);
+    EMB_CHECK(comps * 4u <= runs);
+    EMB_CHECK(drops == 0u);
+    EMB_CHECK(ld->lc_compact_drops == 0u);
+    EMB_CHECK(late <= early + early / 4u);
+    done(&h);
+}
+
+/* The rows of a tree view: absolutely positioned boxes, the only children of a block that is not their containing block (the
+ * scroll container above it is), in a dock of a grid. Rows put in and taken out between runs leave that block's box in the
+ * tree, and the entries of the boxes above it with it: a run lays out the rows (all built again) and nothing above them,
+ * although the out-of-flow boxes of the grid and of the dock changed. A row at its static position, and one far below the
+ * others that grows the scroll container's overflow, come and go as well. */
+static const char *k_host =
+    "<style>:root{--lw:220px} html,body{margin:0} body{font-size:13px} "
+    "main{display:grid;grid-template-columns:var(--lw) minmax(0,1fr);height:400px} "
+    ".dock{display:flex;flex-direction:column;min-height:0} .tabs{display:flex;gap:4px} .tabs .sp{flex:1} "
+    "#tree{position:relative;overflow:auto;flex:1;min-height:0} #spacer{height:300px;padding-top:7px;text-indent:30px} "
+    "#ah{position:absolute;top:10px;left:10px;width:100px;height:50px} #ah>div{position:absolute;right:0} "
+    ".row{position:absolute;left:0;right:0;height:20px;display:flex;gap:3px} .row .n{flex:1;min-width:0} "
+    ".st{position:absolute;width:50px}</style>"
+    "<main><section class=dock><div class=tabs><span>Tree</span><span class=sp></span><span>+</span></div>"
+    "<div id=tree><div id=spacer></div></div></section><section class=dock style='position:relative'>right"
+    "<div id=ah><div>x</div><div style='top:20px'>y</div></div></section></main>";
+
+/* A row before the row before (at the end with nullptr), at top px, or at its static position when top is negative. */
+static embi_element *host_row(lh *h, embi_element *before, int top, uint32_t name)
+{
+    embi_element *sp = by_id(h, "spacer");
+    embi_element *row = add_child(h, sp, "div", top < 0 ? "st" : "row", nullptr, nullptr);
+    if (top >= 0) {
+        char st[32];
+        SDL_snprintf(st, sizeof st, "top:%dpx", top);
+        set_attr(h, row, "style", st);
+    }
+    char nm[32];
+    SDL_snprintf(nm, sizeof nm, "Row %u", name);
+    (void)add_child(h, row, "span", "n", nullptr, nm);
+    (void)add_child(h, row, "i", nullptr, nullptr, "o");
+    if (before != nullptr) {
+        embi_detach(&row->base);
+        EMB_CHECK(embi_pre_insert(&sp->base, &row->base, &before->base) == EMBI_DOM_OK);
+    }
+    return row;
+}
+
+static float scroll_height(lh *h, const char *id)
+{
+    float w = 0.0f, sh = 0.0f;
+    EMB_CHECK(embi_layout_scroll_size(h->eng, by_id(h, id), &w, &sh));
+    return sh;
+}
+
+/* The box fragments in f's tree of the boxes whose parent is parent. */
+static uint32_t frags_of_children(const embi_frag *f, const embi_box *parent)
+{
+    uint32_t n = f->kind == EMBI_FK_BOX && f->box != nullptr && f->box->parent == parent ? 1u : 0u;
+    for (const embi_frag *k = embi_frag_first(f); k != nullptr; k = k->next) {
+        n += frags_of_children(k, parent);
+    }
+    return n;
+}
+
+/* Lays the page out again (as relayout) and checks that the run laid out no box but the rows: the misses of the cache are at
+ * most the boxes below the spacer; and that the tree holds a fragment of each row there is, and none of a row that went. */
+static void rows_only(lh *h, const char *what)
+{
+    (void)relayout(h, k_host, what);
+    const embi_box *sp = (const embi_box *)by_id(h, "spacer")->box;
+    uint32_t n = 0, scroll = 0, rows = 0;
+    boxes_below(sp, &n, &scroll);
+    for (const embi_box *k = embi_box_first(sp); k != nullptr; k = k->next) {
+        rows++;
+    }
+    const embi_lay_doc *ld = state(h);
+    uint32_t frags = frags_of_children(((const embi_box *)by_id(h, "tree")->box)->frag, sp);
+    if (ld->lc_misses + 1u > n || frags != rows) {
+        printf("  after %s: %u misses, %u boxes below the spacer; %u rows, %u fragments of rows\n", what, ld->lc_misses,
+               n - 1u, rows, frags);
+    }
+    EMB_CHECK(ld->lc_misses + 1u <= n);
+    EMB_CHECK(frags == rows);
+}
+
+EMB_TEST(rows_put_in_and_taken_out_of_a_block_of_positioned_boxes_cost_the_rows_alone)
+{
+    lh h = make(k_host, 0.0f);
+    embi_element *sp = by_id(&h, "spacer");
+    embi_element *rows[24];
+    for (uint32_t i = 0; i < 24; i++) {
+        rows[i] = host_row(&h, nullptr, (int)i * 20, i);
+    }
+    (void)relayout(&h, k_host, "the first rows");
+    float sh0 = scroll_height(&h, "tree");
+    embi_lc_mem m0, m1;
+    embi_lay_lc_mem(state(&h), &m0);
+    (void)host_row(&h, rows[5], 105, 100);
+    rows_only(&h, "a row put in");
+    /* the entries of the boxes the rows had before end: the cache holds those of the new row besides */
+    embi_lay_lc_mem(state(&h), &m1);
+    printf("  entries %u, then %u with a row put in\n", m0.entries, m1.entries);
+    EMB_CHECK(m1.entries <= m0.entries + 8u);
+    EMB_REQUIRE(embi_remove_child(&sp->base, &rows[10]->base) == EMBI_DOM_OK);
+    rows_only(&h, "a row taken out");
+    embi_element *st = host_row(&h, rows[0], -1, 101);
+    rows_only(&h, "a row at its static position put in");
+    embi_element *far = host_row(&h, nullptr, 2000, 102);
+    rows_only(&h, "a row far below put in");
+    float sh1 = scroll_height(&h, "tree");
+    EMB_REQUIRE(embi_remove_child(&sp->base, &far->base) == EMBI_DOM_OK);
+    rows_only(&h, "the row far below taken out");
+    float sh2 = scroll_height(&h, "tree");
+    EMB_REQUIRE(embi_remove_child(&sp->base, &st->base) == EMBI_DOM_OK);
+    rows_only(&h, "the row at its static position taken out");
+    printf("  scroll height %.0f, %.0f with the far row, %.0f after\n", (double)sh0, (double)sh1, (double)sh2);
+    EMB_CHECK(sh1 >= 2020.0f);
+    EMB_CHECK(sh2 == sh0);
+    /* with a move of the column between the changes, as a drag does */
+    for (uint32_t i = 0; i < 8; i++) {
+        drag(&h, 200 + (int)i * 7);
+        (void)relayout(&h, k_host, "a move");
+        embi_element *r = host_row(&h, i % 2u == 0u ? rows[1] : nullptr, i % 3u == 0u ? -1 : (int)i * 30, 200u + i);
+        rows_only(&h, "a row put in after a move");
+        if (i % 2u == 1u) {
+            EMB_REQUIRE(embi_remove_child(&sp->base, &r->base) == EMBI_DOM_OK);
+            rows_only(&h, "a row taken out after a move");
+        }
+    }
+    /* the block holding an in-flow box as well is not such a block: built and laid out again with the boxes above it */
+    embi_element *flow = add_child(&h, sp, "p", nullptr, nullptr, "in flow");
+    (void)relayout(&h, k_host, "an in-flow child put in");
+    EMB_REQUIRE(embi_remove_child(&sp->base, &flow->base) == EMBI_DOM_OK);
+    (void)relayout(&h, k_host, "the in-flow child taken out");
+    (void)host_row(&h, nullptr, 40, 300);
+    rows_only(&h, "a row put in again");
+    /* a row put in flow by its own style (the block keeps its box, not being such a block for that layout), then put back
+     * out of flow as another row comes */
+    set_attr(&h, rows[2], "style", "position:static");
+    (void)relayout(&h, k_host, "a row put in flow");
+    set_attr(&h, rows[2], "style", "top:40px");
+    (void)host_row(&h, rows[6], 77, 302);
+    (void)relayout(&h, k_host, "the row out of flow again, and a row put in");
+    /* an inline-level box at its static position (which the text indent moves) is not such a child either */
+    embi_element *in = add_child(&h, sp, "span", nullptr, "position:absolute;top:auto", "inline");
+    (void)relayout(&h, k_host, "an inline-level positioned box put in");
+    EMB_REQUIRE(embi_remove_child(&sp->base, &in->base) == EMBI_DOM_OK);
+    (void)relayout(&h, k_host, "the inline-level positioned box taken out");
+    /* the block's own style changes with its children: it is built again */
+    set_attr(&h, sp, "style", "padding-top:31px");
+    (void)host_row(&h, nullptr, -1, 301);
+    (void)relayout(&h, k_host, "a row put in with a new padding");
+    /* a block of positioned boxes that is positioned itself */
+    embi_element *ah = by_id(&h, "ah");
+    (void)add_child(&h, ah, "div", nullptr, "bottom:0", "z");
+    (void)relayout(&h, k_host, "a box put in a positioned block of positioned boxes");
+    EMB_REQUIRE(embi_remove_child(&ah->base, ah->base.first_child) == EMBI_DOM_OK);
+    (void)relayout(&h, k_host, "a box taken out of it");
+    done(&h);
+}
+
+/* Flex items whose own width stays while their container's changes: the layout of such an item at its set width reads only
+ * that width, so its key leaves out the available width and the containing block's size, and the entry made at another
+ * container width is given back. Inside the items of a set width and inside those whose width follows the container's:
+ * wrapping text, a percentage child, auto and min-content tracks and an aspect-ratio child; items that read the container's
+ * size through a percentage height, minimum or maximum height, padding or margin, next to them. */
+#define K_FREE_CONTENT                                                                                                    \
+    "<p>a run of words that wraps inside the box when the box is narrow enough</p><div class=pct>percent</div>"         \
+    "<div class=g><span>auto</span><span>min content words</span><span>rest</span></div><div class=ar></div>"
+static const char *k_free =
+    "<style>:root{--lw:400px} html,body{margin:0} body{font-size:13px;display:flex;flex-direction:column} p{margin:0} "
+    ".fx{display:flex;width:var(--lw)} .a{flex:none;width:160px} .ic{flex:none;width:18px;display:flex} "
+    "#b{flex:1;min-width:0} "
+    "#m2{display:flex;align-items:flex-start;width:var(--lw);height:calc(var(--lw) / 2)} "
+    "#hp{flex:none;width:60px;height:50%} #mh{flex:none;width:60px;max-height:20%;overflow:hidden} "
+    "#mn{flex:none;width:60px;min-height:calc(30% + 4px)} #pp{flex:none;width:60px;padding-left:5%;box-sizing:border-box} "
+    "#pm{flex:none;width:60px;margin-right:4%} "
+    ".g{display:grid;grid-template-columns:auto min-content 1fr} .pct{width:40%} .ar{width:50%;aspect-ratio:2/1} "
+    "#g2{display:grid;grid-template-columns:150px minmax(0,1fr);width:var(--lw)}</style>"
+    "<div class=fx><div class=a>" K_FREE_CONTENT "</div><div class=a>" K_FREE_CONTENT "</div><div id=b>" K_FREE_CONTENT
+    "</div></div>"
+    "<div class=fx><span class=ic><i>a</i></span><span class=ic><i>b</i></span><span class=ic><i>c</i></span>"
+    "<span class=ic><i>d</i></span><span>name</span></div>"
+    "<div id=m2><div id=hp><div style='height:50%'>h</div></div><div id=mh>" K_FREE_CONTENT "</div><div id=mn>min</div>"
+    "<div id=pp>padded text that wraps</div><div id=pm>margin</div></div>"
+    "<div id=g2><div>" K_FREE_CONTENT "</div><div>" K_FREE_CONTENT "</div></div>";
+
+EMB_TEST(items_of_an_unchanged_width_in_a_container_that_changed_are_given_back)
+{
+    /* the same drag of two copies of the page, the second with keys that hold every size of the constraint space */
+    lh h = make(k_free, 0.0f);
+    lh g = make(k_free, 0.0f);
+    static const int widths[] = {400, 520, 300, 460, 380, 600, 330, 350};
+    uint32_t fewer = UINT32_MAX;
+    for (uint32_t i = 0; i < sizeof widths / sizeof widths[0]; i++) {
+        char what[48];
+        SDL_snprintf(what, sizeof what, "the container at %dpx", widths[i]);
+        drag(&h, widths[i]);
+        (void)relayout(&h, k_free, what);
+        drag(&g, widths[i]);
+        embi_lay_lc_set_size_free(false);
+        (void)embi_layout_document(g.eng, g.doc);
+        embi_lay_lc_set_size_free(true);
+        uint32_t mh = state(&h)->lc_misses, mg = state(&g)->lc_misses;
+        if (i > 0) {
+            fewer = mg >= mh && mg - mh < fewer ? mg - mh : mg < mh ? 0u : fewer;
+        }
+    }
+    printf("  a width change misses at least %u boxes fewer than with keys holding every size\n", fewer);
+    /* the four icons and the two items of a set width at least */
+    EMB_CHECK(fewer != UINT32_MAX && fewer >= 6u);
+    done(&g);
+    done(&h);
+}
+
+/* A line clamp that leaves a block of positioned boxes out (CSS Overflow 4: the positioned boxes whose containing block is
+ * outside what it leaves out are still laid out) records that block's children one by one, in the entries of the boxes
+ * above it: once it has, children of such a block put in and taken out end those entries (the block does not keep its
+ * box). In the first clamp the block is the first of the content (laid out, then left out past the clamp point); in the
+ * second it is inside a positioned box the clamp leaves out. */
+static const char *k_clamp =
+    "<style>html,body{margin:0} body{font-size:13px} #root{position:relative;width:300px} "
+    ".lc{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;width:80px} "
+    ".abs{position:absolute;top:5px;left:7px;width:60px;height:30px} .abs2{position:absolute;right:3px;bottom:3px} "
+    ".rel{position:relative} .fix{position:fixed;top:2px;left:2px;width:9px;height:9px}</style>"
+    "<div id=root><div class=lc><div id=h1><div class=abs id=a1></div><div class=abs2 id=a2></div></div>"
+    "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor</div>"
+    "<div class=lc>first<p>second</p><p>third</p><div class=rel id=pr><div id=h2><div class=abs></div>"
+    "<div class=fix></div></div></div></div></div>";
+
+/* The box fragments of the children of the box of id in the whole fragment tree. */
+static uint32_t laid_out_children(lh *h, const char *id)
+{
+    const embi_frag *top = state(h)->root_box->frag;
+    while (top != nullptr && top->parent != nullptr) {
+        top = top->parent;
+    }
+    return top != nullptr ? frags_of_children(top, (const embi_box *)by_id(h, id)->box) : 0u;
+}
+
+EMB_TEST(a_block_of_positioned_boxes_a_line_clamp_leaves_out_is_recorded_as_one)
+{
+    lh h = make(k_clamp, 0.0f);
+    (void)relayout(&h, k_clamp, "the first layout");
+    const void *b1 = by_id(&h, "h1")->box;
+    EMB_REQUIRE(embi_remove_child(&by_id(&h, "h1")->base, &by_id(&h, "a2")->base) == EMBI_DOM_OK);
+    (void)relayout(&h, k_clamp, "a positioned box taken out of the block a clamp leaves out");
+    set_attr(&h, by_id(&h, "a1"), "class", "abs2");
+    (void)relayout(&h, k_clamp, "the class of the other changed");
+    (void)add_child(&h, by_id(&h, "h1"), "div", "abs2", nullptr, nullptr);
+    (void)relayout(&h, k_clamp, "a positioned box put in");
+    EMB_CHECK(by_id(&h, "h1")->box != b1);
+    EMB_CHECK(laid_out_children(&h, "h1") == 2u);
+    (void)add_child(&h, by_id(&h, "h2"), "div", "abs2", nullptr, nullptr);
+    (void)relayout(&h, k_clamp, "a positioned box put in the block inside the positioned box");
+    (void)add_child(&h, by_id(&h, "h2"), "div", "fix", "left:20px", nullptr);
+    (void)relayout(&h, k_clamp, "a fixed box put in there");
+    printf("  laid out: %u children of the first block, %u of the second\n", laid_out_children(&h, "h1"),
+           laid_out_children(&h, "h2"));
+    done(&h);
+}
+
+/* An inline-level positioned box (inline before it was blockified) gets the static position the lines give it, which the
+ * text indent moves: a block holding one is not a block of positioned boxes, whose children all get the content start. */
+static const char *k_inl_abs =
+    "<style>html,body{margin:0} body{font-size:13px} .c{position:relative;width:200px;height:40px} "
+    "#ti{text-indent:30px} #ta{text-indent:50px} #tb{text-indent:30px}</style>"
+    "<div class=c id=ti><span style='position:absolute' id=s1>a</span></div>"
+    "<div class=c id=ta><span style='position:absolute' id=s2>b</span><span style='position:absolute;top:9px'>c</span></div>"
+    "<div class=c id=tb><div style='position:absolute' id=d1>d</div></div>";
+
+static float x_of(lh *h, const char *id)
+{
+    const embi_box *b = (const embi_box *)by_id(h, id)->box;
+    return b != nullptr && b->frag != nullptr ? b->frag->x : -1.0f;
+}
+
+EMB_TEST(an_inline_level_positioned_box_keeps_the_static_position_of_its_line)
+{
+    lh h = make(k_inl_abs, 0.0f);
+    (void)relayout(&h, k_inl_abs, "the first layout");
+    const float x1 = x_of(&h, "s1"), x2 = x_of(&h, "s2"), x3 = x_of(&h, "d1");
+    printf("  static x: %.1f after the text indent, %.1f after another, %.1f block-level\n", (double)x1, (double)x2,
+           (double)x3);
+    EMB_CHECK(x1 == 30.0f);
+    EMB_CHECK(x2 >= 50.0f);
+    EMB_CHECK(x3 == 0.0f);
+    (void)add_child(&h, by_id(&h, "ta"), "span", nullptr, "position:absolute;top:20px", "e");
+    (void)relayout(&h, k_inl_abs, "an inline-level positioned box put in");
+    EMB_CHECK(x_of(&h, "s2") == x2);
+    done(&h);
+}
+
+/* A page of nested boxes of many kinds (flex, grid, positioned, scroll containers with scrollbars) changed at random,
+ * the same way each time: classes, a moved column, boxes put in and taken out. The boxes whose layout changed get their
+ * slots back with new ranges at the ends of the arrays, before the ranges of entries with higher indices that stayed, so
+ * an order of the entries could not move them; a compaction moves them in the order of their offsets and keeps the cache,
+ * each entry keeps its own ranges (its box states, the gutter flags of its scroll containers, its references), and what the
+ * cache gives back is what an uncached layout makes. */
+static const char *k_mix =
+    "<style>:root{--lw:200px} html,body{margin:0} body{font-size:13px} #root{width:700px;height:500px;position:relative}"
+    ".b{display:block} .fx{display:flex;gap:3px} .fc{display:flex;flex-direction:column} "
+    ".gr{display:grid;grid-template-columns:var(--lw) 1fr} .rel{position:relative;top:2px;left:3px} "
+    ".abs{position:absolute;top:5px;left:7px;width:60px;height:30px} .sc{overflow:auto;height:70px} "
+    ".wv{width:var(--lw)} .w80{width:80px} .p{padding:4px} .bd{border:2px solid} .flex1{flex:1;min-width:0} "
+    ".nw{white-space:nowrap} .tall{height:150px} .wide{width:300px}</style><div id=root></div>";
+static const char *k_mix_cls[] = {"b", "fx", "fc", "gr", "rel", "abs", "sc", "wv", "w80", "p", "bd", "flex1", "nw", "tall",
+                                  "wide", "sc fx", "gr wv", "fc sc"};
+static const char *k_mix_txt[] = {"hello", "lorem ipsum dolor sit amet consectetur", "a b c d e f g h i j k l m n o p", "x"};
+
+static uint32_t g_mix_rs = 2463534242u;
+
+static uint32_t mix_rand(uint32_t n)
+{
+    g_mix_rs ^= g_mix_rs << 13;
+    g_mix_rs ^= g_mix_rs >> 17;
+    g_mix_rs ^= g_mix_rs << 5;
+    return g_mix_rs % n;
+}
+
+static void mix_build(lh *h, embi_element *at, int depth)
+{
+    const uint32_t nc = sizeof k_mix_cls / sizeof k_mix_cls[0], nt = sizeof k_mix_txt / sizeof k_mix_txt[0];
+    embi_element *e = add_child(h, at, "div", k_mix_cls[mix_rand(nc)], nullptr,
+                                mix_rand(2) == 0 ? k_mix_txt[mix_rand(nt)] : nullptr);
+    for (uint32_t k = depth > 0 ? mix_rand(4) : 0u; k > 0; k--) {
+        mix_build(h, e, depth - 1);
+    }
+}
+
+/* The elements below #root (at most cap), in tree order. */
+static uint32_t mix_elements(lh *h, embi_element **out, uint32_t cap)
+{
+    embi_node *root = &by_id(h, "root")->base;
+    uint32_t n = 0;
+    for (embi_node *x = embi_next_in_tree(root, root); x != nullptr && n < cap; x = embi_next_in_tree(root, x)) {
+        if (embi_is_element(x)) {
+            out[n++] = embi_as_element(x);
+        }
+    }
+    return n;
+}
+
+EMB_TEST(compactions_keep_the_cache_whatever_the_order_of_the_ranges)
+{
+    lh h = make(k_mix, 12.0f);
+    for (int i = 0; i < 6; i++) {
+        mix_build(&h, by_id(&h, "root"), 3);
+    }
+    (void)relayout(&h, k_mix, "the first layout");
+    const embi_lay_doc *ld = state(&h);
+    embi_lay_lc_set_compact_min(40u);
+    const uint32_t c0 = ld->lc_compacts, d0 = ld->lc_compact_drops, u0 = ld->lc_compact_unordered;
+    uint32_t gut = 0;
+    embi_element *els[512];
+    for (uint32_t step = 0; step < 160; step++) {
+        const uint32_t n = mix_elements(&h, els, 512);
+        const uint32_t op = mix_rand(5);
+        if (op == 0 && n > 0) {
+            set_attr(&h, els[mix_rand(n)], "class", k_mix_cls[mix_rand(sizeof k_mix_cls / sizeof k_mix_cls[0])]);
+        } else if (op == 1) {
+            drag(&h, 120 + (int)mix_rand(6) * 40);
+        } else if (op == 2 && n > 0 && n < 400) {
+            mix_build(&h, els[mix_rand(n)], 2);
+        } else if (op == 3 && n > 8) {
+            embi_element *x = els[mix_rand(n)];
+            EMB_REQUIRE(embi_remove_child(x->base.parent, &x->base) == EMBI_DOM_OK);
+        } else {
+            mix_build(&h, by_id(&h, "root"), 2);
+        }
+        (void)relayout(&h, k_mix, "a change");
+        EMB_CHECK(embi_lay_lc_consistent(ld));
+        gut = ld->lcg.len > gut ? ld->lcg.len : gut;
+    }
+    embi_lay_lc_set_compact_min(0u);
+    printf("  %u compactions, %u of them over ranges the order of the entries could not move, %u drops; gutter states up "
+           "to %u\n",
+           ld->lc_compacts - c0, ld->lc_compact_unordered - u0, ld->lc_compact_drops - d0, gut);
+    EMB_CHECK(ld->lc_compact_unordered - u0 >= 3u);
+    EMB_CHECK(ld->lc_compact_drops == d0);
+    EMB_CHECK(gut > 0u);
     done(&h);
 }
 

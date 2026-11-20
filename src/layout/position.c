@@ -60,7 +60,16 @@ typedef struct embi_pos_rec {
     /* The static position is the box's end edge, not its start edge (the placeholder's bidi direction is
      * the opposite of the static container's, embi_lay_abspos_flip). */
     bool sflip;
+    /* The record of a host of out-of-flow boxes (embi_lay_oof_host), box: it stands for a record of each child the host
+     * has when the records are placed, at the static position sx, sy. */
+    bool host;
 } embi_pos_rec;
+
+/* The key of a record in the map of the last record of each box (a host's record has its own: the host can be out of
+ * flow too). */
+static uint64_t rec_key(const embi_pos_rec *r) {
+    return (uint64_t)(uintptr_t)r->box | (r->host ? 1u : 0u);
+}
 
 /* The first and last fragments, in tree order, of an inline box (an inline containing block). */
 typedef struct embi_icache_ent {
@@ -393,6 +402,11 @@ static void ssum_compute(embi_lay_ssum *o, const embi_style *s) {
         for (int i = 0; i < 6 && !o->calc_size; i++) {
             o->calc_size = embi_lay_is_calc_size(embi_style_value(s, szp[i]));
         }
+        for (int i = 3; i < 6 && !o->h_vary; i++) {
+            const embi_value *v = embi_style_value(s, szp[i]);
+            o->h_vary = v != nullptr && v->kind != EMBI_V_LENGTH &&
+                        !(v->kind == EMBI_V_KEYWORD && (v->kw == EMBI_KW_auto || v->kw == EMBI_KW_none));
+        }
     }
 }
 
@@ -588,8 +602,10 @@ static bool inline_frags(struct embi_pos *p, embi_frag *icb, const embi_box *b, 
 
 /* ------------------------------------------------------------------ recording */
 
-void embi_lay_abspos_at(embi_lctx *c, embi_box *k, embi_box *sbox, float sx, float sy,
-                        const float *cb) {
+static void rec_push(embi_lctx *c, embi_box *k, embi_box *sbox, float sx, float sy, const float *cb, bool host) {
+    if (c->abs_mute != 0 && !host) {
+        return;
+    }
     if (c->pos == nullptr) {
         c->pos = embi_calloc(1, sizeof *c->pos);
         if (c->pos == nullptr) {
@@ -603,6 +619,7 @@ void embi_lay_abspos_at(embi_lctx *c, embi_box *k, embi_box *sbox, float sx, flo
     r.sbox = sbox;
     r.sx = sx;
     r.sy = sy;
+    r.host = host;
     if (cb != nullptr) {
         r.has_cb = true;
         memcpy(r.cb, cb, sizeof r.cb);
@@ -611,8 +628,37 @@ void embi_lay_abspos_at(embi_lctx *c, embi_box *k, embi_box *sbox, float sx, flo
     embi_vec_push(&p->pool, r);
     embi_vec_push(&p->recs, p->pool.len - 1u);
     if (p->placing) {
-        (void)embi_hashmap_put(&p->last, (uint64_t)(uintptr_t)k, idx);
+        (void)embi_hashmap_put(&p->last, rec_key(&r), idx);
     }
+}
+
+void embi_lay_abspos_at(embi_lctx *c, embi_box *k, embi_box *sbox, float sx, float sy,
+                        const float *cb) {
+    rec_push(c, k, sbox, sx, sy, cb, false);
+}
+
+bool embi_lay_oof_host(const embi_box *b) {
+    if (b->kind != EMBI_BK_BLOCK || (b->flags & (EMBI_BF_IFC | EMBI_BF_ANON)) != EMBI_BF_IFC || b->pe != 0 ||
+        (b->tflags & (EMBI_TF_MC | EMBI_TF_CLAMP)) != 0 || b->first == nullptr) {
+        return false;
+    }
+    for (const embi_box *k = b->first; k != nullptr; k = k->next) {
+        if (embi_box_is_text(k) || (k->flags & (EMBI_BF_ABSPOS | EMBI_BF_ANON)) != EMBI_BF_ABSPOS || k->pe != 0 ||
+            k->style == nullptr) {
+            return false;
+        }
+        /* block-level before it was blockified: the lines give it the content start whatever text-align and text-indent
+         * say (inline.c abs_static) */
+        const embi_value *dv = embi_style_value(k->style, EMBI_PROP_display);
+        if (dv == nullptr || dv->kind != EMBI_V_KEYWORD || dv->aux == EMBI_DISP_FROM_INLINE) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void embi_lay_abspos_host(embi_lctx *c, embi_box *b, float sx, float sy) {
+    rec_push(c, b, b, sx, sy, nullptr, true);
 }
 
 static embi_pos_rec *rec_at(struct embi_pos *p, uint32_t i) {
@@ -631,7 +677,7 @@ static void pos_append(struct embi_pos *p, const uint32_t *src, uint32_t from, u
     p->recs.len = at + n;
     if (p->placing) {
         for (uint32_t i = at; i < at + n; i++) {
-            (void)embi_hashmap_put(&p->last, (uint64_t)(uintptr_t)rec_at(p, i)->box, i);
+            (void)embi_hashmap_put(&p->last, rec_key(rec_at(p, i)), i);
         }
     }
 }
@@ -681,7 +727,7 @@ void embi_lay_pos_push_saved(embi_lctx *c, struct embi_lc_seg *g, uint32_t from,
     }
     if (p->placing) {
         for (uint32_t i = at; i < p->recs.len; i++) {
-            (void)embi_hashmap_put(&p->last, (uint64_t)(uintptr_t)rec_at(p, i)->box, i);
+            (void)embi_hashmap_put(&p->last, rec_key(rec_at(p, i)), i);
         }
     }
 }
@@ -1527,13 +1573,23 @@ void embi_lay_position_finish(embi_lctx *c, embi_frag *icb) {
          * was replaced: it is skipped (the map is kept current from here on as records are pushed, so
          * this also holds for the records that a placed box's layout pushes). */
         for (uint32_t i = 0; i < p->recs.len; i++) {
-            (void)embi_hashmap_put(&p->last, (uint64_t)(uintptr_t)rec_at(p, i)->box, i);
+            (void)embi_hashmap_put(&p->last, rec_key(rec_at(p, i)), i);
         }
         p->placing = true;
         for (uint32_t i = 0; i < p->recs.len; i++) {
             embi_pos_rec r = *rec_at(p, i);
             uint64_t j = 0;
-            if (embi_hashmap_get(&p->last, (uint64_t)(uintptr_t)r.box, &j) && j != i) {
+            if (embi_hashmap_get(&p->last, rec_key(&r), &j) && j != i) {
+                continue;
+            }
+            if (r.host) {
+                /* the children the host has now, each with the host's static position */
+                embi_box *h = r.box;
+                r.host = false;
+                for (embi_box *k = h->first; k != nullptr; k = k->next) {
+                    r.box = k;
+                    place_one(c, &r, icb);
+                }
                 continue;
             }
             place_one(c, &r, icb);

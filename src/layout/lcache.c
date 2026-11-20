@@ -41,9 +41,18 @@
  *     So a hit costs the references that changed since the entry was last written back, not the size of its tree, and the
  *     tree is then exactly as b's layout left it (EMBER_VERIFY_INCREMENTAL checks that after each hit, tree_holds).
  *   - the fragment pointers of the boxes of b's subtree (each box points to its first fragment, a measure fragment
- *     included), kept for every box of the subtree and written back with whether the layout left the box cut into columns
- *     (EMBI_TF_SPLIT, which client rects and embi_lay_restack read), and the gutter flags of its overflow: auto scroll
- *     containers (the only boxes whose layout sets them, gutter_box).
+ *     included), written back with whether the layout left the box cut into columns (EMBI_TF_SPLIT, which client rects and
+ *     embi_lay_restack read), and the gutter flags of its overflow: auto scroll containers (the only boxes whose layout sets
+ *     them, gutter_box). The pointers are kept once: a reference whose box was last laid out by the entry it references (the
+ *     box still points to the referenced fragment when b's layout ends) gives the pointers of that box's subtree, which are
+ *     then what that entry holds (states_put); the entry keeps the pointers of the other boxes of its subtree only. A layout
+ *     reaches the boxes below a box only through that box's layout, so nothing else changed them in between. The gutter
+ *     flags are kept for the whole subtree (the referenced layout may have started from other flags), and the walks that
+ *     find the scroll containers enter only the subtrees that hold one (EMBI_TF_LCGUT, marked when a run starts). The
+ *     subtrees of out-of-flow boxes below b are left out: they are placed after the layout of the whole tree (position.c),
+ *     so b's layout never reaches them (their pointers are null then and stay so until they are placed), and their own
+ *     layouts keep their states. So the entries above a host of out-of-flow boxes do not hold its children
+ *     (embi_lay_rebuild_oof).
  *   - the out-of-flow records it made (position.c), made again in order, so the last record of each box is the same (an
  *     entry of an earlier run reads them from the records that run kept, lcseg: each run keeps its distinct records once and
  *     the order as indices, since a box given back several times in a run makes the same records each time).
@@ -59,8 +68,10 @@
  *
  * Across runs. While the box tree is kept (a surgery, a size change in place: incr.c) the entries outlive the run
  * (ld->lc_keep) and a later run reuses them; the entries of the boxes whose style or children changed, and of the boxes
- * above them, are removed by the update (embi_lay_lc_dirty). What a later run finds must be what the layout left, but the
- * final pass of each run changes fragments in place: it moves the relatively positioned ones, appends the out-of-flow boxes
+ * above them, are removed by the update (embi_lay_lc_dirty), except when only the out-of-flow children of a host changed
+ * (embi_lay_oof_host: the entries of the children that went end, embi_lay_lc_kill_subtree). What a later run finds must
+ * be what the layout left, but the final pass of each run changes fragments in place: it moves the relatively positioned
+ * ones, appends the out-of-flow boxes
  * to their containing blocks and grows the overflow of the fragments above them. That pass logs the record of each fragment
  * before it first changes it (embi_lay_lc_touch, ld->ulog), and the next run of the kept tree puts the records back before
  * it reads an entry (undo_final_pass). The out-of-flow records of a run are kept (lcseg, the newest within LC_SEG_BYTES_MAX),
@@ -94,6 +105,7 @@ enum {
     LC_HSOFT = 16u,
     LC_NOMINMAXW = 32u,
     LC_HRAW = 64u,
+    LC_SIZEFREE = 128u, /* the key leaves out the available width and the containing block's size (size_free) */
 };
 
 #define LC_SLOTS 32u
@@ -147,6 +159,7 @@ typedef struct embi_lc_ref {
     embi_fext xsnap;
     bool xhas;
     bool dirty;      /* the fragment's record or its tree may differ from what this entry's tree holds (refs_put) */
+    bool bs;         /* the box states of the fragment's box subtree are those of the entry ent (states_put) */
 } embi_lc_ref;
 
 /* The record of a fragment before the final pass changed it (ld->ulog): the fragment's tier, or its extension record. */
@@ -178,7 +191,7 @@ typedef struct embi_lc_ent {
     bool xhas;
     uint32_t pos0, pos1;
     uint32_t ih_need;
-    uint32_t soff, sn;   /* the boxes of the subtree, in lcs */
+    uint32_t soff, sn;   /* the boxes of the subtree that no reference gives (embi_lc_ref.bs), in lcs */
     uint32_t goff, gn;   /* its scroll containers, in lcg */
     uint32_t refoff, nref; /* the references, in lcref */
     uint32_t rhead;  /* the references to it: index + 1 in lcref of the newest (chained by rnext) */
@@ -214,6 +227,13 @@ static uint32_t g_compact_min = LC_COMPACT_MIN;
 void embi_lay_lc_set_compact_min(uint32_t states)
 {
     g_compact_min = states != 0 ? states : LC_COMPACT_MIN;
+}
+
+static bool g_size_free = true;
+
+void embi_lay_lc_set_size_free(bool on)
+{
+    g_size_free = on;
 }
 
 bool embi_lay_cache_enabled(void)
@@ -311,6 +331,7 @@ void embi_lay_lc_drop(embi_lay_doc *ld)
     embi_vec_clear(&ld->ulog); /* no entry reads those fragments any more */
     ld->ulog_on = false;
     ld->lc_keep = false;
+    ld->lc_oof_skip = false;
 }
 
 /* The bytes of f's record that its tier has (block.c allocates no more). */
@@ -441,6 +462,72 @@ static void lc_reclaim(embi_lay_doc *ld)
     }
 }
 
+/* A compaction that cannot go on drops the whole cache (counted for the tests). */
+static void lc_compact_drop(embi_lay_doc *ld)
+{
+    ld->lc_compact_drops++;
+    embi_lay_lc_drop(ld);
+}
+
+/* The ranges an entry holds in the arrays of the cache. */
+enum { LC_RS, LC_RG, LC_RREF, LC_RRECT };
+
+static uint32_t *range_off(embi_lc_ent *e, int which, uint32_t *len)
+{
+    switch (which) {
+    case LC_RS:
+        *len = e->sn;
+        return &e->soff;
+    case LC_RG:
+        *len = e->gn;
+        return &e->goff;
+    case LC_RREF:
+        *len = e->nref;
+        return &e->refoff;
+    default:
+        *len = e->nrects;
+        return &e->roff;
+    }
+}
+
+static int ord_cmp(const void *a, const void *b)
+{
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/* Moves the ranges of the live entries in one array (data, of items of size sz) down to its start, in the order of their
+ * offsets, and returns the length they take (UINT32_MAX: two of them overlap). ord: room for an index per entry; unordered
+ * is set when the ranges could not be moved in the order of the entries (a range would be written over before it moved). */
+static uint32_t lc_pack(embi_lay_doc *ld, uint64_t *ord, int which, void *data, size_t sz, bool *unordered)
+{
+    uint32_t m = 0, len = 0, acc = 0;
+    for (uint32_t ei = 1; ei <= ld->lcv.len; ei++) {
+        embi_lc_ent *e = &ld->lcv.data[ei - 1];
+        const uint32_t off = *range_off(e, which, &len);
+        if (e->serial != 0 && len != 0) {
+            ord[m++] = (uint64_t)off << 32 | ei;
+            *unordered |= off < acc; /* (moved in the order of the entries, an earlier one would overwrite it) */
+            acc += len;
+        }
+    }
+    SDL_qsort(ord, m, sizeof *ord, ord_cmp);
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < m; i++) {
+        embi_lc_ent *e = &ld->lcv.data[(uint32_t)ord[i] - 1u];
+        uint32_t *off = range_off(e, which, &len);
+        if (*off < at) {
+            return UINT32_MAX; /* (two live ranges overlap: cannot happen, see above) */
+        }
+        if (*off != at) {
+            memmove((char *)data + (size_t)at * sz, (char *)data + (size_t)*off * sz, (size_t)len * sz);
+        }
+        *off = at;
+        at += len;
+    }
+    return at;
+}
+
 /* Removes the entries no recent run used (see LC_AGE_RUNS) and copies the ranges of the others into arrays without the
  * ranges of the entries that ended. The chains of references are made again (their indices change). */
 static void lc_compact(embi_lay_doc *ld)
@@ -478,10 +565,10 @@ static void lc_compact(embi_lay_doc *ld)
     }
     embi_free(keep, n != 0 ? n : 1u);
     lc_reclaim(ld); /* (it reads the references of the graves) */
-    EMBI_VEC(struct embi_lc_bs) ns = {0};
-    EMBI_VEC(struct embi_lc_gs) ng = {0};
-    EMBI_VEC(struct embi_lc_ref) nr = {0};
-    EMBI_VEC(struct embi_excl_rect) nx = {0};
+    /* The ranges move down in place, each array's in the order of their offsets: an entry's ranges were appended when it
+     * was stored, so the live ones do not overlap, and moved in that order each only moves towards the start (the arrays
+     * keep their capacity for the next runs). A slot written over gets new ranges at the ends of the arrays, so the order
+     * of the offsets need not be the order of the entries. */
     for (uint32_t ei = 1; ei <= n; ei++) {
         embi_lc_ent *e = &ld->lcv.data[ei - 1];
         e->rhead = 0;
@@ -490,40 +577,34 @@ static void lc_compact(embi_lay_doc *ld)
         if (e->serial == 0) {
             e->sn = e->gn = e->nref = e->nrects = 0;
             e->soff = e->goff = e->refoff = e->roff = 0;
-            continue;
         }
-        uint32_t so = ns.len, go = ng.len, ro = nr.len, xo = nx.len;
-        for (uint32_t i = 0; i < e->sn; i++) {
-            embi_vec_push(&ns, ld->lcs.data[e->soff + i]);
-        }
-        for (uint32_t i = 0; i < e->gn; i++) {
-            embi_vec_push(&ng, ld->lcg.data[e->goff + i]);
-        }
-        for (uint32_t i = 0; i < e->nref; i++) {
-            embi_vec_push(&nr, ld->lcref.data[e->refoff + i]);
-        }
-        for (uint32_t i = 0; i < e->nrects; i++) {
-            embi_vec_push(&nx, ld->lcr.data[e->roff + i]);
-        }
-        e->soff = so;
-        e->goff = go;
-        e->refoff = ro;
-        e->roff = xo;
     }
-    embi_vec_free(&ld->lcs);
-    embi_vec_free(&ld->lcg);
-    embi_vec_free(&ld->lcref);
-    embi_vec_free(&ld->lcr);
-    memcpy(&ld->lcs, &ns, sizeof ns);
-    memcpy(&ld->lcg, &ng, sizeof ng);
-    memcpy(&ld->lcref, &nr, sizeof nr);
-    memcpy(&ld->lcr, &nx, sizeof nx);
+    uint64_t *ord = embi_calloc(n != 0 ? n : 1u, sizeof *ord);
+    if (ord == nullptr) {
+        lc_compact_drop(ld);
+        return;
+    }
+    bool unordered = false;
+    const uint32_t ls = lc_pack(ld, ord, LC_RS, ld->lcs.data, sizeof ld->lcs.data[0], &unordered);
+    const uint32_t lg = lc_pack(ld, ord, LC_RG, ld->lcg.data, sizeof ld->lcg.data[0], &unordered);
+    const uint32_t lr = lc_pack(ld, ord, LC_RREF, ld->lcref.data, sizeof ld->lcref.data[0], &unordered);
+    const uint32_t lx = lc_pack(ld, ord, LC_RRECT, ld->lcr.data, sizeof ld->lcr.data[0], &unordered);
+    embi_free(ord, (size_t)(n != 0 ? n : 1u) * sizeof *ord);
+    ld->lc_compact_unordered += unordered ? 1u : 0u;
+    if (ls == UINT32_MAX || lg == UINT32_MAX || lr == UINT32_MAX || lx == UINT32_MAX) {
+        lc_compact_drop(ld);
+        return;
+    }
+    ld->lcs.len = ls;
+    ld->lcg.len = lg;
+    ld->lcref.len = lr;
+    ld->lcr.len = lx;
     /* The entries that hold a layout move down too (the slots of the others, and the boxes that only they had, go): the box
      * chains and the maps are made again with the new indices, and so are the references' (an entry that holds a serial
      * references only entries that do, ent_stop). */
     uint32_t *nidx = embi_calloc(n != 0 ? n : 1u, sizeof *nidx);
     if (nidx == nullptr) {
-        embi_lay_lc_drop(ld);
+        lc_compact_drop(ld);
         return;
     }
     uint32_t live = 0;
@@ -541,12 +622,9 @@ static void lc_compact(embi_lay_doc *ld)
             r->owner = nidx[r->owner - 1];
         }
     }
-    EMBI_VEC(struct embi_lc_ent) nv = {0};
-    embi_vec_reserve(&nv, live != 0 ? live : 1u);
-    embi_hashmap_free(&ld->lcmap);
-    embi_hashmap_free(&ld->lcf);
-    embi_hashmap_init(&ld->lcmap);
-    embi_hashmap_init(&ld->lcf);
+    embi_hashmap_clear(&ld->lcmap);
+    embi_hashmap_clear(&ld->lcf);
+    uint32_t w = 0;
     for (uint32_t ei = 1; ei <= n && ok; ei++) {
         embi_lc_ent e = ld->lcv.data[ei - 1];
         if (e.serial == 0) {
@@ -554,19 +632,18 @@ static void lc_compact(embi_lay_doc *ld)
         }
         uint64_t head = 0;
         e.next = embi_hashmap_get(&ld->lcmap, (uint64_t)(uintptr_t)e.box, &head) ? (uint32_t)head : 0u;
-        embi_vec_push(&nv, e);
-        (void)embi_hashmap_put(&ld->lcmap, (uint64_t)(uintptr_t)e.box, nv.len);
+        ld->lcv.data[w++] = e;
+        (void)embi_hashmap_put(&ld->lcmap, (uint64_t)(uintptr_t)e.box, w);
         if (e.r.frag != nullptr) {
-            (void)embi_hashmap_put(&ld->lcf, (uint64_t)(uintptr_t)e.r.frag, nv.len);
+            (void)embi_hashmap_put(&ld->lcf, (uint64_t)(uintptr_t)e.r.frag, w);
         }
     }
     embi_free(nidx, (size_t)(n != 0 ? n : 1u) * sizeof *nidx);
-    embi_vec_free(&ld->lcv);
-    memcpy(&ld->lcv, &nv, sizeof nv);
     if (!ok) {
-        embi_lay_lc_drop(ld); /* (cannot happen: see above) */
+        lc_compact_drop(ld); /* (cannot happen: see above) */
         return;
     }
+    ld->lcv.len = w;
     const uint32_t n2 = ld->lcv.len;
     /* the chains, from the references' states */
     for (uint32_t ei = 1; ei <= n2; ei++) {
@@ -632,6 +709,7 @@ void embi_lay_lc_begin(embi_lay_doc *ld, bool on)
     ld->lc_run++;
     ld->lc_age[ld->lc_run % LC_AGE_RUNS] = ld->lc_serial; /* the entries this run uses get later serials */
     ld->lc_keep = ld->lc_on; /* what this run caches may serve the next one (embi_lay_lc_end) */
+    ld->lc_marked = false;   /* the tree is marked again before this run reads or stores an entry (mark_tree) */
 }
 
 static void wrote_top(embi_lay_doc *ld, uint32_t ei);
@@ -767,6 +845,79 @@ static embi_box *walk_next(const embi_box *top, embi_box *x)
     return x == top ? nullptr : x->next;
 }
 
+/* As walk_next, without entering x's subtree. */
+static embi_box *walk_skip(const embi_box *top, embi_box *x)
+{
+    while (x != top && x->next == nullptr) {
+        x = x->parent;
+    }
+    return x == top ? nullptr : x->next;
+}
+
+/* True when x is below top in the box tree. */
+static bool box_below(const embi_box *top, const embi_box *x)
+{
+    for (const embi_box *p = x->parent; p != nullptr; p = p->parent) {
+        if (p == top) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool embi_lay_lc_consistent(const embi_lay_doc *ld)
+{
+    for (uint32_t ei = 1; ei <= ld->lcv.len; ei++) {
+        const embi_lc_ent *e = &ld->lcv.data[ei - 1];
+        if (e->serial == 0) {
+            continue;
+        }
+        if ((e->sn != 0 && e->soff + e->sn > ld->lcs.len) || (e->gn != 0 && e->goff + e->gn > ld->lcg.len) ||
+            (e->nref != 0 && e->refoff + e->nref > ld->lcref.len)) {
+            return false;
+        }
+        for (uint32_t i = 0; i < e->sn; i++) {
+            const embi_box *x = ld->lcs.data[e->soff + i].box;
+            if (x != e->box && !box_below(e->box, x)) {
+                return false;
+            }
+        }
+        for (uint32_t i = 0; i < e->gn; i++) {
+            const embi_box *x = ld->lcg.data[e->goff + i].box;
+            if (x != e->box && !box_below(e->box, x)) {
+                return false;
+            }
+        }
+        for (uint32_t i = 0; i < e->nref; i++) {
+            if (ld->lcref.data[e->refoff + i].owner != ei) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* EMBER_VERIFY_INCREMENTAL: true when every box state entry ei gives back (states_put) is the box's state now; *n counts
+ * them. Just after the entry is stored, the states it gives must be those of every box of its subtree, each once. */
+static bool states_hold(const embi_lay_doc *ld, uint32_t ei, uint32_t *n)
+{
+    const embi_lc_ent *e = &ld->lcv.data[ei - 1];
+    const embi_lc_bs *s = &ld->lcs.data[e->soff];
+    for (uint32_t i = 0; i < e->sn; i++) {
+        if (s[i].box->frag != bs_frag(&s[i]) || ((s[i].box->tflags & EMBI_TF_SPLIT) != 0) != ((s[i].frag & 1u) != 0)) {
+            return false;
+        }
+    }
+    *n += e->sn;
+    for (uint32_t i = 0; i < e->nref; i++) {
+        const embi_lc_ref *r = &ld->lcref.data[e->refoff + i];
+        if (r->bs && !states_hold(ld, r->ent, n)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Entry ei (index + 1, holding a serial) no longer holds its layout. */
 static void ent_stop1(embi_lay_doc *ld, uint32_t ei)
 {
@@ -851,6 +1002,19 @@ void embi_lay_lc_dirty_subtree(embi_lay_doc *ld, const embi_box *b)
     embi_lay_lc_dirty(ld, b->parent);
 }
 
+void embi_lay_lc_kill_subtree(embi_lay_doc *ld, const embi_box *b)
+{
+    if (embi_hashmap_len(&ld->lcmap) == 0 || b == nullptr) {
+        return;
+    }
+    embi_box *top = (embi_box *)(uintptr_t)b;
+    for (embi_box *x = top; x != nullptr; x = walk_next(top, x)) {
+        if (!embi_box_is_text(x)) {
+            ent_kill(ld, x);
+        }
+    }
+}
+
 /* A box below the top of an entry on which the final pass leaves what it does not log (position.c: the sticky data, which the
  * scroll offsets read later). An entry made in an earlier run is reused only when its subtree has none: everything else that
  * pass changed in place was put back when this run started (undo_final_pass), and the out-of-flow records the entry made are
@@ -874,9 +1038,80 @@ static bool gutter_box(const embi_lctx *c, const embi_box *x)
     return sm->ox == EMBI_KW_auto || sm->oy == EMBI_KW_auto;
 }
 
+/* Marks the boxes of the tree that are gutter boxes or hold one below them (EMBI_TF_LCGUT), once per run: the tree does
+ * not change within a run. */
+static void mark_tree(const embi_lctx *c, embi_lay_doc *ld)
+{
+    ld->lc_marked = true;
+    embi_box *top = ld->root_box;
+    for (embi_box *x = top; x != nullptr; x = walk_next(top, x)) {
+        x->tflags &= (uint8_t)~(EMBI_TF_LCGUT | EMBI_TF_LCSKIP);
+    }
+    for (embi_box *x = top; x != nullptr; x = walk_next(top, x)) {
+        if (!embi_box_is_text(x) && gutter_box(c, x)) {
+            for (embi_box *p = x; p != nullptr && (p->tflags & EMBI_TF_LCGUT) == 0; p = p->parent) {
+                p->tflags |= EMBI_TF_LCGUT;
+            }
+        }
+    }
+}
+
+/* The next box after x, in the order of walk_next, that is marked EMBI_TF_LCGUT (the subtrees of the others hold no gutter
+ * box), leaving out the out-of-flow subtrees below top (laid out after, by their own layout). x is top or such a box. */
+static embi_box *gut_next(const embi_box *top, embi_box *x)
+{
+    if (!embi_box_is_text(x)) {
+        for (embi_box *k = x->first; k != nullptr; k = k->next) {
+            if ((k->tflags & EMBI_TF_LCGUT) != 0 && (k->flags & EMBI_BF_ABSPOS) == 0) {
+                return k;
+            }
+        }
+    }
+    for (; x != top; x = x->parent) {
+        for (embi_box *k = x->next; k != nullptr; k = k->next) {
+            if ((k->tflags & EMBI_TF_LCGUT) != 0 && (k->flags & EMBI_BF_ABSPOS) == 0) {
+                return k;
+            }
+        }
+    }
+    return nullptr;
+}
+
+/* The first gutter box of b's subtree in the order of walk_next, then the next ones with gut_box_next. */
+static embi_box *gut_box_next(const embi_lctx *c, const embi_box *top, embi_box *x)
+{
+    for (; x != nullptr; x = gut_next(top, x)) {
+        if (!embi_box_is_text(x) && gutter_box(c, x)) {
+            return x;
+        }
+    }
+    return nullptr;
+}
+
+static embi_box *gut_box_first(const embi_lctx *c, embi_box *b)
+{
+    return (b->tflags & EMBI_TF_LCGUT) != 0 ? gut_box_next(c, b, b) : nullptr;
+}
+
 static bool same_bits(float a, float b)
 {
     return memcmp(&a, &b, sizeof a) == 0;
+}
+
+/* Whether the layout of b at a set width (embi_lctx.force_w) with EMBI_FIT_SHRINK reads neither the available width nor the
+ * containing block's size of its constraint space, so that the key leaves them out (a flex or grid item whose container
+ * changed width while the item's own size did not). The block layout of such a box reads them only for: its width
+ * (block_width returns the set width first); its horizontal margins (not with EMBI_FIT_SHRINK); percentages and calc() in
+ * its margins and padding (edges_vary); its height, min-height and max-height when they are not lengths, auto or none
+ * (h_vary), and calc-size() (calc_size). Its content gets the sizes of its own content box. A replaced box and a table size
+ * themselves from their containing block in other ways, and are left out. */
+static bool size_free(const embi_lctx *c, const embi_box *b)
+{
+    if (!g_size_free || (b->kind != EMBI_BK_BLOCK && b->kind != EMBI_BK_FLEX && b->kind != EMBI_BK_GRID)) {
+        return false;
+    }
+    const embi_lay_ssum *sm = embi_lay_ssum_of(c, (b->flags & EMBI_BF_ANON) != 0 || b->style == nullptr ? c->initial : b->style);
+    return !sm->edges_vary && !sm->h_vary && !sm->calc_size;
 }
 
 /* The key of the layout of b with cs in the context c, in k (the rectangles are compared from cs). */
@@ -907,6 +1142,12 @@ static void key_make(const embi_lctx *c, const embi_box *b, const embi_cs *cs, e
                              (c->force_nominmaxw ? LC_NOMINMAXW : 0u) | (c->hraw_box == b ? LC_HRAW : 0u));
         k->fw = c->force_wset ? c->force_w : 0.0f;
         k->fh = c->force_hset ? c->force_h : 0.0f;
+        if (c->force_wset && cs->fit == EMBI_FIT_SHRINK && size_free(c, b)) {
+            k->cs.avail_w = 0.0f; /* not read: see size_free */
+            k->cs.cb_w = 0.0f;
+            k->cs.cb_h = 0.0f;
+            k->force |= LC_SIZEFREE;
+        }
     }
     /* a digest of the fields key_same compares (equal keys have equal digests) */
     const float fv[9] = {k->cs.avail_w, k->cs.cb_w, k->cs.cb_h, k->cs.bfc_x, k->cs.bfc_y, k->cs.ml_ovr, k->cs.mr_ovr, k->fw, k->fh};
@@ -1024,6 +1265,24 @@ static void tree_put(embi_lay_doc *ld, uint32_t ei)
     }
 }
 
+/* The fragment pointers of the boxes of entry ei's subtree, as its layout left them: its own states, and those of the
+ * entries its references with bs give (their serials hold, ent_stop, so their states are there). */
+static void states_put(embi_lay_doc *ld, uint32_t ei)
+{
+    const embi_lc_ent *e = &ld->lcv.data[ei - 1];
+    const embi_lc_bs *s = &ld->lcs.data[e->soff];
+    for (uint32_t i = 0; i < e->sn; i++) {
+        s[i].box->frag = bs_frag(&s[i]);
+        s[i].box->tflags = (uint8_t)((s[i].box->tflags & ~EMBI_TF_SPLIT) | ((s[i].frag & 1u) != 0 ? EMBI_TF_SPLIT : 0u));
+    }
+    for (uint32_t i = 0; i < e->nref; i++) {
+        const embi_lc_ref *r = &ld->lcref.data[e->refoff + i];
+        if (r->bs) {
+            states_put(ld, r->ent); /* (the depth is bounded: LC_DEPTH_MAX) */
+        }
+    }
+}
+
 /* A hit of entry ei: its fragment's record as its layout left it (the caller places it), and the records below. */
 static void refs_put(embi_lay_doc *ld, uint32_t ei)
 {
@@ -1040,6 +1299,9 @@ bool embi_lay_lc_get(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *ou
     memset(m, 0, sizeof *m);
     if (!ld->lc_on || embi_box_is_text(b) || !cacheable(c, b, cs)) {
         return false;
+    }
+    if (!ld->lc_marked) {
+        mark_tree(c, ld);
     }
     uint64_t v = 0;
     if (embi_hashmap_get(&ld->lcmap, (uint64_t)(uintptr_t)b, &v)) {
@@ -1070,12 +1332,8 @@ bool embi_lay_lc_get(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *ou
             if (embi_incr_verify_mode() != 0 && !tree_holds(ld, ei)) {
                 embi_incr_verify_fail("layout cache: a fragment tree given back does not hold the records of its layout");
             }
+            states_put(ld, ei);
             e = &ld->lcv.data[ei - 1];
-            const embi_lc_bs *s = &ld->lcs.data[e->soff];
-            for (uint32_t i = 0; i < e->sn; i++) {
-                s[i].box->frag = bs_frag(&s[i]);
-                s[i].box->tflags = (uint8_t)((s[i].box->tflags & ~EMBI_TF_SPLIT) | ((s[i].frag & 1u) != 0 ? EMBI_TF_SPLIT : 0u));
-            }
             for (uint32_t i = 0; i < e->gn; i++) {
                 g[i].box->flags2 = (uint16_t)((g[i].box->flags2 & ~LC_GUT) | g[i].g1);
             }
@@ -1109,10 +1367,8 @@ bool embi_lay_lc_get(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *ou
     m->nrects0 = cs->excl != nullptr ? cs->excl->rects.len : 0;
     m->ih_need0 = c->ih_need;
     m->t0 = ld->lct.len;
-    for (embi_box *x = b; x != nullptr; x = walk_next(b, x)) {
-        if (!embi_box_is_text(x) && gutter_box(c, x)) {
-            embi_vec_push(&ld->lct, (uint16_t)(x->flags2 & LC_GUT));
-        }
+    for (embi_box *x = gut_box_first(c, b); x != nullptr; x = gut_box_next(c, b, gut_next(b, x))) {
+        embi_vec_push(&ld->lct, (uint16_t)(x->flags2 & LC_GUT));
     }
     ld->lc_misses++;
     return false;
@@ -1240,14 +1496,40 @@ void embi_lay_lc_put(embi_lctx *c, embi_box *b, const embi_cs *cs, const embi_lr
     e->pos0 = m->pos0;
     e->pos1 = embi_lay_pos_count(c);
     e->ih_need = c->ih_need - m->ih_need0;
-    /* the boxes of the subtree, and its scroll containers */
     e->soff = ld->lcs.len;
     e->goff = ld->lcg.len;
     e->run = ld->lc_run;
     e->xrun = true;
-    uint32_t i = 0, gi = 0;
-    bool ok = true;
-    for (embi_box *x = b; x != nullptr; x = walk_next(b, x)) {
+    /* the fragments of other entries in the tree: walked from f, not entering them */
+    e->refoff = ld->lcref.len;
+    e->nref = 0;
+    uint32_t nref = 0;
+    bool ok = collect_refs(ld, f, &nref, 0);
+    e = &ld->lcv.data[ei - 1];
+    e->nref = nref;
+    /* The references whose box was last laid out by the entry they reference give the states of that box's subtree. */
+    for (uint32_t q = 0; q < nref && ok; q++) {
+        embi_lc_ref *r = &ld->lcref.data[e->refoff + q];
+        embi_box *rb = r->frag->box;
+        r->bs = rb != nullptr && rb != b && rb->frag == r->frag && (rb->tflags & EMBI_TF_LCSKIP) == 0 && box_below(b, rb);
+        if (r->bs) {
+            rb->tflags |= EMBI_TF_LCSKIP;
+            if (!ld->lcv.data[r->ent - 1].xrun || (ld->has_sticky && sticky_below(c, rb))) {
+                e->xrun = false;
+            }
+        }
+    }
+    /* the boxes of the subtree that no reference gives */
+    uint32_t i = 0;
+    for (embi_box *x = b; x != nullptr;) {
+        if (x != b && (x->tflags & EMBI_TF_LCSKIP) != 0) {
+            x = walk_skip(b, x);
+            continue;
+        }
+        if (x != b && (x->flags & EMBI_BF_ABSPOS) != 0) {
+            x = walk_skip(b, x); /* placed after the layout (position.c): its subtree has no fragment here */
+            continue;
+        }
         if (!embi_box_is_text(x)) {
             if (x != b && e->xrun && ld->has_sticky && sticky_below(c, x)) {
                 e->xrun = false;
@@ -1255,27 +1537,31 @@ void embi_lay_lc_put(embi_lctx *c, embi_box *b, const embi_cs *cs, const embi_lr
             embi_lc_bs s = {x, (uintptr_t)x->frag | ((x->tflags & EMBI_TF_SPLIT) != 0 ? 1u : 0u)};
             embi_vec_push(&ld->lcs, s);
             i++;
-            if (gutter_box(c, x)) {
-                if (gi >= tn) {
-                    ok = false; /* the subtree changed shape: cannot happen within a run */
-                    break;
-                }
-                embi_lc_gs g = {x, ld->lct.data[t0 + gi], (uint16_t)(x->flags2 & LC_GUT)};
-                embi_vec_push(&ld->lcg, g);
-                gi++;
-            }
+        }
+        x = walk_next(b, x);
+    }
+    e = &ld->lcv.data[ei - 1];
+    for (uint32_t q = 0; q < nref; q++) {
+        const embi_lc_ref *r = &ld->lcref.data[e->refoff + q];
+        if (r->bs) {
+            r->frag->box->tflags &= (uint8_t)~EMBI_TF_LCSKIP;
         }
     }
     e->sn = i;
+    /* the scroll containers of the subtree: all of them (a referenced layout may have started from other gutters) */
+    uint32_t gi = 0;
+    for (embi_box *x = gut_box_first(c, b); x != nullptr && ok; x = gut_box_next(c, b, gut_next(b, x))) {
+        if (gi >= tn) {
+            ok = false; /* the subtree changed shape: cannot happen within a run */
+            break;
+        }
+        embi_lc_gs g = {x, ld->lct.data[t0 + gi], (uint16_t)(x->flags2 & LC_GUT)};
+        embi_vec_push(&ld->lcg, g);
+        gi++;
+    }
+    e = &ld->lcv.data[ei - 1];
     e->gn = gi;
     ld->lct.len = t0;
-    /* the fragments of other entries in the tree: walked from f, not entering them */
-    e->refoff = ld->lcref.len;
-    e->nref = 0;
-    uint32_t nref = 0;
-    ok = ok && collect_refs(ld, f, &nref, 0);
-    e = &ld->lcv.data[ei - 1];
-    e->nref = nref;
     if (!ok || gi != tn) {
         e->nref = 0;
         e->r.frag = nullptr; /* (not buried: its references were not all taken) */
@@ -1310,4 +1596,18 @@ void embi_lay_lc_put(embi_lctx *c, embi_box *b, const embi_cs *cs, const embi_lr
         }
     }
     (void)embi_hashmap_put(&ld->lcf, (uint64_t)(uintptr_t)f, ei);
+    if (embi_incr_verify_mode() != 0) {
+        uint32_t held = 0, boxes = 0;
+        for (embi_box *x = b; x != nullptr;) {
+            if (x != b && (x->flags & EMBI_BF_ABSPOS) != 0) {
+                x = walk_skip(b, x);
+                continue;
+            }
+            boxes += embi_box_is_text(x) ? 0u : 1u;
+            x = walk_next(b, x);
+        }
+        if (!states_hold(ld, ei, &held) || held != boxes) {
+            embi_incr_verify_fail("layout cache: the box states an entry gives back are not those its layout left");
+        }
+    }
 }

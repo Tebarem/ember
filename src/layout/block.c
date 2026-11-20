@@ -1566,8 +1566,19 @@ static void block_pass(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *
         float ilh = 0, ibl1 = NAN, ibl2 = NAN;
         /* The out-of-flow children of the inline content get the content start as their static position
          * first; the lines then record the position they fall at (position.c, inline.c). */
-        embi_lay_abspos_ifc(c, b, rtl ? ox + cw : ox, oy);
+        /* A host of out-of-flow boxes records them with one record (the lines give each the content start too). */
+        const bool host = embi_lay_oof_host(b);
+        b->tflags = (uint8_t)(host ? b->tflags | EMBI_TF_OOFHOST : b->tflags & ~EMBI_TF_OOFHOST);
+        if (host) {
+            embi_lay_abspos_host(c, b, rtl ? ox + cw : ox, oy);
+            c->abs_mute++;
+        } else {
+            embi_lay_abspos_ifc(c, b, rtl ? ox + cw : ox, oy);
+        }
         bool has = embi_lay_ifc(c, b, f, &ifr, cw_in, &ilh, &ibl1, &ibl2);
+        if (host) {
+            c->abs_mute--;
+        }
         /* The lines and what sticks out of them (an atomic inline wider than the box, nowrap text) are scrollable overflow. */
         for (embi_frag *lk = f->first; lk != nullptr; lk = lk->next) {
             if (lk->kind == EMBI_FK_LINE) {
