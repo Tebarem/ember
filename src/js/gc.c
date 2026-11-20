@@ -31,6 +31,7 @@
 #include "js/runtime.h"
 #include "js/string.h"
 
+#include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_timer.h>
 
 #include <stdlib.h>
@@ -52,6 +53,7 @@ struct embi_js_chunk {
     uint32_t npages;   /* pages in this chunk: EMBI_JS_CHUNK_FIRST_PAGES .. EMBI_JS_CHUNK_PAGES */
     uint8_t page_class[EMBI_JS_CHUNK_PAGES];
     uint8_t page_young[EMBI_JS_CHUNK_PAGES]; /* set while the page is in heap.young */
+    uint8_t page_unswept[EMBI_JS_CHUNK_PAGES]; /* set while the page waits in a sweep queue */
     uint32_t pooled;                         /* pages of this chunk in the page pool */
     bool releasing;                          /* set while release_empty_chunks drops it */
 };
@@ -66,9 +68,13 @@ typedef struct large_ref {
     size_t size;
 } large_ref;
 
-static void collect(embi_js_runtime *rt, bool major, uintptr_t lo);
+/* What collect does: a minor or a major collection, or a step of the incremental major collection in progress (which
+ * may finish it). A minor or major request while one is in progress finishes it. */
+enum { GC_MINOR, GC_MAJOR, GC_STEP };
+
+static void collect(embi_js_runtime *rt, int kind, uintptr_t lo);
 static void collect_for_alloc(embi_js_runtime *rt);
-static void collect_entry(embi_js_runtime *rt, bool major);
+static void collect_entry(embi_js_runtime *rt, int kind);
 static void finish_sweep(embi_js_heap *h);
 
 /* ------------------------------------------------------------------ setup and teardown */
@@ -89,6 +95,8 @@ void embi_js_heap_init(embi_js_heap *h)
     h->threshold = h->min_trigger;
     h->major_limit = h->min_trigger;
     h->next_chunk_pages = EMBI_JS_CHUNK_FIRST_PAGES;
+    h->inc_step = EMBI_JS_GC_INC_STEP;
+    h->inc_ratio = EMBI_JS_GC_INC_RATIO;
     embi_hashmap_init(&h->large);
 }
 
@@ -266,6 +274,14 @@ void embi_js_heap_destroy(embi_js_heap *h)
         }
     }
 
+    if (h->inc != nullptr) {
+        embi_vec_free(&h->inc->gray);
+        embi_vec_free(&h->inc->ephemerons);
+        embi_free(h->inc, sizeof *h->inc);
+        h->inc = nullptr;
+        h->marking = false;
+    }
+
     /* Then release the memory. */
     for (uint32_t ci = 0; ci < h->chunks.len; ci++) {
         embi_js_chunk *c = h->chunks.data[ci];
@@ -330,10 +346,36 @@ static void sweep_others_for_pool(embi_js_heap *h, uint32_t cls)
     }
 }
 
+/* Paced sweep: the pages a collection queued are swept a few at a time while the mutator allocates (every refill), so
+ * that the queue is empty once half the allocation budget is spent. The next collection would otherwise sweep what is
+ * left at its start, and after a major collection that is most of the heap at once. */
+static void sweep_paced(embi_js_heap *h)
+{
+    if (h->unswept_total == 0) {
+        return;
+    }
+    size_t span = h->threshold / 2u;
+    size_t due = span == 0 || h->bytes_since_gc >= span ? h->sweep_goal : h->sweep_goal * h->bytes_since_gc / span;
+    size_t done = h->sweep_goal > h->unswept_total ? h->sweep_goal - h->unswept_total : 0;
+    uint32_t c = h->sweep_rr;
+    while (done < due && h->unswept_total != 0) {
+        c = (c + 1u) % EMBI_JS_NUM_CLASSES;
+        if (h->unswept[c].len == 0) {
+            continue;
+        }
+        embi_js_page_ref r = embi_vec_pop(&h->unswept[c]);
+        h->unswept_total--;
+        sweep_page(h, r.chunk, r.index, (uint8_t)c);
+        done++;
+    }
+    h->sweep_rr = c;
+}
+
 /* Gives the class a free cell. It sweeps queued pages of the class first, so that a page that has
  * free cells is reused before a new one is carved from the pool. */
 static void refill_class(embi_js_heap *h, uint32_t cls)
 {
+    sweep_paced(h);
     while (h->free_lists[cls] == nullptr && h->unswept[cls].len != 0) {
         embi_js_page_ref r = embi_vec_pop(&h->unswept[cls]);
         h->unswept_total--;
@@ -573,6 +615,23 @@ void embi_js_heap_chunk_info(const embi_js_heap *h, uint32_t i, uintptr_t *base,
 static void verify_visit(embi_js_tracer *t, embi_js_cell *c);
 #endif
 
+/* True for a cell that an earlier collection found dead and whose page waits in a sweep queue. In a generational heap a
+ * minor collection starts without finishing the previous sweep (collect), so such cells still look allocated. Nothing
+ * reaches them through the heap, but a stale word on the stack can name one, and so can a list that their finalizers
+ * prune (the bindings' list of wrappers); marking one would bring back a cell whose children may be freed already.
+ * Survivors keep their mark on those pages (sticky), so an unmarked cell there is dead: cells allocated since are on
+ * swept pages only. Large cells are swept eagerly, so they never qualify. The caller saw the mark clear. */
+static bool dead_unswept(embi_js_tracer *t, const embi_js_cell *c)
+{
+    uintptr_t a = (uintptr_t)c;
+    embi_js_chunk *ch = t->chunk_hint;
+    if (ch == nullptr || a - (uintptr_t)ch->base >= chunk_bytes(ch)) {
+        ch = chunk_for(t->heap, a);
+        t->chunk_hint = ch;
+    }
+    return ch != nullptr && ch->page_unswept[(a - (uintptr_t)ch->base) >> EMBI_JS_PAGE_SHIFT] != 0;
+}
+
 static void mark_cell(embi_js_tracer *t, embi_js_cell *c)
 {
 #ifdef EMBI_JS_GC_VERIFY
@@ -582,6 +641,9 @@ static void mark_cell(embi_js_tracer *t, embi_js_cell *c)
     }
 #endif
     if (c->mark) {
+        return;
+    }
+    if (t->heap->unswept_total != 0 && dead_unswept(t, c)) {
         return;
     }
     c->mark = 1;
@@ -662,12 +724,20 @@ static void scan_stack(embi_js_runtime *rt, embi_js_tracer *t, uintptr_t lo)
     scan_words(t, lo, hi);
 }
 
+/* Atoms are permanent, so in a minor collection every atom but the fresh ones is old and marked already, and in the final
+ * pause of an incremental one every atom but the fresh ones was marked when it began (t->fresh_atoms). */
 static void mark_roots(embi_js_runtime *rt, embi_js_tracer *t)
 {
     embi_js_atoms *a = &rt->atoms;
-    for (uint32_t i = 0; i < a->cap; i++) {
-        if (a->slots[i]) {
-            embi_js_mark_cell(t, &a->slots[i]->hdr);
+    if (t->fresh_atoms) {
+        for (uint32_t i = 0; i < a->fresh.len; i++) {
+            embi_js_mark_cell(t, &a->fresh.data[i]->hdr);
+        }
+    } else {
+        for (uint32_t i = 0; i < a->cap; i++) {
+            if (a->slots[i]) {
+                embi_js_mark_cell(t, &a->slots[i]->hdr);
+            }
         }
     }
     for (uint32_t i = 0; i < rt->persistent.slots.len; i++) {
@@ -820,6 +890,8 @@ static void verify_minor(embi_js_runtime *rt, uintptr_t lo)
                         .ephemerons = {nullptr, 0, 0},
                         .external = 0,
                         .marked_bytes = 0,
+                        .minor = false,
+                        .fresh_atoms = false,
                         .seen = &seen,
                         .owner = nullptr,
                         .field = 0};
@@ -842,6 +914,7 @@ static void verify_minor(embi_js_runtime *rt, uintptr_t lo)
  * and the page is recorded as young, because the allocator can take cells from it. */
 static void sweep_page(embi_js_heap *h, embi_js_chunk *c, uint32_t p, uint8_t cls)
 {
+    c->page_unswept[p] = 0;
     size_t sz = g_class_size[cls];
     uint8_t *page = c->base + (size_t)p * EMBI_JS_PAGE_BYTES;
     uint32_t n = (uint32_t)(EMBI_JS_PAGE_BYTES / sz);
@@ -943,10 +1016,11 @@ static void queue_sweep(embi_js_heap *h, bool major)
         for (uint32_t ci = 0; ci < h->chunks.len; ci++) {
             embi_js_chunk *c = h->chunks.data[ci];
             for (uint32_t p = 0; p < c->npages; p++) {
-                if (c->page_class[p] != EMBI_JS_NO_CLASS) {
+                if (c->page_class[p] != EMBI_JS_NO_CLASS && !c->page_unswept[p]) {
                     embi_js_page_ref r = {c, p};
                     embi_vec_push(&h->unswept[c->page_class[p]], r);
                     h->unswept_total++;
+                    c->page_unswept[p] = 1;
                 }
             }
         }
@@ -954,12 +1028,14 @@ static void queue_sweep(embi_js_heap *h, bool major)
     for (uint32_t i = 0; i < h->young.len; i++) {
         embi_js_page_ref r = h->young.data[i];
         r.chunk->page_young[r.index] = 0;
-        if (!major) {
+        if (!major && !r.chunk->page_unswept[r.index]) {
             embi_vec_push(&h->unswept[r.chunk->page_class[r.index]], r);
             h->unswept_total++;
+            r.chunk->page_unswept[r.index] = 1;
         }
     }
     h->young.len = 0;
+    h->sweep_goal = h->unswept_total;
 }
 
 /* ------------------------------------------------------------------ collection */
@@ -985,7 +1061,7 @@ static void note_alloc_rate(embi_js_heap *h, uint64_t now)
  * xmm6..xmm15 are copied into spill. spill is zeroed first, so no stale word of an earlier frame lies
  * in the scanned part of this frame. Test: test_js_gc_precise keeps a cell only in a register of the
  * caller across a collection. */
-static EMBI_NOINLINE void collect_entry(embi_js_runtime *rt, bool major)
+static EMBI_NOINLINE void collect_entry(embi_js_runtime *rt, int kind)
 {
     volatile uint64_t spill[20];
     __builtin_unwind_init();
@@ -1013,27 +1089,328 @@ static EMBI_NOINLINE void collect_entry(embi_js_runtime *rt, bool major)
     if (fp < lo) {
         lo = fp;
     }
-    collect(rt, major, lo);
+    collect(rt, kind, lo);
 }
 
-/* A generational heap collects minor until old growth reaches the major limit. Otherwise every
- * collection is major. lo bounds the conservative stack scan (see collect_entry). */
-static EMBI_NOINLINE void collect(embi_js_runtime *rt, bool major, uintptr_t lo)
+/* The end of every collection, once the marking reached its fixed point: weak entries of dead cells are dropped, the
+ * pages are queued for the lazy sweep (all of them after a major collection), large cells are swept, and the budgets
+ * are set from what was marked. */
+static void end_collection(embi_js_runtime *rt, embi_js_tracer *t, bool major)
+{
+    embi_js_heap *h = &rt->heap;
+    clear_ephemerons(t);
+    clear_weak(rt);
+    clear_remembered(h);
+    /* Every atom is marked now, and stays marked until a major collection marks them all again. */
+    rt->atoms.fresh.len = 0;
+    h->roots_full = false;
+
+    /* The free lists are rebuilt from the pages that get swept. Every free cell of a page sits on
+     * a list only after that page is swept, so nothing allocates from a page with unswept dead
+     * cells. */
+    memset(h->free_lists, 0, sizeof h->free_lists);
+    queue_sweep(h, major);
+    sweep_large(h);
+    embi_vec_free(&t->gray);
+    embi_vec_free(&t->ephemerons);
+
+    size_t marked = t->marked_bytes + t->external;
+    h->in_gc = false;
+    h->bytes_since_gc = 0;
+    h->gc_count++;
+    if (major) {
+        h->major_count++;
+        h->major_live = marked;
+        h->old_growth = 0;
+        h->live_after_gc = marked;
+        h->major_limit = gc_budget(h, marked, false);
+        h->release_pending = true;
+    } else {
+        h->minor_count++;
+        h->old_growth += marked;
+        /* J5m3: a minor sweep can empty whole chunks too, so it releases them as a major does. */
+        h->release_pending = true;
+        h->live_after_gc = h->major_live + h->old_growth;
+    }
+    h->threshold = gc_budget(h, h->live_after_gc, h->generational);
+    h->last_end_ns = SDL_GetTicksNS();
+}
+
+/* ------------------------------------------------------------------ incremental major collections
+ *
+ * In a generational heap whose incremental mode is on (embi_js_gc_set_incremental), a major collection that the budget
+ * starts does not stop the world. It begins by finishing the sweep, clearing every mark and marking the roots (not the
+ * stack); then every inc_step bytes of allocation run a step that traces gray cells, about inc_ratio times the bytes
+ * allocated since the step before; when a step finds the mark stack empty, or the bytes allocated since the beginning
+ * pass inc_limit, the collection finishes in one pause: the stack and the roots again, the remembered set, the
+ * ephemeron fixed point, then the end of every collection. No minor collection runs meanwhile, and nothing is swept.
+ *
+ * The write barrier is the generational one. A store into a marked cell (gray or black) of an unmarked cell remembers
+ * the owner, and the final pause traces every remembered owner again, so a cell moved behind the marking into a cell
+ * already traced is still found (incremental update). Roots are not barriered: the final pause marks them all again.
+ * Cells allocated meanwhile are unmarked, and live when the final pause reaches them. Ephemeron tables register when
+ * they are traced; the final pause drops duplicate registrations (a root pass registers again) before the fixed point,
+ * and embi_js_root_remove drops the registrations of a root that goes away meanwhile (embi_js_gc_forget). */
+
+static int cmp_ephemeron(const void *a, const void *b)
+{
+    const embi_js_ephemeron *x = a;
+    const embi_js_ephemeron *y = b;
+    uintptr_t dx = (uintptr_t)x->data, dy = (uintptr_t)y->data;
+    uintptr_t cx = (uintptr_t)x->clear, cy = (uintptr_t)y->clear;
+    return dx != dy ? (dx > dy) - (dx < dy) : (cx > cy) - (cx < cy);
+}
+
+static void dedupe_ephemerons(embi_js_tracer *t)
+{
+    uint32_t n = t->ephemerons.len;
+    if (n < 2) {
+        return;
+    }
+    SDL_qsort(t->ephemerons.data, n, sizeof t->ephemerons.data[0], cmp_ephemeron);
+    uint32_t w = 1;
+    for (uint32_t i = 1; i < n; i++) {
+        if (cmp_ephemeron(&t->ephemerons.data[i], &t->ephemerons.data[w - 1u]) != 0) {
+            t->ephemerons.data[w++] = t->ephemerons.data[i];
+        }
+    }
+    t->ephemerons.len = w;
+}
+
+/* Traces gray cells until about `work` bytes got marked, or the mark stack is empty. */
+static void drain_some(embi_js_tracer *t, size_t work)
+{
+    size_t m0 = t->marked_bytes;
+    size_t cells = 0;
+    size_t max_cells = work / 32u + 1u;
+    while (t->gray.len != 0 && t->marked_bytes - m0 < work && cells < max_cells) {
+        embi_js_cell *c = embi_vec_pop(&t->gray);
+        embi_js_trace_fn fn = t->heap->ops[c->type].trace;
+        if (fn) {
+            fn(c, t);
+        }
+        cells++;
+    }
+}
+
+/* Clears the marks of up to `pages` pages from the cursor (inc_ci, inc_p). Nothing is swept meanwhile, so no chunk is
+ * released. A chunk added meanwhile is inserted in address order: before the cursor, it makes the cursor clear a chunk
+ * again, never skip one. Cells allocated meanwhile are unmarked. Returns true when every page is clear, the large cells
+ * included. */
+static bool clear_some(embi_js_heap *h, uint32_t pages)
+{
+    while (h->inc_ci < h->chunks.len) {
+        embi_js_chunk *c = h->chunks.data[h->inc_ci];
+        while (h->inc_p < c->npages) {
+            if (pages == 0) {
+                return false;
+            }
+            pages--;
+            h->inc_cleared++;
+            uint8_t cls = c->page_class[h->inc_p];
+            if (cls != EMBI_JS_NO_CLASS) {
+                size_t sz = g_class_size[cls];
+                uint8_t *page = c->base + (size_t)h->inc_p * EMBI_JS_PAGE_BYTES;
+                for (size_t off = 0; off + sz <= EMBI_JS_PAGE_BYTES; off += sz) {
+                    embi_js_cell *cell = (embi_js_cell *)(page + off);
+                    if (cell->type != EMBI_JS_CELL_FREE) {
+                        cell->mark = 0;
+                    }
+                }
+            }
+            h->inc_p++;
+        }
+        h->inc_ci++;
+        h->inc_p = 0;
+    }
+    embi_hashmap_iter it = embi_hashmap_iter_begin(&h->large);
+    uint64_t addr = 0;
+    uint64_t size = 0;
+    while (embi_hashmap_iter_next(&it, &addr, &size)) {
+        ((embi_js_cell *)(uintptr_t)addr)->mark = 0;
+    }
+    return true;
+}
+
+/* The marks are clear: the marking starts from the roots, but not from the stack. That root pass is partial: the final
+ * pause runs it again in full, so a root tracer may leave out what only that one needs (embi_js_tracer.partial). */
+static void inc_start_marking(embi_js_runtime *rt)
+{
+    embi_js_heap *h = &rt->heap;
+    h->clearing = false;
+    /* The owners remembered before are old cells that may hold young ones: nothing for a major collection, and their
+     * flags must go so that the barrier can remember them again. */
+    clear_remembered(h);
+    embi_js_tracer *t = embi_calloc(1, sizeof *t);
+    t->heap = h;
+    t->partial = true;
+    mark_roots(rt, t);
+    t->partial = false;
+    h->inc = t;
+}
+
+/* Starts an incremental major collection: the sweep finishes, then steps clear the marks (no minor collection runs
+ * meanwhile, and nothing marks), then steps mark. */
+static void inc_begin(embi_js_runtime *rt)
 {
     embi_js_heap *h = &rt->heap;
     note_alloc_rate(h, SDL_GetTicksNS());
-    /* The previous sweep must finish first: its marks are still set on the pages it has not
-     * reached, and its free cells are not linked yet. */
     finish_sweep(h);
+    h->marking = true;
+    h->clearing = true;
+    h->inc_ci = 0;
+    h->inc_p = 0;
+    h->inc_alloc = 0;
+    h->inc_cleared = 0;
+    h->inc_pages = 0;
+    for (uint32_t ci = 0; ci < h->chunks.len; ci++) {
+        h->inc_pages += h->chunks.data[ci]->npages;
+    }
+    /* The marking should be done when the mutator allocated what the last major collection marked, divided by the
+     * pace (or the ratio, when that is higher); past twice that (and a few steps), the final pause finishes it. */
+    size_t est = h->major_live > h->min_trigger ? h->major_live : h->min_trigger;
+    double pace = h->inc_ratio > EMBI_JS_GC_INC_PACE ? h->inc_ratio : EMBI_JS_GC_INC_PACE;
+    h->inc_target = (size_t)((double)est / pace) + h->inc_step;
+    h->inc_limit = 2u * h->inc_target + 4u * h->inc_step;
+    h->bytes_since_gc = 0;
+    h->threshold = h->inc_step;
+}
+
+/* The share of `left` that is due after `alloc` more bytes of the `window - done` bytes still to go. */
+static size_t paced(size_t left, size_t alloc, size_t done, size_t window)
+{
+    size_t rest = window > done + alloc ? window - done : alloc;
+    return (size_t)((double)left * (double)alloc / (double)rest) + 1u;
+}
+
+/* One step. Returns true when the collection should finish now. A step does at least inc_ratio bytes of marking per byte
+ * allocated, and more when the allocation runs ahead of the pace: the clearing should be done after a quarter of
+ * inc_target bytes are allocated, the marking after inc_target (marking the estimate, what the last major marked). */
+static bool inc_step(embi_js_runtime *rt)
+{
+    embi_js_heap *h = &rt->heap;
+    size_t alloc = h->bytes_since_gc;
+    size_t done = h->inc_alloc;
+    h->inc_alloc += alloc;
+    h->bytes_since_gc = 0;
+    h->inc_steps++;
+    if (h->inc_alloc >= h->inc_limit) {
+        return true;
+    }
+    size_t base = alloc > 4u * h->inc_step ? 4u * h->inc_step : alloc;
+    size_t work = (size_t)((double)base * h->inc_ratio) + 1u;
+    h->in_gc = true;
+    if (h->clearing) {
+        /* clearing a page costs about what marking 2 KiB does */
+        size_t pages = work / 2048u + 1u;
+        size_t left = h->inc_pages > h->inc_cleared ? h->inc_pages - h->inc_cleared : 1u;
+        size_t due = paced(left, alloc, done, h->inc_target / 4u);
+        if (due > pages) {
+            pages = due;
+        }
+        if (clear_some(h, pages > UINT32_MAX ? UINT32_MAX : (uint32_t)pages)) {
+            inc_start_marking(rt);
+        }
+        h->in_gc = false;
+        return false;
+    }
+    embi_js_tracer *t = h->inc;
+    if (t->gray.len == 0) {
+        h->in_gc = false;
+        return true;
+    }
+    size_t est = h->major_live > h->min_trigger ? h->major_live : h->min_trigger;
+    size_t left = est > t->marked_bytes ? est - t->marked_bytes : h->inc_step;
+    size_t due = paced(left, alloc, done, h->inc_target);
+    drain_some(t, due > work ? due : work);
+    h->in_gc = false;
+    return false;
+}
+
+static void inc_finish(embi_js_runtime *rt, uintptr_t lo)
+{
+    embi_js_heap *h = &rt->heap;
+    h->in_gc = true;
+    if (h->clearing) {
+        (void)clear_some(h, UINT32_MAX);
+        inc_start_marking(rt);
+    }
+    embi_js_tracer *t = h->inc;
+    /* Stub cache entries name shapes, and an unmarked shape may be freed below: drop them all. */
+    embi_js_stub_cache_clear(rt);
+    scan_stack(rt, t, lo);
+    t->fresh_atoms = true; /* the others were marked when the collection began */
+    mark_roots(rt, t);
+    trace_remembered(h, t);
+    dedupe_ephemerons(t);
+    mark_ephemerons(t);
+    h->inc = nullptr;
+    h->marking = false;
+    h->inc_count++;
+    end_collection(rt, t, true);
+    embi_free(t, sizeof *t);
+}
+
+void embi_js_gc_forget(embi_js_runtime *rt, const void *data)
+{
+    embi_js_tracer *t = rt->heap.inc;
+    if (t == nullptr) {
+        return;
+    }
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < t->ephemerons.len; i++) {
+        if (t->ephemerons.data[i].data != data) {
+            t->ephemerons.data[w++] = t->ephemerons.data[i];
+        }
+    }
+    t->ephemerons.len = w;
+}
+
+void embi_js_gc_set_incremental(embi_js_runtime *rt, size_t step_bytes, double ratio)
+{
+    embi_js_heap *h = &rt->heap;
+    if (h->marking && step_bytes == 0) {
+        embi_js_gc(rt);
+    }
+    h->inc_step = step_bytes;
+    h->inc_ratio = ratio > 0.0 ? ratio : 1.0;
+}
+
+/* A generational heap collects minor until old growth reaches the major limit. Otherwise every
+ * collection is major. While an incremental collection runs, a step or its end. lo bounds the conservative stack scan
+ * (see collect_entry). */
+static EMBI_NOINLINE void collect(embi_js_runtime *rt, int kind, uintptr_t lo)
+{
+    embi_js_heap *h = &rt->heap;
+    if (h->marking) {
+        if (kind == GC_STEP && !inc_step(rt)) {
+            return;
+        }
+        inc_finish(rt, lo);
+        return;
+    }
+    bool major = kind != GC_MINOR;
+    note_alloc_rate(h, SDL_GetTicksNS());
     if (!h->generational) {
         major = true;
+    }
+    /* The previous sweep finishes first, except before a minor collection of a generational heap. Without generations
+     * its marks are still set on the pages it has not reached; a major collection clears every mark, after which the
+     * dead cells there could not be told from live ones. A minor collection keeps the queued pages: their survivors
+     * carry their mark (sticky), their dead cells are reached by nothing but a stale stack word (dead_unswept), and the
+     * pages are not young, so this collection does not queue them again. Their free cells are linked when they are
+     * swept, as before. */
+    if (major) {
+        finish_sweep(h);
     }
 
     embi_js_tracer t = {.heap = h,
                         .gray = {nullptr, 0, 0},
                         .ephemerons = {nullptr, 0, 0},
                         .external = 0,
-                        .marked_bytes = 0};
+                        .marked_bytes = 0,
+                        .minor = !major && !h->roots_full,
+                        .fresh_atoms = !major && !h->roots_full};
 #ifdef EMBI_JS_GC_VERIFY
     t.seen = nullptr;
     t.owner = nullptr;
@@ -1057,47 +1434,37 @@ static EMBI_NOINLINE void collect(embi_js_runtime *rt, bool major, uintptr_t lo)
         verify_minor(rt, lo);
     }
 #endif
-    clear_ephemerons(&t);
-    clear_weak(rt);
-    clear_remembered(h);
-
-    /* The free lists are rebuilt from the pages that get swept. Every free cell of a page sits on
-     * a list only after that page is swept, so nothing allocates from a page with unswept dead
-     * cells. */
-    memset(h->free_lists, 0, sizeof h->free_lists);
-    queue_sweep(h, major);
-    sweep_large(h);
-    embi_vec_free(&t.gray);
-    embi_vec_free(&t.ephemerons);
-
-    size_t marked = t.marked_bytes + t.external;
-    h->in_gc = false;
-    h->bytes_since_gc = 0;
-    h->gc_count++;
-    if (major) {
-        h->major_count++;
-        h->major_live = marked;
-        h->old_growth = 0;
-        h->live_after_gc = marked;
-        h->major_limit = gc_budget(h, marked, false);
-        h->release_pending = true;
-    } else {
-        h->minor_count++;
-        h->old_growth += marked;
-        /* J5m3: a minor sweep can empty whole chunks too, so it releases them as a major does. */
-        h->release_pending = true;
-        h->live_after_gc = h->major_live + h->old_growth;
-    }
-    h->threshold = gc_budget(h, h->live_after_gc, h->generational);
-    h->last_end_ns = SDL_GetTicksNS();
+    end_collection(rt, &t, major);
 }
 
 /* Collects for an allocation that found the budget spent. Minor or major, by the policy. */
 static void collect_for_alloc(embi_js_runtime *rt)
 {
     embi_js_heap *h = &rt->heap;
+    if (h->marking) {
+        /* A compile hold keeps unrooted values on the side: no step and no final pause runs inside one. */
+        if (h->gc_hold != 0) {
+            return;
+        }
+        collect_entry(rt, GC_STEP);
+        if (!h->marking) {
+            embi_js_weakref_after_gc(rt);
+        }
+        return;
+    }
     bool major = !h->generational || h->old_growth >= h->major_limit;
-    collect_entry(rt, major);
+    /* The stress hook (but in its incremental variant) and budgets below one step keep collections whole: they ask for
+     * a collection at that point. */
+    bool inc = h->generational && h->inc_step != 0 &&
+               (h->stress_every == 0 ? h->min_trigger >= h->inc_step : h->stress_inc);
+    if (inc && h->stress_every != 0 && ++h->stress_n % 4u == 0) {
+        major = true;
+    }
+    if (major && inc) {
+        inc_begin(rt);
+        return;
+    }
+    collect_entry(rt, major ? GC_MAJOR : GC_MINOR);
     /* Outside the collection, so the cleanup jobs of dead FinalizationRegistry targets may
      * allocate (jobs.h). */
     embi_js_weakref_after_gc(rt);
@@ -1108,7 +1475,7 @@ void embi_js_gc(embi_js_runtime *rt)
     if (rt->heap.in_gc) {
         return;
     }
-    collect_entry(rt, true);
+    collect_entry(rt, GC_MAJOR);
     finish_sweep(&rt->heap);
     /* Outside the collection, so the cleanup jobs of dead FinalizationRegistry targets may
      * allocate (jobs.h). */
@@ -1118,7 +1485,14 @@ void embi_js_gc(embi_js_runtime *rt)
 int embi_js_gc_idle(embi_js_runtime *rt)
 {
     embi_js_heap *h = &rt->heap;
-    if (h->in_gc || h->gc_hold != 0 || h->stress_every != 0 || (h->bytes_since_gc == 0 && h->old_growth == 0)) {
+    if (h->in_gc || h->gc_hold != 0 || h->stress_every != 0) {
+        return 0;
+    }
+    if (h->marking) {
+        embi_js_gc(rt); /* idle time finishes the incremental collection in progress */
+        return 2;
+    }
+    if (h->bytes_since_gc == 0 && h->old_growth == 0) {
         return 0; /* nothing allocated since the last collection: also keeps tiny test thresholds from collecting each frame */
     }
     /* The collection the next allocations would make anyway once half its budget is spent: a major one when the old
@@ -1140,7 +1514,7 @@ void embi_js_gc_minor(embi_js_runtime *rt)
     if (rt->heap.in_gc) {
         return;
     }
-    collect_entry(rt, false);
+    collect_entry(rt, GC_MINOR);
     finish_sweep(&rt->heap);
     embi_js_weakref_after_gc(rt);
 }
@@ -1171,12 +1545,18 @@ void embi_js_gc_set_generational(embi_js_runtime *rt, bool on)
                 }
             }
             h->generational = true;
+            /* The marks are clear: the next collection marks every root, minor or not. */
+            h->roots_full = true;
             embi_js_gc_retune(h);
         }
         embi_js_wb_heap = h;
         return;
     }
-    /* Off: the sticky marks must go, because a non-generational sweep expects them clear. */
+    /* Off: the sticky marks must go, because a non-generational sweep expects them clear. An incremental collection in
+     * progress finishes first. */
+    if (h->marking) {
+        collect_entry(rt, GC_MAJOR);
+    }
     finish_sweep(h);
     clear_remembered(h);
     clear_marks(h);
@@ -1186,10 +1566,43 @@ void embi_js_gc_set_generational(embi_js_runtime *rt, bool on)
     }
 }
 
+bool embi_js_tracer_minor(const embi_js_tracer *t)
+{
+    return t->minor;
+}
+
+bool embi_js_tracer_partial(const embi_js_tracer *t)
+{
+    return t->partial;
+}
+
 void embi_js_gc_set_stress(embi_js_runtime *rt, uint32_t every)
+{
+    /* Stress collections are whole: an incremental collection in progress finishes first. */
+    if (every != 0 && rt->heap.marking) {
+        embi_js_gc(rt);
+    }
+    rt->heap.stress_every = every;
+    rt->heap.stress_left = every;
+    rt->heap.stress_inc = false;
+}
+
+void embi_js_gc_set_stress_incremental(embi_js_runtime *rt, uint32_t every)
 {
     rt->heap.stress_every = every;
     rt->heap.stress_left = every;
+    rt->heap.stress_inc = every != 0;
+    rt->heap.stress_n = 0;
+}
+
+bool embi_js_cell_dead(const embi_js_runtime *rt, const embi_js_cell *c)
+{
+    const embi_js_heap *h = &rt->heap;
+    if (c->mark != 0 || h->unswept_total == 0) {
+        return false;
+    }
+    const embi_js_chunk *ch = chunk_for(h, (uintptr_t)c);
+    return ch != nullptr && ch->page_unswept[((uintptr_t)c - (uintptr_t)ch->base) >> EMBI_JS_PAGE_SHIFT] != 0;
 }
 
 /* Puts an old owner on the remembered set once: its trace runs in the next minor. */

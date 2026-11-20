@@ -91,6 +91,13 @@
 #define EMBI_JS_GC_FACTOR_MIN 1.25
 #define EMBI_JS_GC_CURVE_LO ((size_t)16u << 20)
 #define EMBI_JS_GC_CURVE_HI ((size_t)64u << 20)
+/* Incremental major collections (gc.c): a step every 64 KiB of allocation (the compile hold's floor, so a hold defers
+ * steps too), marking as many bytes as were allocated. */
+#define EMBI_JS_GC_INC_STEP ((size_t)64u << 10)
+#define EMBI_JS_GC_INC_RATIO 1.0
+/* The marking is paced to end once the mutator allocated a third of what the last major collection marked: everything
+ * allocated meanwhile stays until the final pause (no minor collection runs), so the window bounds the peak heap. */
+#define EMBI_JS_GC_INC_PACE 3.0
 #define EMBI_JS_GC_RATE_LO 20000.0
 #define EMBI_JS_GC_RATE_HI 200000.0
 
@@ -151,6 +158,8 @@ typedef struct embi_js_heap {
     embi_hashmap large; /* cell address -> size, for cells above EMBI_JS_MAX_SMALL */
     uint8_t class_of[EMBI_JS_MAX_SMALL / 16u + 1u];
     size_t unswept_total;     /* pages queued for lazy sweep and not yet swept */
+    size_t sweep_goal;        /* pages queued by the last collection: the paced sweep's goal (gc.c sweep_paced) */
+    uint32_t sweep_rr;        /* the class the paced sweep took a page from last */
     size_t live_bytes;        /* bytes of cells allocated and not yet swept free */
     size_t bytes_since_gc;    /* bytes allocated since the last collection, external ones included */
     size_t live_after_gc;     /* live bytes (cells and external) at the end of the last collection */
@@ -165,6 +174,8 @@ typedef struct embi_js_heap {
     uint64_t last_end_ns;     /* SDL_GetTicksNS at the end of the last collection */
     uint32_t stress_every;    /* test hook: collect every N allocations (0 = off) */
     uint32_t stress_left;
+    bool stress_inc;          /* the stress hook also runs incremental collections (embi_js_gc_set_stress_incremental) */
+    uint32_t stress_n;        /* stress collections, for stress_inc */
     size_t gc_count;          /* collections, minor and major */
     size_t minor_count;
     size_t major_count;
@@ -172,6 +183,21 @@ typedef struct embi_js_heap {
     size_t released_chunks;   /* chunks returned to the allocator */
     uint32_t next_chunk_pages; /* pages of the next chunk to carve (J5m3: 4, doubling to 16) */
     bool generational;        /* sticky marks and minor collections (off by default) */
+    bool roots_full;          /* the marks were cleared: the next collection marks every root (see embi_js_tracer.minor) */
+    /* Incremental major collections (gc.c). inc_step 0 keeps every major collection stop-the-world. */
+    bool marking;             /* an incremental major collection is in progress */
+    bool clearing;            /* it still clears the marks, from page inc_p of chunk inc_ci on */
+    uint32_t inc_ci, inc_p;
+    struct embi_js_tracer *inc; /* its tracer between steps, or nullptr */
+    size_t inc_step;          /* bytes allocated between two steps of the marking */
+    double inc_ratio;         /* bytes a step marks per byte allocated since the step before */
+    size_t inc_alloc;         /* bytes allocated since the marking began */
+    size_t inc_target;        /* the marking is paced to be done when this many bytes were allocated */
+    size_t inc_limit;         /* past this many bytes allocated, the next step finishes the marking */
+    uint32_t inc_pages;       /* pages to clear, counted when the collection began */
+    uint32_t inc_cleared;     /* pages cleared so far */
+    size_t inc_steps;         /* steps run, all collections */
+    size_t inc_count;         /* incremental major collections finished */
     bool release_pending;     /* a collection's sweep may leave whole chunks free */
     bool in_gc;
 } embi_js_heap;
@@ -188,6 +214,16 @@ struct embi_js_tracer {
     size_t marked_bytes;
     /* The chunk of the last cell whose bytes were counted: marks cluster, so most lookups hit it. */
     embi_js_chunk *chunk_hint;
+    /* A minor collection in which every cell that survived an earlier collection still carries its mark (sticky), so a
+     * root tracer may skip roots that are old: marking them again would change nothing. False in a major collection, and
+     * in the first collection after the marks were cleared (generational mode switched on). */
+    bool minor;
+    /* Only the atoms interned since the last collection are marked: the others are marked already (a minor collection,
+     * or the final pause of an incremental one). */
+    bool fresh_atoms;
+    /* The root pass that starts an incremental collection's marking. The final pause runs the root pass again, so a
+     * root tracer may skip what only that one needs: the bindings list their detached wrappers then only. */
+    bool partial;
 #ifdef EMBI_JS_GC_VERIFY
     embi_hashmap *seen;     /* verifier: cells reached by its full mark (nullptr otherwise) */
     embi_js_cell *owner;    /* verifier: the cell whose trace is running */
@@ -268,6 +304,10 @@ void embi_js_heap_chunk_info(const embi_js_heap *h, uint32_t i, uintptr_t *base,
 /* Marking API for trace functions and root tracers. */
 void embi_js_mark_value(embi_js_tracer *t, embi_js_value v);
 void embi_js_mark_cell(embi_js_tracer *t, embi_js_cell *c);
+/* True when the collection is a minor one in which old cells are marked already (embi_js_tracer.minor). */
+bool embi_js_tracer_minor(const embi_js_tracer *t);
+/* True in the partial root pass that starts an incremental collection's marking (embi_js_tracer.partial). */
+bool embi_js_tracer_partial(const embi_js_tracer *t);
 /* Registers a weak table during marking (see embi_js_ephemeron). data stays valid until the
  * collection ends. Each table is traced once per collection, when its owner is marked. */
 void embi_js_trace_ephemeron(embi_js_tracer *t, void *data, embi_js_ephemeron_mark_fn mark,
@@ -299,6 +339,21 @@ void embi_js_gc_minor(embi_js_runtime *rt);
  * Returns 2 after a major collection, 1 after a minor one, 0 when nothing was due (or a collection cannot run now: inside
  * one, during a compile hold, or with the stress hook on). An idle heap stays at 0: nothing is allocated. */
 int embi_js_gc_idle(embi_js_runtime *rt);
+
+/* Incremental major collections of a generational heap (gc.c). step_bytes is the allocation between two steps of the
+ * marking, ratio the bytes a step marks per byte allocated; step_bytes 0 makes every major collection stop the world
+ * (finishing one in progress). On by default (EMBI_JS_GC_INC_STEP, EMBI_JS_GC_INC_RATIO). */
+void embi_js_gc_set_incremental(embi_js_runtime *rt, size_t step_bytes, double ratio);
+/* Drops what an incremental collection in progress registered with data (an ephemeron table): its owner goes away
+ * before the collection ends. embi_js_root_remove calls it with the root's user pointer. */
+void embi_js_gc_forget(embi_js_runtime *rt, const void *data);
+/* Test hook: like embi_js_gc_set_stress, but incremental majors run too. Every fourth stress collection that finds no
+ * incremental one in progress starts one, and while one runs every stress point is a step of it, so the barrier, the
+ * partial root pass and the final pause run under stress. */
+void embi_js_gc_set_stress_incremental(embi_js_runtime *rt, uint32_t every);
+/* True for a cell that a collection found dead and that its lazy sweep has not freed yet: it must not be handed out
+ * again (a native weak link to it, such as a node's wrapper, is stale). */
+bool embi_js_cell_dead(const embi_js_runtime *rt, const embi_js_cell *c);
 
 /* Generational mode. Turning it off drops every sticky mark, so the next collection is major. */
 void embi_js_gc_set_generational(embi_js_runtime *rt, bool on);

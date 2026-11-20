@@ -421,15 +421,55 @@ static void list_wrapped(embi_bind_ctx *c, embi_bind_obj *bo)
     c->wrapped[c->nwrapped++] = bo;
 }
 
+/* Removes the record from the list, keeping the records of the last collection's survivors before young_from: a hole
+ * among them is filled with the last of them, and its place with the last record. */
 static void unlist_wrapped(embi_bind_ctx *c, embi_bind_obj *bo)
 {
-    if (bo->widx == UINT32_MAX) {
+    uint32_t hole = bo->widx;
+    if (hole == UINT32_MAX) {
         return;
     }
-    embi_bind_obj *last = c->wrapped[--c->nwrapped];
-    c->wrapped[bo->widx] = last;
-    last->widx = bo->widx;
+    uint32_t last = --c->nwrapped;
+    if (hole < c->young_from) {
+        uint32_t lo = --c->young_from;
+        if (hole != lo) {
+            embi_bind_obj *m = c->wrapped[lo];
+            c->wrapped[hole] = m;
+            m->widx = hole;
+        }
+        hole = lo;
+    }
+    if (hole != last) {
+        embi_bind_obj *l = c->wrapped[last];
+        c->wrapped[hole] = l;
+        l->widx = hole;
+    }
     bo->widx = UINT32_MAX;
+}
+
+static embi_node *life_root(embi_node *n);
+
+/* Unlinks, in the tree of the node (template contents included), every wrapper that a collection found dead and whose
+ * finalizer has not run yet (its page waits for the lazy sweep). The finalizers then leave the nodes alone: the tree is
+ * not freed under the wrapper made for it now, and that wrapper owns it from here on. */
+static void unlink_dead_wrappers(embi_js_runtime *rt, embi_node *r)
+{
+    for (embi_node *x = r; x; x = embi_next_in_tree(r, x)) {
+        embi_bind_obj *w = x->wrapper;
+        if (w && embi_js_cell_dead(rt, &w->obj->hdr)) {
+            x->wrapper = nullptr;
+            w->ptr = nullptr;
+            if (w->ctx) {
+                unlist_wrapped(w->ctx, w);
+            }
+        }
+        if (x->type == EMBI_NODE_ELEMENT) {
+            embi_element *el = (embi_element *)x;
+            if (el->attrs && el->attrs->content) {
+                unlink_dead_wrappers(rt, el->attrs->content);
+            }
+        }
+    }
 }
 
 embi_js_value embi_bind_node_value(embi_bind_ctx *c, embi_node *n)
@@ -438,7 +478,14 @@ embi_js_value embi_bind_node_value(embi_bind_ctx *c, embi_node *n)
         return EMBI_JS_NULL;
     }
     if (n->wrapper) {
-        return embi_js_from_object(((embi_bind_obj *)n->wrapper)->obj);
+        embi_bind_obj *w = n->wrapper;
+        if (!embi_js_cell_dead(c->rt, &w->obj->hdr)) {
+            return embi_js_from_object(w->obj);
+        }
+        /* The wrapper died in the last collection (no script can reach it) and waits for the sweep: the node gets a new
+         * one, and its tree stops being freed with the old ones. */
+        unlink_dead_wrappers(c->rt, life_root(n));
+        c->dead_relinks++;
     }
     embi_bind_obj *bo = bo_new(c, iface_of_node(n), n);
     bo->is_node = true;
@@ -653,6 +700,11 @@ static bool tree_mark(embi_js_tracer *t, void *data)
 static void tree_clear(void *data)
 {
     embi_bind_ctx *c = data;
+    /* Runs once per collection, after the marking. Every record listed now has a wrapper that this collection marked
+     * (old from here on, its mark sticky) or found dead; a dead one stays listed until the lazy sweep finalizes it, which
+     * may be after later minor collections (they carry unswept pages over), and is never marked again (gc.c
+     * dead_unswept). Records listed from here on are the young ones. */
+    c->young_from = c->nwrapped;
     if (c->nxdocs == 0) {
         return;
     }
@@ -702,6 +754,109 @@ static void tree_clear(void *data)
     c->nxdocs = keep;
 }
 
+static void group_add(embi_bind_ctx *c, embi_node *root, embi_bind_obj *bo)
+{
+    if (c->ngroups == c->cap_groups) {
+        uint32_t cap = c->cap_groups ? c->cap_groups * 2 : 64;
+        c->groups = embi_realloc(c->groups, c->cap_groups * sizeof *c->groups, cap * sizeof *c->groups);
+        c->cap_groups = cap;
+    }
+    c->groups[c->ngroups++] = (group_ent){root, bo};
+}
+
+/* Marks the wrappers of connected nodes among wrapped[from..to), and lists the others with the root of their tree for
+ * tree_mark. */
+static void root_wrapped(embi_js_tracer *t, embi_bind_ctx *c, uint32_t from, uint32_t to)
+{
+    for (uint32_t i = from; i < to; i++) {
+        embi_bind_obj *bo = c->wrapped[i];
+        if (!bo->ptr) {
+            continue;
+        }
+        if (gc_rooted(bo->ptr)) {
+            embi_js_mark_value(t, embi_js_from_object(bo->obj));
+            continue;
+        }
+        group_add(c, life_root(bo->ptr), bo);
+    }
+}
+
+/* True when the tree of root r (the nodes whose life_root is r: r's subtree and the template contents inside it) holds a
+ * marked wrapper of this context that the root pass would list under r. *budget counts down the nodes visited; at 0 the
+ * walk stops with *over set. */
+static bool tree_holds_marked(embi_bind_ctx *c, embi_node *r, uint32_t *budget, bool *over)
+{
+    for (embi_node *x = r; x; x = embi_next_in_tree(r, x)) {
+        if (*budget == 0) {
+            *over = true;
+            return false;
+        }
+        (*budget)--;
+        embi_bind_obj *w = x->wrapper;
+        if (w && w->ctx == c && !gc_rooted(x) && obj_marked(w)) {
+            return true;
+        }
+        if (x->type == EMBI_NODE_ELEMENT) {
+            embi_element *el = (embi_element *)x;
+            if (el->attrs && el->attrs->content && tree_holds_marked(c, el->attrs->content, budget, over)) {
+                return true;
+            }
+            if (*over) {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+/* The root pass of a minor collection. The records before young_from survived a collection, so their wrappers are old
+ * and marked: a connected one needs nothing, and a detached one matters only to the young wrappers of its tree, which
+ * the ephemeron rule keeps when any wrapper of the tree is marked. So only the young records are listed. Each tree they
+ * fall in is searched for a marked wrapper (an old one, or one the stack scan reached): when one is found, the tree's
+ * young wrappers are marked here and leave the list; the other trees go to tree_mark, already sorted. The result is the
+ * full pass's. When the searches would visit more nodes than the full pass looks at records, the full pass runs instead. */
+static void root_young_wrapped(embi_js_tracer *t, embi_bind_ctx *c)
+{
+    uint32_t from = c->young_from;
+    root_wrapped(t, c, from, c->nwrapped);
+    group_ent *g = c->groups;
+    uint32_t n = c->ngroups;
+    if (n > 1) {
+        SDL_qsort(g, n, sizeof *g, cmp_group);
+    }
+    c->groups_sorted = true;
+    c->group_sorts++;
+    uint32_t budget = c->nwrapped > 256u ? c->nwrapped : 256u;
+    bool over = false;
+    uint32_t keep = 0;
+    uint32_t i = 0;
+    while (i < n) {
+        uint32_t j = i;
+        while (j < n && g[j].root == g[i].root) {
+            j++;
+        }
+        if (from != 0 && tree_holds_marked(c, g[i].root, &budget, &over)) {
+            for (uint32_t k = i; k < j; k++) {
+                embi_js_mark_value(t, embi_js_from_object(g[k].bo->obj));
+            }
+        } else if (over) {
+            /* the young records are listed again; marking a wrapper twice changes nothing */
+            c->young_fallbacks++;
+            c->ngroups = 0;
+            c->groups_sorted = false;
+            root_wrapped(t, c, 0, c->nwrapped);
+            return;
+        } else {
+            if (keep != i) {
+                SDL_memmove(&g[keep], &g[i], (size_t)(j - i) * sizeof *g);
+            }
+            keep += j - i;
+        }
+        i = j;
+    }
+    c->ngroups = keep;
+}
+
 static void bind_root(embi_js_tracer *t, void *user)
 {
     embi_bind_ctx *c = user;
@@ -720,23 +875,25 @@ static void bind_root(embi_js_tracer *t, void *user)
     }
     /* Wrappers of connected nodes live as long as the document. The others are listed by the root of
      * their tree for tree_mark. */
+    if (embi_js_tracer_partial(t)) {
+        /* The pass that starts an incremental collection marks from the connected nodes' wrappers. The final pause
+         * runs this pass again, and only that one lists the detached wrappers for tree_mark. */
+        c->partial_passes++;
+        for (uint32_t i = 0; i < c->nwrapped; i++) {
+            embi_bind_obj *bo = c->wrapped[i];
+            if (bo->ptr && gc_rooted(bo->ptr)) {
+                embi_js_mark_value(t, embi_js_from_object(bo->obj));
+            }
+        }
+        return;
+    }
     c->ngroups = 0;
     c->groups_sorted = false;
-    for (uint32_t i = 0; i < c->nwrapped; i++) {
-        embi_bind_obj *bo = c->wrapped[i];
-        if (!bo->ptr) {
-            continue;
-        }
-        if (gc_rooted(bo->ptr)) {
-            embi_js_mark_value(t, embi_js_from_object(bo->obj));
-            continue;
-        }
-        if (c->ngroups == c->cap_groups) {
-            uint32_t cap = c->cap_groups ? c->cap_groups * 2 : 64;
-            c->groups = embi_realloc(c->groups, c->cap_groups * sizeof *c->groups, cap * sizeof *c->groups);
-            c->cap_groups = cap;
-        }
-        c->groups[c->ngroups++] = (group_ent){life_root(bo->ptr), bo};
+    if (embi_js_tracer_minor(t) && c->young_from <= c->nwrapped) {
+        c->young_passes++;
+        root_young_wrapped(t, c);
+    } else {
+        root_wrapped(t, c, 0, c->nwrapped);
     }
     if (c->nwrapped || c->nxdocs) {
         embi_js_trace_ephemeron(t, c, tree_mark, tree_clear);

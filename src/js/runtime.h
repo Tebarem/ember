@@ -121,6 +121,9 @@ typedef struct embi_js_atoms {
     struct embi_js_string **slots; /* open addressing, linear probing, power-of-two capacity */
     uint32_t cap;
     uint32_t count;
+    /* The atoms interned since the last collection marked its roots. Every older atom carries its mark in a generational
+     * heap (atoms never die), so a minor collection marks only these; the others are marked again by a major one. */
+    EMBI_VEC(struct embi_js_string *) fresh;
 } embi_js_atoms;
 
 /* A handle table slot. Free slots chain through `next` (ids are 1-based slot indices). */
