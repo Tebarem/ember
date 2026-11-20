@@ -157,6 +157,7 @@ struct embi_style {
     uint32_t hash;
     const embi_custom_map *custom;
     uint32_t flags; /* EMBI_STYLEF_*: a part of the interned identity (two styles with other flags are two objects) */
+    uint32_t serial; /* the low bits of the number of the style (embi_style_values_key, embi_style_serial_now) */
     uint64_t vrefs; /* with EMBI_STYLEF_CUSTOM_PASS: a bloom (embi_style_vbit) of the custom properties its var()s read; a
                      * part of the identity too */
     uint64_t ihash; /* a hash of what every child's cascade reads of it: the inherited groups and the custom map */
@@ -339,6 +340,9 @@ typedef struct embi_style_chg {
     uint8_t pseudo; /* a pseudo-element style of the element changed: the worst class (EMBI_SCH_*) of those changes */
 } embi_style_chg;
 
+/* What a docstate knows of the depth of its node tree (embi_style_document_deeper_than). */
+enum { EMBI_DEPTH_UNKNOWN = 0, EMBI_DEPTH_WITHIN, EMBI_DEPTH_DEEPER };
+
 typedef struct embi_docstate {
     embi_style_engine *eng;
     embi_document *doc;
@@ -349,6 +353,10 @@ typedef struct embi_docstate {
     bool resolved;
     bool observed;
     uint64_t epoch;       /* counts the resolves that did work (embi_style_document_epoch) */
+    /* Whether the node tree is nested deeper than depth_limit (embi_style_document_deeper_than): EMBI_DEPTH_* */
+    uint8_t depth_state;
+    uint32_t depth_limit;
+    uint32_t depth_walks; /* the walks of the whole tree the answer took */
     double root_px;
     embi_hashmap pseudo;  /* (element << 4 | pseudo) -> embi_style* (or nullptr: not generated) */
     embi_hashmap pmatch;  /* element -> its pseudo-elements (1 << pe) that a custom property change alone could change, as

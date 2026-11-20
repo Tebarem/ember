@@ -599,7 +599,7 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
     ld->abs_gone = false;
     embi_style_delta d;
     embi_style_take_delta(e->style, doc, &d);
-    embi_lay_chg_delta(ld, &d); /* what paint keeps across layouts (lchange.c) */
+    embi_lay_chg_delta(ld, e->style, &d); /* what paint keeps across layouts (lchange.c) */
 
     static int off = -1;
     if (off < 0) {
@@ -627,11 +627,7 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
     /* what the caches keyed by DOM objects hold may be stale now */
     embi_hashmap_clear(&ld->langs);
     memset(ld->lfront, 0, sizeof ld->lfront);
-    /* the caches by style pointer: a restyle frees styles and a new one can take the address of an old one */
-    if (ld->stab != nullptr) {
-        memset(ld->stab, 0, (size_t)ld->stab_n * sizeof *ld->stab);
-    }
-    ld->stab_cnt = 0;
+    /* (the style summaries are keyed by style serial: embi_lay_ssum_of) */
     embi_hashmap_clear(&ld->tkeys);
     embi_arena_reset(&ld->ta);
     embi_hashmap_clear(&ld->ecache);
@@ -1099,6 +1095,7 @@ bool embi_lay_partial(embi_layout_engine *e, embi_lay_doc *ld, embi_document *do
         return false;
     }
     ld->lc_on = false; /* the layout cache (lcache.c) is for whole runs */
+    ld->lc_marked = false; /* the tree changed since the gutter marks were made (embi_lay_gutter_below) */
     embi_lay_lc_unclean_all(ld); /* the fragments change in place here */
     pst s;
     memset(&s, 0, sizeof s);

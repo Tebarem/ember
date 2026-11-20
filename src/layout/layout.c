@@ -537,36 +537,6 @@ static float root_font_px(const embi_style *s)
     return 16.0f;
 }
 
-/* True when the element tree of doc is nested deeper than limit (an iterative walk). */
-static bool dom_deeper_than(embi_document *doc, uint32_t limit)
-{
-    embi_element *root = embi_document_element(doc);
-    if (root == nullptr) {
-        return false;
-    }
-    embi_node *top = &root->base;
-    embi_node *n = top;
-    uint32_t d = 1;
-    for (;;) {
-        if (d > limit) {
-            return true;
-        }
-        if (n->first_child != nullptr) {
-            n = n->first_child;
-            d++;
-            continue;
-        }
-        while (n != top && n->next == nullptr) {
-            n = n->parent;
-            d--;
-        }
-        if (n == top) {
-            return false;
-        }
-        n = n->next;
-    }
-}
-
 /* Resets what a layout leaves in the boxes of a kept tree: the fragments, and the scrollbar gutters the
  * last layout remembered (a rebuilt tree starts without them, so the result never depends on history). */
 void embi_lay_reset_boxes(embi_box *top)
@@ -1108,23 +1078,11 @@ bool embi_layout_document(embi_layout_engine *e, embi_document *doc)
 
 static bool layout_document_run(embi_layout_engine *e, embi_document *doc)
 {
-    /* The DOM depth only changes with the DOM, which changes the style epoch: walk the 10k elements of a big
-     * page once per epoch, not on every layout. */
     uint64_t st0 = SDL_GetPerformanceCounter();
     embi_style_resolve_document(e->style, doc);
     e->prof.style_ticks += SDL_GetPerformanceCounter() - st0;
-    uint64_t epoch = embi_style_document_epoch(e->style, doc);
-    embi_lay_doc *ld = epoch != 0 ? doc_state(e, doc, true) : nullptr;
-    bool deep;
-    if (ld != nullptr && ld->deep_epoch == epoch) {
-        deep = ld->deep;
-    } else {
-        deep = dom_deeper_than(doc, EMBI_LAY_INLINE_DEPTH);
-        if (ld != nullptr) {
-            ld->deep = deep;
-            ld->deep_epoch = epoch;
-        }
-    }
+    /* The style engine keeps the answer as the DOM changes (a big page is not walked on every layout). */
+    bool deep = embi_style_document_deeper_than(e->style, doc, EMBI_LAY_INLINE_DEPTH);
     if (!deep) {
         return layout_run(e, doc, EMBI_LAY_MAX_DEPTH);
     }
@@ -1147,6 +1105,7 @@ static bool layout_document_run(embi_layout_engine *e, embi_document *doc)
         return false;
     }
     SDL_WaitThread(t, nullptr);
+    e->prof.threaded++;
     return job.ok;
 }
 

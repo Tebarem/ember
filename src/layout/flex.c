@@ -89,6 +89,7 @@ typedef struct fitem {
     bool main_def;                  /* the flexed main size is definite even in an indefinite container (lay_item_mode) */
     float ratio;                    /* the preferred aspect ratio (width / height), 0 when none */
     bool stretched;                 /* stretched to the line: definite, so it is laid out again */
+    bool pre;                       /* measured at the stretched cross size already (measure_items) */
     float target;                   /* target main size, border-box */
     float mms, mme, cms, cme;       /* the margins at the logical start and end, auto as 0 */
     bool mas, mae, cas, cae;        /* the margin is auto */
@@ -404,7 +405,7 @@ static bool lay_item_mode(fctx *x, fitem *it, float avail, bool fm, float main_b
             c->force_w = cross_bd;
         }
     }
-    embi_lay_clear_frags(c, it->box);
+    embi_lay_clear_before(c, it->box);
     memset(r, 0, sizeof *r);
     embi_lay_box(c, it->box, &cs, r);
     c->force_box = save_box;
@@ -1387,12 +1388,34 @@ static float wrap_main(const fctx *x, const fitem *its, const uint32_t *lb, uint
 }
 
 /* Lays out each item at its target main size: its cross size comes from the layout (a strut has its strut size). */
-static void measure_items(fctx *x, fitem *items, uint32_t n)
+/* An item of a single-line column that will be stretched to the container's width (align_line: the line is the whole
+ * content width, so its stretched size is scross) and whose layout at its own width would only be thrown away: its width
+ * is not read before it is stretched, and it is laid out again at the stretched width whatever that width was (it is not
+ * height-independent, which is the one case the final pass keeps the measuring layout; and no aspect ratio makes the
+ * stretched width change its height). So it is measured at the stretched width, which is that final layout. The layout
+ * it skips could only have changed what that final layout starts from through the scrollbar gutters of a scroll
+ * container below (block.c), so an item with one is measured as before. */
+static bool pre_stretch(fctx *x, fitem *it)
+{
+    return !x->row && !x->wrapping && isnan(it->spec_cross) && !isnan(it->scross) && it->cross_auto &&
+           it->cal == AL_STRETCH && !it->cas && !it->cae && it->cross_expr == nullptr && !it->collapsed && it->ratio == 0 &&
+           !it->ratio_box && !embi_lay_height_independent(x->c, it->box) && !embi_lay_gutter_below(x->c, it->box);
+}
+
+/* pre: the stretched items of a single-line column are measured at their stretched width (pre_stretch); not for the
+ * layout that only sizes the struts of collapsed items. */
+static void measure_items(fctx *x, fitem *items, uint32_t n, bool pre)
 {
     for (uint32_t i = 0; i < n; i++) {
         fitem *it = &items[i];
         bool fc = !isnan(it->spec_cross);
         float cbd = fc ? it->spec_cross : 0;
+        it->pre = pre && pre_stretch(x, it);
+        if (it->pre) {
+            x->c->ld->flex_pre++;
+            fc = true;
+            cbd = it->scross;
+        }
         if (fc) {
             cbd = cbd < it->min_cross ? it->min_cross : (cbd > it->max_cross ? it->max_cross : cbd);
         }
@@ -1488,7 +1511,7 @@ static void strut_sizes(fctx *x, fitem *items, uint32_t n, align_v ac)
     for (uint32_t k = 0; k < nl; k++) {
         resolve_line(x, t + lb[k], lb[k + 1] - lb[k], M, x->gap_m);
     }
-    measure_items(x, t, n);
+    measure_items(x, t, n, false);
     line_cross_sizes(x, t, lb, nl, lc);
     float sum = x->gap_c * (float)(nl > 0 ? nl - 1 : 0);
     for (uint32_t k = 0; k < nl; k++) {
@@ -1691,7 +1714,7 @@ void embi_flex_content(embi_lctx *c, embi_box *b, embi_frag *f, const embi_flex_
     }
 
     /* Each item is laid out at its target main size: its cross size comes from the layout. */
-    measure_items(&x, items, n);
+    measure_items(&x, items, n, true);
 
     /* Line cross sizes (section 9.4 step 8). */
     line_cross_sizes(&x, items, lb, nl, lcross);
@@ -1801,6 +1824,9 @@ void embi_flex_content(embi_lctx *c, embi_box *b, embi_frag *f, const embi_flex_
                 continue;
             }
             float cur = x.row ? it->lr.frag->h : it->lr.frag->w;
+            if (it->pre && it->stretched && cur == it->cross) {
+                continue; /* measured at this width already (pre_stretch) */
+            }
             /* A stretched item is definite in the cross axis, so its content sees the size even when its
              * layout already had it. A plain block whose content does not read a definite height keeps
              * its first layout: along a row only its height changes (W3p). */

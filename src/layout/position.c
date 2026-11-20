@@ -280,7 +280,7 @@ static bool cb_all_style(const embi_style *s) {
 
 /* The style-only facts the box build and the stacking pass read for every box, computed once per style
  * (W3q: a rebuild asked for about 25 properties per box, 144k style reads per layout of the bench page).
- * The cache is direct-mapped by style pointer and dropped with the box tree. */
+ * The cache is open-addressed by style values key (embi_style_values_key) and dropped with the box tree. */
 static uint16_t kwp(const embi_style *s, embi_prop_id p) {
     const embi_value *v = embi_style_value(s, p);
     return v != nullptr && v->kind == EMBI_V_KEYWORD ? v->kw : (uint16_t)0;
@@ -412,6 +412,22 @@ static void ssum_compute(embi_lay_ssum *o, const embi_style *s) {
 
 const embi_lay_ssum *embi_lay_ssum_of(const embi_lctx *c, const embi_style *s) {
     embi_lay_doc *ld = c->ld;
+    /* Keyed by the style that holds the values, with its serial: the summaries outlive the styles they were made for (a
+     * restyle that frees a style cannot make an entry answer for another style at its address), and the styles a restyle
+     * makes with only another custom map share theirs. */
+    uint32_t ser = 0;
+    if (s != nullptr) {
+        s = embi_style_values_key(s, &ser);
+    }
+    const uint64_t now = embi_style_serial_now();
+    if (now - ld->stab_ser0 >= (1ull << 31)) {
+        /* (the serials are 32 bits: an entry is never older than 2^31 styles) */
+        if (ld->stab != nullptr) {
+            memset(ld->stab, 0, (size_t)ld->stab_n * sizeof *ld->stab);
+        }
+        ld->stab_cnt = 0;
+        ld->stab_ser0 = now;
+    }
     if (ld->stab_n == 0) {
         ld->stab = embi_calloc(EMBI_SSUM_N, sizeof *ld->stab);
         if (ld->stab == nullptr) {
@@ -425,13 +441,18 @@ const embi_lay_ssum *embi_lay_ssum_of(const embi_lctx *c, const embi_style *s) {
     uint32_t i = (uint32_t)((((uint64_t)(uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull) >> 40) & mask;
     for (;;) {
         embi_lay_ssum *e = &ld->stab[i];
-        if (e->key == s && s != nullptr) {
+        if (e->key == s && e->kser == ser && s != nullptr) {
             return e;
         }
         if (e->key == nullptr) {
             break;
         }
         i = (i + 1u) & mask;
+    }
+    if ((ld->stab_cnt + 1u) * 2u > ld->stab_n && ld->stab_n >= EMBI_SSUM_MAX) {
+        memset(ld->stab, 0, (size_t)ld->stab_n * sizeof *ld->stab);
+        ld->stab_cnt = 0;
+        i = (uint32_t)((((uint64_t)(uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull) >> 40) & mask;
     }
     if ((ld->stab_cnt + 1u) * 2u > ld->stab_n) {
         /* Double the table (rare: a page has a few hundred styles at most). The old entries are re-inserted. */
@@ -467,6 +488,7 @@ const embi_lay_ssum *embi_lay_ssum_of(const embi_lctx *c, const embi_style *s) {
     }
     embi_lay_ssum *e = &ld->stab[i];
     ssum_compute(e, s);
+    e->kser = ser;
     if (s != nullptr) {
         ld->stab_cnt++;
     }

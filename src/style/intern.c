@@ -6,6 +6,7 @@
  */
 #include "style_int.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 /* ------------------------------------------------------------------ layout */
@@ -435,6 +436,19 @@ static embi_style *style_find(embi_style_engine *e, uint64_t h, uint64_t ghash, 
     return same ? s : nullptr;
 }
 
+/* (atomic: documents may be styled on more than one thread) */
+static _Atomic uint64_t g_style_serial;
+
+static uint32_t next_serial(void)
+{
+    return (uint32_t)(atomic_fetch_add_explicit(&g_style_serial, 1u, memory_order_relaxed) + 1u);
+}
+
+uint64_t embi_style_serial_now(void)
+{
+    return atomic_load_explicit(&g_style_serial, memory_order_relaxed);
+}
+
 embi_style *embi_style_intern_flags(embi_style_engine *e, const embi_style_group *const *groups,
                                     const embi_custom_map *custom, uint32_t flags, uint64_t vrefs)
 {
@@ -458,6 +472,7 @@ embi_style *embi_style_intern_flags(embi_style_engine *e, const embi_style_group
     size_t sz = sizeof(embi_style) + (size_t)ng * sizeof(void *);
     s = embi_alloc(sz);
     s->refs = 1;
+    s->serial = next_serial();
     s->hash = (uint32_t)(h ^ (h >> 32));
     s->custom = custom;
     s->flags = flags;
@@ -477,6 +492,13 @@ embi_style *embi_style_intern_flags(embi_style_engine *e, const embi_style_group
     return s;
 }
 
+const embi_style *embi_style_values_key(const embi_style *s, uint32_t *serial)
+{
+    const embi_style *k = s->src != nullptr && s->src->flags == s->flags ? s->src : s;
+    *serial = k->serial;
+    return k;
+}
+
 const embi_style *embi_style_intern_swap(embi_style_engine *e, const embi_style *old, const embi_custom_map *custom)
 {
     uint32_t ng = embi_layout_get()->ngroups;
@@ -490,6 +512,7 @@ const embi_style *embi_style_intern_swap(embi_style_engine *e, const embi_style 
     size_t sz = sizeof(embi_style) + (size_t)ng * sizeof(void *);
     s = embi_alloc(sz);
     s->refs = 1;
+    s->serial = next_serial();
     s->hash = (uint32_t)(h ^ (h >> 32));
     s->custom = custom;
     s->flags = old->flags;
