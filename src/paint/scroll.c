@@ -131,6 +131,7 @@ void embi_pb_unscroll_delta(embi_pst *p, uint32_t xf, float *dx, float *dy)
 void embi_pb_scroll_rigid(embi_pst *p)
 {
     p->d->scroll_rigid = true;
+    p->nrigid++;
 }
 
 uint32_t embi_pb_scroll_enter(embi_pst *p, const embi_frag *k, float kx, float ky, uint32_t xf)

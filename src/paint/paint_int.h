@@ -108,9 +108,10 @@ typedef struct embi_ctlc embi_ctlc;
 embi_ctlc *embi_ctlc_create(void);
 void embi_ctlc_free(embi_ctlc *c);
 /* Starts a build: the cache is emptied when the text system's run epoch moved (what it shaped may name freed fonts). With full
- * set, the entries the build does not use are dropped at embi_ctlc_end. */
+ * set, the entries the build does not use are dropped at embi_ctlc_end, but those whose runs the list kept names (a build that
+ * copied items of the list before: incr.c, keep_build; nullptr for none). */
 void embi_ctlc_begin(embi_ctlc *c, uint64_t epoch, bool full);
-void embi_ctlc_end(embi_ctlc *c);
+void embi_ctlc_end(embi_ctlc *c, const embi_dl *kept);
 /* The build (or patch) in progress succeeded: the entries it retired are freed at the next build. A failed attempt does not
  * call this, so the lists it did not replace keep the runs they name. */
 void embi_ctlc_commit(embi_ctlc *c);
@@ -166,6 +167,50 @@ void embi_thash_free(embi_thash *t);
 uint64_t embi_thash_get(embi_thash *t, const void *run, uint32_t lo, uint32_t hi);
 
 struct embi_p3ctx;
+
+/* A part of the list that one call of the walk made (incr.c keeps them across layouts): one phase of a box that is not a
+ * stacking context nor positioned (walk_child), or a positioned box that is not a stacking context as a step 6 unit
+ * (paint_unit, ph EMBI_SEG_UNIT). Its items, records and the entries it made in the clip, transform and scroll tables are
+ * contiguous; it was called at kx, ky under the transform xf and the clip clip, with the scroll container cur_scroll, for its
+ * root fragment as sh was. The parts it nests follow it, up to end. ok: it can be copied into another list (a plain state, no
+ * stacking context, group, effect or 3D plane made inside it, nothing that follows the scroll offsets other than by a
+ * transform, no focused control). */
+enum { EMBI_SEG_UNIT = 7 };
+/* What the walk of a part reads of its root fragment besides its place: the fragment's record without its position and its
+ * links to its parent and siblings, with the metrics and the side data (but the scroll offset) by value. The layout of a
+ * parent sets some of it again on a fragment that the layout cache gave back, without laying that box out (a flex or grid
+ * item stretched in place, the height an absolutely positioned box fills, the margins and flags a parent gives its children:
+ * layout.h, embi_layout_changes), so a part is copied only while its root is the same (incr.c, embi_pkeep_copy). */
+typedef struct embi_pshape {
+    float w, h, bl[2], ov[4];
+    embi_fmet met;
+    float scr[2];
+    const embi_frag *first, *last;
+    const void *mc;
+    int32_t z;
+    uint8_t kind, flags, inl, cut;
+} embi_pshape;
+void embi_pshape_of(const embi_frag *f, embi_pshape *out);
+typedef struct embi_pseg {
+    const embi_frag *f;
+    const struct embi_box *box;
+    embi_pshape sh; /* its root fragment as the part was made from it */
+    float kx, ky;
+    uint32_t xf, clip, cur_scroll, scroll_out;
+    uint32_t i0, i1, r0, r1;
+    uint32_t c0, c1, x0, x1, s0, s1;
+    uint32_t u0, u1; /* its writes to the set of unrecorded elements (embi_punrec) */
+    uint32_t end;    /* the index after the last part nested in it */
+    uint8_t ph, ok;
+} embi_pseg;
+typedef EMBI_VEC(embi_pseg) embi_pseg_vec;
+/* A write to the set of unrecorded elements: the bits clr are cleared and set are set (an entry is made with 1). */
+typedef struct embi_punrec {
+    const embi_element *el;
+    uint8_t clr, set;
+} embi_punrec;
+typedef EMBI_VEC(embi_punrec) embi_punrec_vec;
+struct embi_pkeep;
 
 /* The state of one build. */
 typedef struct embi_pst {
@@ -244,6 +289,10 @@ typedef struct embi_pst {
      * phase the list shows it in, since the phase follows the clock and two builds may fall on both sides of a blink. */
     embi_hashmap *ctl_phase;
     bool ctl_phase_replay;
+    embi_pseg_vec *segs;          /* records the parts of the walk (nullptr: not recorded); needs prec and unrec */
+    embi_punrec_vec *ulog;        /* ... and the writes to unrec, in order */
+    uint32_t nrigid;              /* the calls of embi_pb_scroll_rigid so far */
+    struct embi_pkeep *keep;      /* incr.c: the parts of the last list that this build may copy instead of walking them */
 } embi_pst;
 
 /* W6b: the setup of embi_paint_document, split so that paint/incr.c can build one stacking context again. begin fills p
@@ -273,6 +322,11 @@ bool embi_paint_ctx_grouped(const embi_pst *p, const embi_frag *f);
  * table entry (a 3D plane, a perspective, a singular matrix): the caller builds it again. */
 int embi_paint_ctx_matrix(embi_pst *p, const embi_frag *f, float kx, float ky, uint32_t xf_parent, const embi_value *live,
                           float m[6]);
+/* incr.c: copies the part of the last list that the walk is about to make for box k in phase ph (EMBI_SEG_UNIT: as a unit) at
+ * kx, ky under xf and clip, when the layout kept k's subtree and the part is the same; false when it must be walked. */
+bool embi_pkeep_copy(embi_pst *p, const embi_frag *k, int ph, float kx, float ky, uint32_t xf, uint32_t clip);
+/* Whether the walk's state lets a part be recorded or copied (paint.c). */
+bool embi_pseg_plain(const embi_pst *p);
 /* makes the call of record r again (into p's list, which must share the tables of the list r was made in). */
 void embi_paint_replay(embi_pst *p, const embi_prec *r);
 /* The element a fragment paints for: the nearest element of its box and the boxes above it (nullptr for none). */

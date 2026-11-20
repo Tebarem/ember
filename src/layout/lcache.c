@@ -28,7 +28,9 @@
  *
  * What the layout of b writes, and what a hit restores:
  *   - b's fragment tree. A fragment made by a layout is changed afterwards only by the parent's layout, which places and links
- *     it (position, parent, next sibling, margins, flags): the fragments a layout makes for its own content (lines, text runs,
+ *     it (position, parent, next sibling, margins, flags) and may set its size without laying it out again (a stretched flex
+ *     or grid item whose content does not read its height, the height an absolutely positioned box fills): the fragments a
+ *     layout makes for its own content (lines, text runs,
  *     the boxes of children that are not cached) are never touched again in the run, while the fragment of a cached child
  *     can be given back to another layout of the parent and placed there. So an entry keeps b's fragment record as b's layout
  *     left it, and, for each fragment in its tree that another entry made (a reference, found in lcf), that entry, its
@@ -348,6 +350,7 @@ static size_t frag_rec_bytes(const embi_frag *f)
 
 void embi_lay_lc_touch_ext(embi_lay_doc *ld, embi_frag *f)
 {
+    embi_lay_chg_keep(ld, f, true); /* what it was, for the record of paint (lchange.c) */
     embi_lc_undo u;
     u.f = f;
     u.ext = true;
@@ -357,6 +360,7 @@ void embi_lay_lc_touch_ext(embi_lay_doc *ld, embi_frag *f)
 
 void embi_lay_lc_touch(embi_lay_doc *ld, embi_frag *f)
 {
+    embi_lay_chg_keep(ld, f, false); /* what it was, for the record of paint (lchange.c) */
     embi_lc_undo u;
     u.f = f;
     u.ext = false;
@@ -374,6 +378,7 @@ static void undo_final_pass(embi_lay_doc *ld)
 {
     for (uint32_t i = ld->ulog.len; i-- > 0;) {
         const embi_lc_undo *u = &ld->ulog.data[i];
+        embi_lay_chg_keep(ld, u->f, u->ext); /* what the last pass left, for the record of paint (lchange.c) */
         if (u->ext) {
             *embi_frag_ext(u->f) = u->xrec; /* (the record pointing to it is put back by an older entry if it changed) */
         } else {

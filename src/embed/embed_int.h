@@ -114,6 +114,7 @@ struct emb_view {
     bool sbar_dirty;           /* the hover of a styled scrollbar's thumb changed: its bars are made again */
     bool paint_other;          /* a paint reason that is neither a restyle nor a layout nor a form tick (a canvas, a frame, the state the
                                 * rules first read): the display list is built in full, not patched */
+    bool paint_ext;            /* paint_other was set for a reason other than a layout since the last paint */
     bool forms_touch;          /* a form control changed or the caret blinked (the paint cache repaints those controls) */
     void *sbs_buf;             /* scratch of the frame, kept (the scrollbars to draw, the scrollbar items on screen) */
     uint32_t sbs_cap, tail_cap;

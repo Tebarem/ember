@@ -265,6 +265,7 @@ static void doc_reset(embi_lay_doc *ld, bool keep_frags)
 static void doc_destroy(embi_lay_doc *ld)
 {
     doc_reset(ld, false);
+    embi_lay_chg_free(ld);
     ld->root_box = nullptr;
     embi_lay_ifc_pool_free(ld);
     embi_hashmap_free(&ld->tkeys);
@@ -723,6 +724,7 @@ static bool layout_run(embi_layout_engine *e, embi_document *doc, uint32_t max_d
     const bool keep = reuse && ld->lc_keep && embi_lay_lc_keepable(ld, frag_bytes(&ld->fa));
     if (!keep) {
         embi_lay_lc_drop(ld);
+        embi_lay_chg_all(ld); /* every fragment is made again: paint keeps nothing (lchange.c) */
     }
     doc_reset(ld, keep);
     ld->frag_allocs = 0;

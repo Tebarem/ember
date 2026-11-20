@@ -195,7 +195,7 @@ void embi_input_set_state_consumed(emb_view *v, bool used)
         embi_style_mark_dirty(embi_doc_style_engine(v->doc), embi_doc_dom(v->doc));
         embi_doc_invalidate(v->doc);
         v->paint_dirty = true;
-        v->paint_other = true;
+        v->paint_other = v->paint_ext = true;
     }
 }
 

@@ -1548,6 +1548,13 @@ void embi_doc_paint_touch(embi_doc *d, int mode)
     }
 }
 
+void embi_doc_paint_keep(embi_doc *d, bool on)
+{
+    if (d->pcache != nullptr) {
+        embi_paint_cache_keep_next(d->pcache, on);
+    }
+}
+
 int embi_doc_paint_patch(embi_doc *d, embi_dl *list, uint32_t *content_len, float vw, float vh, uint32_t focus_rgba,
                          const float (**rects)[4], uint32_t *nrects, double *ms)
 {

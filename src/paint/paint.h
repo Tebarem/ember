@@ -151,6 +151,24 @@ typedef struct embi_paint_work {
     uint32_t came, went; /* the last call: the stacking contexts that came and went in place */
 } embi_paint_work;
 void embi_paint_cache_work(const embi_paint_cache *c, embi_paint_work *out);
+/* After layouts (layout.h, embi_layout_changes): the next embi_paint_document_incr call that builds the whole list may copy the
+ * parts of the list before whose boxes the layouts kept (one phase of a box, or a positioned box as a unit: the same fragment,
+ * with the same size, margins and flags, at the same place, under the same transform and clip) and walk only the rest. The caller says so when nothing but layouts
+ * changed what the document paints since the last call. The list is the one a full build makes. embi_paint_cache_info gives
+ * such a call as EMBI_PM_REBUILD, with the items it painted as rebuilt and those it copied as items. The builds note their parts
+ * only after the first call with on true (that call itself builds in full): a document that never asks pays nothing for them. */
+void embi_paint_cache_keep_next(embi_paint_cache *c, bool on);
+typedef struct embi_paint_keep_stats {
+    uint64_t builds;  /* lists built so, so far */
+    uint64_t refused; /* calls that were let and made a full build instead, so far */
+    uint32_t parts;   /* the last such build: the parts it copied */
+    uint32_t items;   /* ... the items they hold */
+    uint32_t painted; /* ... the items it painted */
+    uint32_t missed;  /* ... the parts of kept boxes that the list before has and that could not be copied */
+    uint32_t reshaped; /* ... and those not copied because the layout set their root fragment again in place (its size,
+                        * margins or flags: a stretched flex or grid item) */
+} embi_paint_keep_stats;
+void embi_paint_cache_keep_stats(const embi_paint_cache *c, embi_paint_keep_stats *out);
 
 /* The bounds of the item it of d with its clips (page px), padded by pad on each side: embi_layer_item_bounds_pad(d, it, true,
  * pad, out), without the math library calls (bounds.c). False when it shows nothing. */

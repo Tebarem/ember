@@ -400,6 +400,7 @@ typedef struct embi_lay_doc {
     uint32_t adopted;                    /* children the last update took back (embi_lay_oof_adopt) */
     uint64_t adopt_total, adopted_boxes; /* ... since the state was made, and their boxes */
     bool adopt_same;                     /* every child of that update took the old child at its place */
+    struct embi_lay_chg *chg; /* what the runs changed since the paint module last looked (lchange.c) */
 } embi_lay_doc;
 
 struct embi_layout_engine {

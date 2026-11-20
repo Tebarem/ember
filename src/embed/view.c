@@ -194,7 +194,7 @@ static embi_str view_resolve(void *user, embi_str raw)
 static void canvas_dirty(void *user)
 {
     emb_view *v = user;
-    v->paint_other = true; /* the canvas is not a paint property the layout tracks */
+    v->paint_other = v->paint_ext = true; /* the canvas is not a paint property the layout tracks */
     v->paint_dirty = true;
 }
 
@@ -244,7 +244,7 @@ static void set_texture_size(emb_view *v, uint32_t dw, uint32_t dh)
         v->dev_w = dw;
         v->dev_h = dh;
         v->paint_dirty = true;
-        v->paint_other = true;
+        v->paint_other = v->paint_ext = true;
         return;
     }
     embi_gfx_texture_destroy(v->gfx, v->tex);
@@ -257,7 +257,7 @@ static void set_texture_size(emb_view *v, uint32_t dw, uint32_t dh)
     v->have_prev = false;
     v->prev_diff = false;
     v->paint_dirty = true;
-    v->paint_other = true;
+    v->paint_other = v->paint_ext = true;
 }
 
 static void sync_doc_viewport(emb_view *v)
@@ -423,7 +423,7 @@ emb_view *embi_view_new_child(emb_view *parent)
     v->fmt = parent->fmt;
     v->force_full = v->hard_full = true;
     v->paint_dirty = true;
-    v->paint_other = true;
+    v->paint_other = v->paint_ext = true;
     embi_damage_init(&v->damage);
     embi_dl_init(&v->dl[0]);
     embi_dl_init(&v->dl[1]);
@@ -468,7 +468,7 @@ void embi_view_set_child_size(emb_view *v, uint32_t css_w, uint32_t css_h)
     sync_doc_viewport(v);
     set_texture_size(v, device_px(v->css_w, v->scale), device_px(v->css_h, v->scale));
     v->paint_dirty = true;
-    v->paint_other = true;
+    v->paint_other = v->paint_ext = true;
 }
 
 emb_view *emb_view_create(emb_runtime *rt, const emb_view_desc *desc)
@@ -495,7 +495,7 @@ emb_view *emb_view_create(emb_runtime *rt, const emb_view_desc *desc)
     v->fmt = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
     v->force_full = v->hard_full = true;
     v->paint_dirty = true;
-    v->paint_other = true;
+    v->paint_other = v->paint_ext = true;
     embi_damage_init(&v->damage);
     embi_dl_init(&v->dl[0]);
     embi_dl_init(&v->dl[1]);
@@ -555,7 +555,7 @@ emb_view *emb_view_create(emb_runtime *rt, const emb_view_desc *desc)
         v->have_prev = false;
         v->prev_diff = false;
         v->paint_dirty = true;
-        v->paint_other = true;
+        v->paint_other = v->paint_ext = true;
     }
     set_texture_size(v, dev_w, dev_h);
     if (v->mode == EMB_VIEW_OFFSCREEN && v->tex == nullptr) {
@@ -723,7 +723,7 @@ void embi_view_load_done(emb_view *view, const embi_doc_times *tm, bool ok)
     view->prev_diff = false;
     view->force_full = view->hard_full = true;
     view->paint_dirty = true;
-    view->paint_other = true;
+    view->paint_other = view->paint_ext = true;
     view->anim.active = false;
     view->ntracks = 0;
     if (view->mode == EMB_VIEW_WINDOWED) {
@@ -848,7 +848,7 @@ void emb_view_set_scale(emb_view *view, float scale)
     set_texture_size(view, device_px(view->css_w, view->scale), device_px(view->css_h, view->scale));
     view->force_full = view->hard_full = true;
     view->paint_dirty = true;
-    view->paint_other = true;
+    view->paint_other = view->paint_ext = true;
 }
 
 void emb_view_set_color_scheme(emb_view *view, emb_color_scheme scheme)
@@ -860,7 +860,7 @@ void emb_view_set_color_scheme(emb_view *view, emb_color_scheme scheme)
     sync_doc_viewport(view);
     view->force_full = view->hard_full = true;
     view->paint_dirty = true;
-    view->paint_other = true;
+    view->paint_other = view->paint_ext = true;
 }
 
 void emb_view_set_text_aa(emb_view *view, emb_text_aa mode)
@@ -871,7 +871,7 @@ void emb_view_set_text_aa(emb_view *view, emb_text_aa mode)
     view->text_aa = mode;
     view->force_full = view->hard_full = true;
     view->paint_dirty = true;
-    view->paint_other = true;
+    view->paint_other = view->paint_ext = true;
 }
 
 /* The antialiasing a view draws with (an embi_text_aa value): AUTO is LCD RGB on a windowed view on
@@ -906,7 +906,7 @@ void embi_view_set_window_size(emb_view *v, uint32_t css_w, uint32_t css_h, uint
     sync_doc_viewport(v);
     set_texture_size(v, dev_w, dev_h);
     v->paint_dirty = true;
-    v->paint_other = true;
+    v->paint_other = v->paint_ext = true;
 }
 
 /* ------------------------------------------------------------------ scrolling */
@@ -922,7 +922,7 @@ static void prune_tracks(emb_view *v, double now)
             v->tracks[k++] = *tr;
         } else if (tr->shown) {
             v->paint_dirty = true;
-            v->paint_other = true;
+            v->paint_other = v->paint_ext = true;
         }
     }
     v->ntracks = k;
@@ -1145,7 +1145,7 @@ bool embi_view_update(emb_view *v)
     const bool child = embi_frames_parent(v) != nullptr;
     if (!child && v->gfx != nullptr && embi_gfx_anim_tick(gfx_of(v), embi_clock_ms()) > 0) {
         v->paint_dirty = true;
-        v->paint_other = true;
+        v->paint_other = v->paint_ext = true;
     }
 
     /* W6c: the rendering opportunity. The due timers, the animation timeline and events, the animation frame callbacks. */
@@ -1361,6 +1361,8 @@ bool embi_view_update(emb_view *v)
         if (incr) {
             save_tail(v, &old_tail, &old_n); /* the scrollbars of the list on screen, for the damage below */
         }
+        /* After layouts alone, the parts of the list whose boxes the layouts kept are copied (paint/incr.c, keep_build). */
+        embi_doc_paint_keep(v->doc, !incr && v->layout_ff && !v->hard_full && !v->paint_ext);
         paint_ms = embi_doc_paint_ex(v->doc, out, (float)v->css_w, (float)v->css_h, EMBI_VIEW_FOCUS, true, incr);
         v->content_len[next] = out->items.len;
         /* what an incremental build replaced is the damage: the rest of the list is the one on screen */
@@ -1482,7 +1484,7 @@ bool embi_view_update(emb_view *v)
     v->prev_runs = run_epoch;
     v->paint_dirty = false;
     v->style_paint = false;
-    v->paint_other = false;
+    v->paint_other = v->paint_ext = false;
     v->forms_touch = false;
     v->force_full = false;
     v->st.paint_ms = ticks_to_ms(SDL_GetPerformanceCounter() - t0);
@@ -1527,7 +1529,7 @@ bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed)
     if (changed && v->tex == nullptr) {
         v->force_full = v->hard_full = true;
         v->paint_dirty = true;
-        v->paint_other = true;
+        v->paint_other = v->paint_ext = true;
     }
     if (!changed || v->tex == nullptr) {
         if (embi_frames_parent(v) == nullptr) {
@@ -1577,7 +1579,7 @@ bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed)
         v->have_prev = false;
         v->prev_diff = false;
         v->paint_dirty = true;
-        v->paint_other = true;
+        v->paint_other = v->paint_ext = true;
         embi_rt_log(v->rt, EMB_LOG_WARN, "a frame could not be started");
     }
     return true;

@@ -442,7 +442,8 @@ static uint64_t ts_hash(const embi_lay_tstyle *ts)
 /* The shaped lines of one text of one control (a text field's value, a select's label, a row of a list) with what they were
  * shaped for. The entries belong to the cache, not to a display list: a list refers to the runs by pointer (its runs table) as
  * it does to the layout's, so a list that is copied or patched never owns them. An entry lives until its element leaves the
- * document (the first full build that does not use it), its text or font changes (it is replaced) or the layout's runs are
+ * document (the first full build that does not use it, or the first build that copies parts of the list before and neither
+ * uses it nor copies an item that draws one of its runs), its text or font changes (it is replaced) or the layout's runs are
  * swept (the whole cache goes). */
 typedef struct ctl_ent {
     uint64_t key;
@@ -543,16 +544,51 @@ void embi_ctlc_commit(embi_ctlc *c)
     embi_vec_clear(&c->pend);
 }
 
-void embi_ctlc_end(embi_ctlc *c)
+/* Whether a run of entry e is in the set named (run pointer -> 1). */
+static bool ent_named(const ctl_ent *e, const embi_hashmap *named)
 {
-    /* after a full build every entry of an element that is still painted was used: the others left the document */
+    uint64_t v = 0;
+    for (uint32_t i = 0; i < e->npc; i++) {
+        if (e->pc[i].run != nullptr && embi_hashmap_get(named, (uint64_t)(uintptr_t)e->pc[i].run, &v)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void embi_ctlc_end(embi_ctlc *c, const embi_dl *kept)
+{
+    /* After a full build every entry of an element that is still painted was used: the others left the document. A build
+     * that copied parts of the list before (kept) did not walk the controls in them: an entry it did not use stays while the
+     * list names one of its runs (the copied items draw them), and goes otherwise. */
     embi_hashmap_iter it = embi_hashmap_iter_begin(&c->map);
     uint64_t k, v;
     EMBI_VEC(uint64_t) dead = {0};
+    embi_hashmap named;
+    memset(&named, 0, sizeof named);
+    bool have = false;
     while (embi_hashmap_iter_next(&it, &k, &v)) {
-        if (((ctl_ent *)(uintptr_t)v)->gen != c->gen) {
-            embi_vec_push(&dead, k);
+        ctl_ent *e = (ctl_ent *)(uintptr_t)v;
+        if (e->gen == c->gen) {
+            continue;
         }
+        if (kept != nullptr && e->npc > 0) {
+            if (!have) {
+                embi_hashmap_init(&named);
+                for (uint32_t i = 0; i < kept->runs.len; i++) {
+                    (void)embi_hashmap_put(&named, (uint64_t)(uintptr_t)kept->runs.data[i], 1);
+                }
+                have = true;
+            }
+            if (ent_named(e, &named)) {
+                e->gen = c->gen;
+                continue;
+            }
+        }
+        embi_vec_push(&dead, k);
+    }
+    if (have) {
+        embi_hashmap_free(&named);
     }
     for (uint32_t i = 0; i < dead.len; i++) {
         uint64_t v2 = 0;
