@@ -3353,11 +3353,8 @@ int embi_lay_rebuild_oof(embi_lctx *c, embi_element *el, embi_box *old)
     }
     /* The same host: old takes the new children, and its place and its element back. The layouts of old and of the boxes
      * above it read nothing of its children (they are placed after, from the host's record), so only the entries of the
-     * children that went end. */
-    for (embi_box *k = old->first; k != nullptr; k = k->next) {
-        embi_lay_lc_kill_subtree(c->ld, k);
-    }
-    old->first = nb->first;
+     * children that went end, and new children equal to old ones take the old ones' boxes (adopt.c). */
+    old->first = embi_lay_oof_adopt(c->ld, old->first, nb->first);
     for (embi_box *k = old->first; k != nullptr; k = k->next) {
         k->parent = old;
     }
@@ -3379,5 +3376,5 @@ int embi_lay_rebuild_oof(embi_lctx *c, embi_element *el, embi_box *old)
     for (embi_node *p = el->base.parent; p != nullptr && embi_is_element(p) && embi_as_element(p)->box == nb; p = p->parent) {
         embi_as_element(p)->box = old;
     }
-    return EMBI_OOF_KEPT;
+    return c->ld->adopt_same ? EMBI_OOF_SAME : EMBI_OOF_KEPT;
 }

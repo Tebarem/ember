@@ -71,7 +71,7 @@ void embi_inval_user_state(embi_docstate *ds, embi_element *el, int which);
 /* Whether the value of the attribute local of an element can change what a rule matches on its descendants. It cannot for
  * an attribute that no box build, hint or state pseudo-class reads (data-*, aria-*, style, title ...) when no selector names
  * it: a change of one marks nothing below the element (embi_inval_attr), and the identity of an ancestor in the sharing key
- * leaves it out (embi_style_anc_identity). */
+ * leaves it out (embi_style_identities). */
 bool embi_inval_attr_reaches_below(embi_docstate *ds, embi_atom local);
 /* The bits of the dirty map for el (0 when none). */
 uint16_t embi_inval_get(const embi_docstate *ds, const embi_element *el);
@@ -94,9 +94,9 @@ void embi_style_verify_pass(embi_style_engine *e, embi_docstate *ds, embi_docume
 embi_docstate *embi_style_ds_find(embi_style_engine *e, embi_document *doc);
 uint64_t embi_style_mix(uint64_t h, uint64_t v);
 uint64_t embi_style_identity_hash(embi_element *el);
-/* The identity of el as an ancestor in the sharing key (child_anc): its identity ident (embi_style_identity_hash) without
- * the attributes that cannot change what a rule matches below it (embi_inval_attr_reaches_below). */
-uint64_t embi_style_anc_identity(embi_docstate *ds, embi_element *el, uint64_t ident);
+/* The identity of el (embi_style_identity_hash), and in *anc its identity as an ancestor in the sharing key (child_anc):
+ * without the attributes that cannot change what a rule matches below it (embi_inval_attr_reaches_below). */
+uint64_t embi_style_identities(embi_docstate *ds, embi_element *el, uint64_t *anc);
 /* pmap: the parent's custom map (embi_style_map_of); pomap: the one it had before this pass (el's old style was computed
  * under it). */
 const embi_style *embi_style_enter_element(embi_style_engine *e, embi_docstate *ds, embi_element *el,

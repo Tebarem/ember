@@ -22,6 +22,7 @@
 #define EMBI_MCACHE_SLOTS 64u /* the matched-declarations cache */
 #define EMBI_MCACHE_MAXC 16u  /* most candidates of an element it holds */
 #define EMBI_SHARE_UENTS 4u   /* most position-dependent entries a sharing cache slot checks again */
+#define EMBI_SHARE_PSEUDOS 2u /* most generated pseudo-elements a sharing cache slot keeps the styles of */
 
 /* Origins, as cascade ranks (see embi_cand.oset). */
 enum {
@@ -410,17 +411,23 @@ typedef struct embi_share_slot {
     uint64_t pmask;
     bool stateful; /* the gather looked at a rule that reads another element's user-action state: the slot is the same input
                     * only while no element is in one */
+    bool sidle;    /* no element was in a user-action state when the slot was stored */
+    uint64_t pass; /* the pass that stored the slot (e->pass_no) */
     /* the position-dependent entries the gather looked at, with their outcomes: a hit needs the same outcomes */
     uint32_t nuent;
     const embi_sentry *uent[EMBI_SHARE_UENTS];
     bool umatch[EMBI_SHARE_UENTS];
-    /* The pseudo-elements of the element that stored the slot (resolve.c generate_pseudos): pel, styled earlier in the pass, got
-     * the final style pfinal (a reference) and generated the pseudo-elements in pgen (plive: its ds->pmatch bits); pok: they
-     * depended on nothing beyond what the key holds and pfinal. */
+    /* The pseudo-elements of the element that stored the slot (resolve.c generate_pseudos): pel (only compared, never read)
+     * got the final style pfinal (a reference) and generated the pseudo-elements in pgen (plive: its ds->pmatch bits), whose
+     * styles are pst (references; npst of them, those of ppe); pok: they depended on nothing beyond what the key holds,
+     * pcustom and pfinal, and there were at most EMBI_SHARE_PSEUDOS of them. */
     const embi_element *pel;
     const embi_style *pfinal;
     uint32_t pgen, plive;
     bool pok;
+    uint8_t npst;
+    uint8_t ppe[EMBI_SHARE_PSEUDOS];
+    const embi_style *pst[EMBI_SHARE_PSEUDOS];
 } embi_share_slot;
 
 /* ------------------------------------------------------------------ engine */
@@ -463,6 +470,11 @@ struct embi_style_engine {
     embi_hashmap rcache;         /* flatten cache: rule/nest hash -> embi_rcache_rec (sheets are immutable) */
     const embi_value *w_med;     /* the used initial border/outline width (medium, 3px) */
     uint64_t cache_hits, cache_misses;
+    uint64_t cache_xhits;        /* the hits of slots an earlier pass stored (embi_style_share_pass) */
+    const void *share_ds;        /* the document state the sharing slots were stored for, and its root font size */
+    double share_root_px;
+    const embi_custom_map *mdiff_x, *mdiff_y; /* the last two maps compared by the sharing cache, and the names that differ */
+    uint64_t mdiff;
     const embi_style *init;
     const embi_value *initial_raw[EMBI_PROP_COUNT];
     embi_sctx sc;
@@ -626,6 +638,9 @@ const embi_value *embi_style_finalize_value(embi_sctx *sc, uint16_t p, const emb
 
 /* Drops every slot of the sharing (identity) cache. */
 void embi_style_share_clear(embi_style_engine *e);
+/* A restyle pass of ds starts: the sharing slots earlier passes of ds stored stay (they hold what decides their styles),
+ * those of another document or root font size go. */
+void embi_style_share_pass(embi_style_engine *e, const embi_docstate *ds);
 /* Drops the answers kept by embi_style_enter_custom_only (and their references). */
 void embi_style_cswap_clear(embi_style_engine *e);
 /* Whether a cascade that read the groups in pmask of parent a, besides its inherited groups and custom map, reads the same of
@@ -645,6 +660,8 @@ void embi_style_forget_document_walk(embi_style_engine *e, embi_document *doc);
 void embi_style_release_subtree(embi_style_engine *e, embi_docstate *ds, embi_node *root);
 /* Drops every reference held by the sharing cache. */
 void embi_style_cache_clear(embi_style_engine *e);
+/* Drops the matched-declarations cache and the custom swaps (what embi_style_cache_clear drops but the sharing slots). */
+void embi_style_match_cache_clear(embi_style_engine *e);
 void embi_style_value_serialize(embi_sb *sb, const embi_value *v);
 
 /* ------------------------------------------------------------------ fontface.c */

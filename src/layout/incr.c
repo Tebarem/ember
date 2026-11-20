@@ -195,6 +195,7 @@ typedef struct sg {
     bool c_ready;
     embi_hashmap done; /* the elements whose boxes were rebuilt (covers everything below them) */
     uint32_t removed;  /* boxes of the old subtrees that were replaced */
+    bool moved;        /* some box subtree was built again (not only taken back as it was: EMBI_OOF_SAME) */
 } sg;
 
 static void sg_init_ctx(sg *s)
@@ -286,12 +287,14 @@ static bool rebuild_for(sg *s, embi_element *a, uint32_t *boxes)
         }
         /* a host of out-of-flow boxes whose children alone changed keeps its box, and the cache keeps the layouts above it */
         int oof = embi_lay_rebuild_oof(&s->c, el, B);
-        if (oof == EMBI_OOF_KEPT) {
+        if (oof == EMBI_OOF_KEPT || oof == EMBI_OOF_SAME) {
+            s->moved = s->moved || oof == EMBI_OOF_KEPT;
             s->removed += old_n - 1u; /* the children that went, and those that came (B stays) */
             *boxes += count_box_tree(B) - 1u;
             embi_hashmap_put(&s->done, (uint64_t)(uintptr_t)el, 1);
             return true;
         }
+        s->moved = true;
         embi_lay_lc_dirty_subtree(s->ld, B); /* the boxes are built again (or the rebuild goes up to an ancestor) */
         if (oof == EMBI_OOF_FAILED || (oof == EMBI_OOF_NONE && !embi_lay_rebuild_element(&s->c, el, B))) {
             continue;
@@ -583,6 +586,7 @@ static bool sizing_in_place(const embi_style_change *ch)
 static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc, inplace *ip)
 {
     ld->plan = EMBI_LP_FULL;
+    ld->adopted = 0;
     if (ld->scratch) {
         return EMBI_LU_FULL; /* a throwaway state: no change set, always a full build */
     }
@@ -765,10 +769,22 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
         }
     }
     uint32_t removed = s.removed;
+    const bool moved = s.moved;
     sg_free(&s);
     if (!ok) {
         pdirty_full(ld);
         return EMBI_LU_FULL;
+    }
+    if (!moved && !restack && !resized) {
+        /* Every host whose children changed took the old ones back where they were (EMBI_OOF_SAME): the boxes are the ones
+         * laid out last, so the fragments stand. Their elements are new: the paint cache builds its list again. */
+        ld->pover = true;
+        ld->pstack_ok = false;
+        embi_vec_clear(&ld->pdirty);
+        embi_vec_clear(&ld->pdirty_colors);
+        embi_vec_clear(&ld->pstack);
+        ld->t_epoch = d.to_epoch;
+        return EMBI_LU_PAINT;
     }
     ld->nb_cur = ld->nb_cur + boxes > removed ? ld->nb_cur + boxes - removed : 0u;
     if (removed > 64u && ld->nb_cur * 2u < ld->nb_base) {

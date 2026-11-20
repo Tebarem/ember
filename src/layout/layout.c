@@ -206,6 +206,7 @@ static size_t frag_bytes(const embi_arena *a)
 static void doc_drop_tree(embi_lay_doc *ld)
 {
     embi_lay_lc_drop(ld); /* the entries are keyed by the boxes' addresses */
+    embi_lay_adopt_clear(ld); /* (so are the digests of adopt.c) */
     if (ld->root_box != nullptr && ld->doc != nullptr) {
         embi_lay_clear_boxes(ld->doc);
     }
@@ -433,6 +434,7 @@ void embi_layout_frag_set_scroll(embi_layout_engine *e, const embi_document *doc
         return;
     }
     embi_lay_lc_wrote(ld, f); /* (the extension record may be made here too) */
+    embi_lay_adopt_scrolled(ld, f, sx, sy);
     embi_fext *x = embi_lay_frag_ext(ld, f);
     if (x != nullptr) {
         if (x->sx != sx || x->sy != sy) {
@@ -641,7 +643,9 @@ static void release_grave_unused(embi_layout_engine *e, embi_lay_doc *ld, embi_d
     }
     const embi_box *b = ld->root_box;
     while (b != nullptr) {
-        if (b->style != nullptr) {
+        /* (a box with its element's own style needs no grave entry: the element holds the style, and gives it to the
+         * grave when it changes or leaves the document) */
+        if (b->style != nullptr && (b->pe != 0 || b->el == nullptr || b->el->style != b->style)) {
             uint32_t i = grave_slot(&g, b->style);
             if (g.key[i] != nullptr) {
                 g.held[i] = true;
@@ -968,6 +972,7 @@ static void keeps_apply(embi_layout_engine *e, embi_document *doc, embi_lay_doc 
                     float sx = k->v[i].sx < 0.0f ? 0.0f : (k->v[i].sx > mx ? mx : k->v[i].sx);
                     float sy = k->v[i].sy < 0.0f ? 0.0f : (k->v[i].sy > my ? my : k->v[i].sy);
                     embi_lay_lc_wrote(ld, c);
+                    embi_lay_adopt_scrolled(ld, c, sx, sy);
                     embi_fext *x = embi_lay_frag_ext(ld, c);
                     if (x != nullptr) {
                         x->sx = sx;
