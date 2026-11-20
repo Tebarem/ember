@@ -420,11 +420,116 @@ static void release_fresh(embi_node *node, bool fresh)
     }
 }
 
+static bool in_list(const embi_node *x, int n, const embi_bind_union *a)
+{
+    for (int i = 0; i < n; i++) {
+        if (a[i].kind == 1 && a[i].u.node == x) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Adds x to the distinct elements seen so far, counting up to two. */
+static void count_element(const embi_node *x, const embi_node **seen, int *count)
+{
+    if (*count == 0 || (*count == 1 && x != seen[0])) {
+        seen[(*count)++] = x;
+    }
+}
+
+/* With two or more arguments, "convert nodes into a node" moves every node argument into a new
+ * DocumentFragment before the fragment is checked against parent, so a failed check would leave
+ * them removed from their places (and the fragment, which is then freed, would take them along).
+ * This runs the same checks on the arguments as they stand, so that a throw changes nothing: no
+ * node moves and no mutation record is queued. child is where the fragment goes (the arguments
+ * among it and its next siblings will have left), removed is the child of parent that the fragment
+ * replaces (replaceWith), and replace_all is for replaceChildren, which empties parent first. A
+ * single argument is inserted as it is and goes through the usual checks. */
+static embi_dom_err check_nodes(const embi_node *parent, int n, const embi_bind_union *a,
+                                const embi_node *child, const embi_node *removed,
+                                bool replace_all)
+{
+    if (n < 2) {
+        return EMBI_DOM_OK;
+    }
+    for (int i = 0; i < n; i++) {
+        if (a[i].kind != 1) {
+            continue;
+        }
+        const embi_node *x = a[i].u.node;
+        /* A fragment cannot hold a doctype, a document or an attribute. */
+        switch (x->type) {
+        case EMBI_NODE_ELEMENT:
+        case EMBI_NODE_FRAGMENT:
+        case EMBI_NODE_TEXT:
+        case EMBI_NODE_PI:
+        case EMBI_NODE_COMMENT:
+            break;
+        default:
+            return EMBI_DOM_ERR_HIERARCHY;
+        }
+        /* The fragment would hold parent. */
+        if (embi_is_host_including_ancestor(x, parent)) {
+            return EMBI_DOM_ERR_HIERARCHY;
+        }
+    }
+    if (parent->type != EMBI_NODE_DOCUMENT) {
+        return EMBI_DOM_OK;
+    }
+    /* A document takes no text and one element, counting what the fragment would hold. */
+    const embi_node *seen[2] = {nullptr, nullptr};
+    int elements = 0;
+    for (int i = 0; i < n; i++) {
+        if (a[i].kind != 1 || a[i].u.node->type == EMBI_NODE_TEXT) {
+            return EMBI_DOM_ERR_HIERARCHY;
+        }
+        const embi_node *x = a[i].u.node;
+        if (x->type == EMBI_NODE_ELEMENT) {
+            count_element(x, seen, &elements);
+        } else if (x->type == EMBI_NODE_FRAGMENT) {
+            for (const embi_node *k = x->first_child; k; k = k->next) {
+                if (k->type == EMBI_NODE_TEXT) {
+                    return EMBI_DOM_ERR_HIERARCHY;
+                }
+                if (k->type == EMBI_NODE_ELEMENT) {
+                    count_element(k, seen, &elements);
+                }
+            }
+        }
+    }
+    if (elements > 1) {
+        return EMBI_DOM_ERR_HIERARCHY;
+    }
+    if (elements == 0 || replace_all) {
+        return EMBI_DOM_OK;
+    }
+    /* An element argument that is already a child of parent leaves it first. */
+    for (const embi_node *k = parent->first_child; k; k = k->next) {
+        if (k->type == EMBI_NODE_ELEMENT && k != removed && !in_list(k, n, a)) {
+            return EMBI_DOM_ERR_HIERARCHY;
+        }
+    }
+    while (child && in_list(child, n, a)) {
+        child = child->next;
+    }
+    /* No doctype may follow the element (the arguments hold none). */
+    for (const embi_node *k = child; k; k = k->next) {
+        if (k->type == EMBI_NODE_DOCTYPE) {
+            return EMBI_DOM_ERR_HIERARCHY;
+        }
+    }
+    return EMBI_DOM_OK;
+}
+
 static embi_dom_err parent_prepend(embi_node *self, int n, const embi_bind_union *a)
 {
-    embi_node *node;
-    bool fresh;
-    embi_dom_err e = nodes_to_node(self->doc, n, a, &node, &fresh);
+    embi_node *node = nullptr;
+    bool fresh = false;
+    embi_dom_err e = check_nodes(self, n, a, self->first_child, nullptr, false);
+    if (e == EMBI_DOM_OK) {
+        e = nodes_to_node(self->doc, n, a, &node, &fresh);
+    }
     if (e != EMBI_DOM_OK || !node) {
         return e;
     }
@@ -435,9 +540,12 @@ static embi_dom_err parent_prepend(embi_node *self, int n, const embi_bind_union
 
 static embi_dom_err parent_append(embi_node *self, int n, const embi_bind_union *a)
 {
-    embi_node *node;
-    bool fresh;
-    embi_dom_err e = nodes_to_node(self->doc, n, a, &node, &fresh);
+    embi_node *node = nullptr;
+    bool fresh = false;
+    embi_dom_err e = check_nodes(self, n, a, nullptr, nullptr, false);
+    if (e == EMBI_DOM_OK) {
+        e = nodes_to_node(self->doc, n, a, &node, &fresh);
+    }
     if (e != EMBI_DOM_OK || !node) {
         return e;
     }
@@ -448,25 +556,18 @@ static embi_dom_err parent_append(embi_node *self, int n, const embi_bind_union 
 
 static embi_dom_err parent_replace_children(embi_node *self, int n, const embi_bind_union *a)
 {
-    embi_node *node;
-    bool fresh;
-    embi_dom_err e = nodes_to_node(self->doc, n, a, &node, &fresh);
+    embi_node *node = nullptr;
+    bool fresh = false;
+    embi_dom_err e = check_nodes(self, n, a, nullptr, nullptr, true);
+    if (e == EMBI_DOM_OK) {
+        e = nodes_to_node(self->doc, n, a, &node, &fresh);
+    }
     if (e != EMBI_DOM_OK) {
         return e;
     }
     e = embi_replace_all(self, node);
     release_fresh(node, fresh);
     return e;
-}
-
-static bool in_list(const embi_node *x, int n, const embi_bind_union *a)
-{
-    for (int i = 0; i < n; i++) {
-        if (a[i].kind == 1 && a[i].u.node == x) {
-            return true;
-        }
-    }
-    return false;
 }
 
 static embi_dom_err child_before(embi_node *self, int n, const embi_bind_union *a)
@@ -479,9 +580,13 @@ static embi_dom_err child_before(embi_node *self, int n, const embi_bind_union *
     while (prev && in_list(prev, n, a)) {
         prev = prev->prev;
     }
-    embi_node *node;
-    bool fresh;
-    embi_dom_err e = nodes_to_node(self->doc, n, a, &node, &fresh);
+    embi_node *node = nullptr;
+    bool fresh = false;
+    embi_dom_err e =
+        check_nodes(parent, n, a, prev ? prev->next : parent->first_child, nullptr, false);
+    if (e == EMBI_DOM_OK) {
+        e = nodes_to_node(self->doc, n, a, &node, &fresh);
+    }
     if (e != EMBI_DOM_OK || !node) {
         return e;
     }
@@ -501,9 +606,12 @@ static embi_dom_err child_after(embi_node *self, int n, const embi_bind_union *a
     while (next && in_list(next, n, a)) {
         next = next->next;
     }
-    embi_node *node;
-    bool fresh;
-    embi_dom_err e = nodes_to_node(self->doc, n, a, &node, &fresh);
+    embi_node *node = nullptr;
+    bool fresh = false;
+    embi_dom_err e = check_nodes(parent, n, a, next, nullptr, false);
+    if (e == EMBI_DOM_OK) {
+        e = nodes_to_node(self->doc, n, a, &node, &fresh);
+    }
     if (e != EMBI_DOM_OK || !node) {
         return e;
     }
@@ -522,9 +630,12 @@ static embi_dom_err child_replace_with(embi_node *self, int n, const embi_bind_u
     while (next && in_list(next, n, a)) {
         next = next->next;
     }
-    embi_node *node;
-    bool fresh;
-    embi_dom_err e = nodes_to_node(self->doc, n, a, &node, &fresh);
+    embi_node *node = nullptr;
+    bool fresh = false;
+    embi_dom_err e = check_nodes(parent, n, a, next, self, false);
+    if (e == EMBI_DOM_OK) {
+        e = nodes_to_node(self->doc, n, a, &node, &fresh);
+    }
     if (e != EMBI_DOM_OK) {
         return e;
     }
