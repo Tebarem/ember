@@ -127,6 +127,34 @@ static embi_js_value enumerable_props(embi_js_runtime *rt, embi_js_value v, enum
     if (!o) {
         return EXC;
     }
+    embi_js_key fk[EMBI_JS_SHAPE_MAX_CHAIN];
+    embi_js_value fv[EMBI_JS_SHAPE_MAX_CHAIN];
+    int fn = embi_js_obj_plain_enum_props(o, fk, fv);
+    if (fn >= 0) {
+        /* The same arrays as the steps below build; the values stay reachable through o. */
+        embi_js_object *res = embi_js_array_create_default(rt, 0.0);
+        if (!res) {
+            return EXC;
+        }
+        for (int i = 0; i < fn; i++) {
+            embi_js_value item = kind == ENUM_VALUES ? fv[i] : embi_js_key_to_value(rt, fk[i]);
+            if (kind == ENUM_ENTRIES) {
+                embi_js_object *pair = embi_js_array_create_default(rt, 0.0);
+                if (!pair) {
+                    return EXC;
+                }
+                if ((!embi_js_array_push_fast(rt, pair, item) && put_index(rt, pair, 0, item) == EMBI_JS_THREW) ||
+                    (!embi_js_array_push_fast(rt, pair, fv[i]) && put_index(rt, pair, 1, fv[i]) == EMBI_JS_THREW)) {
+                    return EXC;
+                }
+                item = embi_js_from_object(pair);
+            }
+            if (!embi_js_array_push_fast(rt, res, item) && put_index(rt, res, (uint32_t)i, item) == EMBI_JS_THREW) {
+                return EXC;
+            }
+        }
+        return embi_js_from_object(res);
+    }
     uint32_t n = 0;
     embi_js_varray *keys = own_keys_of(rt, o, &n);
     if (!keys) {

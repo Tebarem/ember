@@ -710,6 +710,11 @@ int embi_js_has_own(embi_js_runtime *rt, embi_js_object *o, embi_js_key k)
 
 bool embi_js_length_of_array_like(embi_js_runtime *rt, embi_js_object *o, double *out)
 {
+    uint32_t n = 0;
+    if (embi_js_array_length_fast(rt, o, &n)) {
+        *out = (double)n; /* an Array's own length: a data property holding a valid length */
+        return true;
+    }
     embi_js_value len = embi_js_get(rt, o, embi_js_name_val(rt, EMBI_JS_NAME_LENGTH));
     if (embi_js_is_exception(len)) {
         return false;

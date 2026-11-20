@@ -487,15 +487,16 @@ EMB_TEST(js_ic_megamorphic_retries)
     es6_env_free(e);
 }
 
-/* A site that can never describe its receiver (a setter on the chain) stops filling after a few
- * failures, and every execution still runs the setter. */
+/* A site that can never describe its receiver (a read-only data property on the chain) stops filling
+ * after a few failures, and every execution still takes the generic path (the store fails). */
 EMB_TEST(js_ic_fill_failures_suspend)
 {
     es6_env e = es6_env_new();
     EMB_REQUIRE(e.r != nullptr);
     uint32_t n = 0;
-    E6_NUM(e, "var log = 0; var SP = {set s(v) { log++; }}; function ss(q, v) { q.s = v; }"
-              "var sc = Object.create(SP); for (var i = 0; i < 100; i++) ss(sc, i); log",
+    E6_NUM(e, "var log = 0; var SP = {}; Object.defineProperty(SP, 's', {value: 7, writable: false});"
+              "function ss(q, v) { q.s = v; }"
+              "var sc = Object.create(SP); for (var i = 0; i < 100; i++) { ss(sc, i); if (sc.s === 7) log++; } log",
            100);
     const embi_js_ic *ics = global_fn_ics(e, "ss", &n);
     EMB_REQUIRE(ics != nullptr && n == 1);
@@ -650,6 +651,128 @@ EMB_TEST(js_ic_dict_proto_setprototypeof_same_shape)
     E6_BOOL(e,
             "Object.setPrototypeOf(P, Q2); rr.push(gd(C));"
             "rr.join() === 'one,one,one,two' && gd(C) === 'two'",
+            true);
+    es6_env_free(e);
+}
+
+/* A store that reaches an accessor on the prototype chain keeps a SETTER entry: the setter runs on every
+ * hit with the receiver as this, no own property is made, and hits never refill. */
+EMB_TEST(js_ic_setter_engages)
+{
+    es6_env e = es6_env_new();
+    EMB_REQUIRE(e.r != nullptr);
+    E6_BOOL(e,
+            "var calls = 0, got, thisok = true; var SP = {set s(v) { calls++; got = v; thisok = thisok && this === sc; },"
+            "  get s() { return 'g'; }};"
+            "function ss(q, v) { return q.s = v; } var sc = Object.create(SP); var back = [];"
+            "for (var i = 0; i < 5; i++) back.push(ss(sc, i));"
+            "back.join() === '0,1,2,3,4' && calls === 5 && got === 4 && thisok && !sc.hasOwnProperty('s') && sc.s === 'g'",
+            true);
+    uint32_t n = 0;
+    const embi_js_ic *ics = global_fn_ics(e, "ss", &n);
+    EMB_REQUIRE(ics != nullptr && n == 1);
+    EMB_CHECK(site_is(ics, EMBI_JS_IC_MONO, 1, EMBI_JS_IC_SETTER, 1));
+    EMB_CHECK(ics[0].chain0 != nullptr && ics[0].chain0->n == 1);
+    EMB_CHECK(hits_do_not_refill(e, "ss", 0, "ss(sc, 'h')", 300));
+    E6_BOOL(e, "calls === 305 && got === 'h' && thisok", true);
+    /* Strict code takes the same entry. */
+    E6_BOOL(e,
+            "function ssS(q, v) { 'use strict'; q.s = v; } for (var i = 0; i < 4; i++) ssS(sc, 's' + i);"
+            "got === 's3' && calls === 309",
+            true);
+    ics = global_fn_ics(e, "ssS", &n);
+    EMB_CHECK(site_is(ics, EMBI_JS_IC_MONO, 1, EMBI_JS_IC_SETTER, 1));
+    /* A deep chain: the accessor six hops away is cached, one seven hops away is not, and both run it. */
+    E6_BOOL(e,
+            "var deep = 0; var D0 = {set d(v) { deep += v; }}; var cur = D0;"
+            "for (var k = 0; k < 6; k++) cur = Object.create(cur);"
+            "function sd(q, v) { q.d = v; } for (var i = 0; i < 4; i++) sd(cur, 1);"
+            "var cur7 = Object.create(cur); function sd7(q, v) { q.d = v; } for (var i = 0; i < 4; i++) sd7(cur7, 10);"
+            "deep === 44 && !cur.hasOwnProperty('d') && !cur7.hasOwnProperty('d')",
+            true);
+    ics = global_fn_ics(e, "sd", &n);
+    EMB_CHECK(site_is(ics, EMBI_JS_IC_MONO, 1, EMBI_JS_IC_SETTER, 6));
+    ics = global_fn_ics(e, "sd7", &n);
+    EMB_CHECK(ics != nullptr && ics[0].nentries == 0);
+    es6_env_free(e);
+}
+
+/* A cached SETTER, then the world changes under it. Each case states what the generic store does (the
+ * computed-key store q['s'] = v, which never goes through an inline cache, is run beside it). */
+EMB_TEST(js_ic_setter_follows_changes)
+{
+    es6_env e = es6_env_new();
+    EMB_REQUIRE(e.r != nullptr);
+    E6_BOOL(e,
+            "var log = []; function mkP() { return {set s(v) { log.push('A' + v); }, get s() { return 'gA'; }}; }"
+            "function ss(q, v) { q.s = v; } function so(q, v) { q['s'] = v; }"
+            "var P = mkP(); var o = Object.create(P); for (var i = 0; i < 4; i++) ss(o, i);"
+            "log.join() === 'A0,A1,A2,A3'",
+            true);
+    uint32_t n = 0;
+    const embi_js_ic *ics = global_fn_ics(e, "ss", &n);
+    EMB_REQUIRE(ics != nullptr && n == 1);
+    EMB_CHECK(site_is(ics, EMBI_JS_IC_MONO, 1, EMBI_JS_IC_SETTER, 1));
+    /* The setter redefined in place: the new one runs. */
+    E6_BOOL(e,
+            "Object.defineProperty(P, 's', {set: function (v) { log.push('B' + v); }});"
+            "log = []; ss(o, 1); so(o, 2); log.join() === 'B1,B2'",
+            true);
+    /* A getter-only accessor: a sloppy store does nothing, a strict one throws, like the generic store. */
+    E6_BOOL(e,
+            "Object.defineProperty(P, 's', {set: undefined});"
+            "log = []; ss(o, 3); so(o, 3); var t1 = false; try { (function () { 'use strict'; o['s'] = 4; })(); } catch (err) { t1 = err instanceof TypeError; }"
+            "var t2 = false; function ssS(q, v) { 'use strict'; q.s = v; }"
+            "Object.defineProperty(P, 's', {set: function (v) { log.push('C' + v); }});"
+            "for (var i = 0; i < 3; i++) ssS(o, i);"
+            "Object.defineProperty(P, 's', {set: undefined});"
+            "try { ssS(o, 9); } catch (err) { t2 = err instanceof TypeError; }"
+            "t1 && t2 && log.join() === 'C0,C1,C2' && !o.hasOwnProperty('s')",
+            true);
+    /* The accessor becomes a writable data property: the store adds an own property to the receiver. */
+    E6_BOOL(e,
+            "var P2 = mkP(); var o2 = Object.create(P2); for (var i = 0; i < 4; i++) ss(o2, i);"
+            "Object.defineProperty(P2, 's', {value: 'data', writable: true, configurable: true});"
+            "log = []; ss(o2, 'own'); log.length === 0 && o2.hasOwnProperty('s') && o2.s === 'own' && P2.s === 'data'",
+            true);
+    /* An own data property on the receiver shadows the accessor. */
+    E6_BOOL(e,
+            "var P3 = mkP(); var o3 = Object.create(P3); for (var i = 0; i < 4; i++) ss(o3, i);"
+            "Object.defineProperty(o3, 's', {value: 0, writable: true, configurable: true, enumerable: true});"
+            "log = []; ss(o3, 'mine'); log.length === 0 && o3.s === 'mine'",
+            true);
+    /* A shadowing data property on an intermediate prototype, then a prototype change of the receiver. */
+    E6_BOOL(e,
+            "var P4 = mkP(); var mid = Object.create(P4); var o4 = Object.create(mid);"
+            "for (var i = 0; i < 4; i++) ss(o4, i);"
+            "Object.defineProperty(mid, 's', {value: 'midval', writable: true, configurable: true});"
+            "log = []; ss(o4, 'x');"
+            "var a = log.length === 0 && o4.hasOwnProperty('s') && o4.s === 'x' && mid.s === 'midval';"
+            "var o5 = Object.create(mid); delete mid.s; for (var i = 0; i < 3; i++) ss(o5, i);"
+            "var Q = {set s(v) { log.push('Q' + v); }}; Object.setPrototypeOf(o5, Q); log = []; ss(o5, 7);"
+            "a && log.join() === 'Q7' && !o5.hasOwnProperty('s')",
+            true);
+    /* A Proxy on the chain takes the store through its set trap. */
+    E6_BOOL(e,
+            "var P6 = mkP(); var o6 = Object.create(P6); for (var i = 0; i < 4; i++) ss(o6, i);"
+            "var traps = []; var px = new Proxy(P6, {set: function (t, k, v, r) { traps.push(k + '=' + v); return true; }});"
+            "Object.setPrototypeOf(o6, px); log = []; ss(o6, 'p');"
+            "traps.join() === 's=p' && log.length === 0",
+            true);
+    /* A frozen receiver still calls the inherited setter; a throwing setter throws through the cached site. */
+    E6_BOOL(e,
+            "var P7 = mkP(); var o7 = Object.create(P7); for (var i = 0; i < 4; i++) ss(o7, i);"
+            "Object.freeze(o7); log = []; ss(o7, 'f');"
+            "Object.defineProperty(P7, 's', {set: function (v) { throw new RangeError('no ' + v); }});"
+            "var caught = ''; try { ss(o7, 'z'); } catch (err) { caught = err.message; }"
+            "log.join() === 'Af' && caught === 'no z'",
+            true);
+    /* Several receivers that share the accessor: one entry each, all calling the setter. */
+    E6_BOOL(e,
+            "var P8 = mkP(); var r1 = Object.create(P8); var r2 = Object.create(P8); r2.other = 1;"
+            "var r3 = Object.create(P8); r3.a = 1; r3.b = 2; log = [];"
+            "for (var i = 0; i < 3; i++) { ss(r1, 1); ss(r2, 2); ss(r3, 3); }"
+            "log.join() === 'A1,A2,A3,A1,A2,A3,A1,A2,A3' && Object.keys(r2).join() === 'other'",
             true);
     es6_env_free(e);
 }

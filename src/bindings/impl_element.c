@@ -207,9 +207,419 @@ embi_dom_err embi_impl_Element_removeAttributeNode(embi_bind_ctx *c, embi_node *
 
 /* ------------------------------------------------------------------ selectors */
 
+/* The selector lists parsed lately, by their text: a page queries the same few selectors again and again. A parsed list
+ * depends on its text only (no namespaces, no nesting), and matching never changes it. Invalid texts are not kept (each
+ * use throws anew).
+ *
+ * A slot also keeps the result of the last querySelectorAll of its list, when the list is one whose matches depend on
+ * nothing but the elements' names, attributes (ids and classes are attributes too) and ancestors: type, universal, id,
+ * class and attribute selectors joined by descendant and child combinators, no pseudo-element. Such a result holds for its
+ * root while the root is in the document and the document observers have seen no change that could alter it:
+ *  - a change of an attribute whose local name the list reads, on any element (the ancestors count);
+ *  - a child list change that adds or removes the root, or an element that could match the subject compound of an item.
+ * Other changes leave the elements that match where they are, in the same order. Either kind drops the result, and a query
+ * of the list from the same root walks again. */
+enum { SEL_SLOTS = 8, SEL_MAX_TEXT = 256, SEL_DEPS = 8, KEPT_SCAN = 64 };
+
+typedef struct sel_slot {
+    embi_arena arena; /* the text and the list */
+    const char *text; /* nullptr when the slot is empty */
+    uint32_t len;
+    const embi_sel_list *list;
+    bool keepable;               /* the list is one whose result can be kept */
+    uint8_t ndeps;
+    embi_atom deps[SEL_DEPS];    /* the attribute local names the list reads */
+    uint8_t ncls;
+    embi_atom cls[SEL_DEPS];     /* the ASCII classes of the subject compounds ... */
+    const char *cls_text[SEL_DEPS]; /* ... and their names (in the arena) */
+    embi_node *root;             /* the root of the kept result, nullptr when there is none */
+    uint8_t quirks;              /* the quirks mode of the root's document then */
+    embi_node **res;             /* the kept result, in tree order (heap) */
+    uint32_t nres, capres;
+} sel_slot;
+
+typedef struct sel_cache {
+    sel_slot slot[SEL_SLOTS];
+    uint32_t next;  /* the slot the next list kept replaces */
+    uint32_t nkept; /* slots with a kept result */
+} sel_cache;
+
+static void slot_drop(sel_cache *k, sel_slot *z)
+{
+    if (z->root != nullptr) {
+        z->root = nullptr;
+        k->nkept--;
+    }
+}
+
+static void slot_free(sel_cache *k, sel_slot *z)
+{
+    slot_drop(k, z);
+    if (z->res != nullptr) {
+        embi_free(z->res, (size_t)z->capres * sizeof *z->res);
+    }
+    if (z->text != nullptr) {
+        embi_arena_free(&z->arena);
+    }
+    *z = (sel_slot){};
+}
+
+void embi_impl_sel_cache_free(embi_bind_ctx *c)
+{
+    sel_cache *k = c->sel_cache;
+    if (k == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0; i < SEL_SLOTS; i++) {
+        slot_free(k, &k->slot[i]);
+    }
+    embi_free(k, sizeof *k);
+    c->sel_cache = nullptr;
+}
+
+static bool add_dep(sel_slot *z, embi_atom a)
+{
+    for (uint32_t i = 0; i < z->ndeps; i++) {
+        if (z->deps[i] == a) {
+            return true;
+        }
+    }
+    if (z->ndeps == SEL_DEPS) {
+        return false;
+    }
+    z->deps[z->ndeps++] = a;
+    return true;
+}
+
+static bool is_html_ws(unsigned char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r';
+}
+
+/* Notes the name of a class of a subject compound, for has_class: when it is ASCII and there is room. */
+static void add_class(sel_slot *z, embi_atom name)
+{
+    for (uint32_t i = 0; i < z->ncls; i++) {
+        if (z->cls[i] == name) {
+            return;
+        }
+    }
+    embi_str t = embi_atom_str(name);
+    for (uint32_t i = 0; i < t.len; i++) {
+        if ((unsigned char)t.ptr[i] >= 0x80u) {
+            return;
+        }
+    }
+    if (z->ncls == SEL_DEPS) {
+        return;
+    }
+    char *p = embi_arena_alloc(&z->arena, t.len + 1u, 1);
+    SDL_memcpy(p, t.ptr, t.len);
+    p[t.len] = '\0';
+    z->cls[z->ncls] = name;
+    z->cls_text[z->ncls++] = p;
+}
+
+/* Whether the class attribute of el holds the class name (or any class, in quirks mode). The class atoms of an element
+ * are made on first use, which interns each one; an element that comes into the document has not been matched yet, and
+ * its class attribute is read as it is when the name is ASCII (a narrow value is Latin-1: an ASCII token compares
+ * byte for byte). */
+static bool has_class(const sel_slot *z, embi_element *el, embi_atom name, bool quirks)
+{
+    const embi_attrs *a = el->attrs;
+    if (a == nullptr) {
+        return false;
+    }
+    const char *text = nullptr;
+    for (uint32_t i = 0; i < z->ncls && text == nullptr; i++) {
+        text = z->cls[i] == name ? z->cls_text[i] : nullptr;
+    }
+    const embi_attr *at = nullptr;
+    if (!(a->flags & EMBI_ATTRS_CLASSES_VALID) && text != nullptr) {
+        at = embi_el_find_attr(el, EMBI_NS_NULL, 0, EMBI_ATOM_class);
+    }
+    if (at != nullptr && !at->value.wide) {
+        const unsigned char *v = at->value.ptr;
+        size_t tl = SDL_strlen(text);
+        for (uint32_t i = 0; i < at->value.len;) {
+            while (i < at->value.len && is_html_ws(v[i])) {
+                i++;
+            }
+            uint32_t start = i;
+            while (i < at->value.len && !is_html_ws(v[i])) {
+                i++;
+            }
+            if (i > start && (quirks || (i - start == tl && SDL_memcmp(v + start, text, tl) == 0))) {
+                return true;
+            }
+        }
+        return false;
+    }
+    uint32_t n = 0;
+    const embi_atom *cls = embi_el_classes(el, &n);
+    bool any = n != 0 && quirks;
+    for (uint32_t i = 0; i < n && !any; i++) {
+        any = cls[i] == name;
+    }
+    return any;
+}
+
+/* Whether the result of z's list can be kept, and the attribute names it then reads. */
+static bool plan_keep(sel_slot *z)
+{
+    const embi_sel_list *l = z->list;
+    if (l->relative) {
+        return false;
+    }
+    for (uint32_t i = 0; i < l->n; i++) {
+        const embi_sel_complex *x = &l->items[i];
+        if (x->pseudo != EMBI_PE_NONE) {
+            return false;
+        }
+        for (uint32_t j = 0; j < x->nc; j++) {
+            uint8_t comb = x->comb[j];
+            if (j == 0 ? comb != EMBI_SC_NONE : comb != EMBI_SC_DESC && comb != EMBI_SC_CHILD) {
+                return false;
+            }
+            const embi_sel_compound *cp = &x->comp[j];
+            for (uint32_t m = 0; m < cp->n; m++) {
+                const embi_sel_simple *s = &cp->ss[m];
+                bool ok;
+                switch (s->kind) {
+                case EMBI_SS_TYPE:
+                case EMBI_SS_UNIVERSAL:
+                    ok = true;
+                    break;
+                case EMBI_SS_ID:
+                    ok = add_dep(z, EMBI_ATOM_id);
+                    break;
+                case EMBI_SS_CLASS:
+                    ok = add_dep(z, EMBI_ATOM_class);
+                    if (ok && j == x->nc - 1u) {
+                        add_class(z, s->name);
+                    }
+                    break;
+                case EMBI_SS_ATTR:
+                    ok = add_dep(z, s->name) && add_dep(z, s->lname);
+                    break;
+                default:
+                    ok = false;
+                    break;
+                }
+                if (!ok) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/* False when el cannot match the compound cp (true may still not match): the names, ids, classes and attribute names
+ * only, compared loosely (any namespace, either case of a name, any id or class in quirks mode). */
+static bool may_match(const sel_slot *z, const embi_sel_compound *cp, embi_element *el)
+{
+    bool quirks = el->base.doc->quirks == EMBI_QUIRKS_FULL;
+    for (uint32_t m = 0; m < cp->n; m++) {
+        const embi_sel_simple *s = &cp->ss[m];
+        switch (s->kind) {
+        case EMBI_SS_TYPE:
+            if (el->base.name != s->name && el->base.name != s->lname) {
+                return false;
+            }
+            break;
+        case EMBI_SS_ID: {
+            embi_atom id = embi_el_id(el);
+            if (id == 0 || (!quirks && id != s->name)) {
+                return false;
+            }
+            break;
+        }
+        case EMBI_SS_CLASS:
+            if (!has_class(z, el, s->name, quirks)) {
+                return false;
+            }
+            break;
+        case EMBI_SS_ATTR: {
+            uint32_t n = embi_el_attr_count(el);
+            bool any = false;
+            for (uint32_t i = 0; i < n && !any; i++) {
+                embi_atom a = embi_el_attr_at(el, i)->name;
+                any = a == s->name || a == s->lname;
+            }
+            if (!any) {
+                return false;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    return true;
+}
+
+/* Drops the kept results of at least min_res elements that an element of the subtree of top could change: top or one of
+ * its descendants is the kept root, or could match the subject compound of an item of the list. */
+static void drop_for_subtree(sel_cache *k, embi_node *top, uint32_t min_res)
+{
+    for (embi_node *n = top; n && k->nkept != 0; n = embi_next_in_tree(top, n)) {
+        if (n->type != EMBI_NODE_ELEMENT) {
+            continue;
+        }
+        for (uint32_t i = 0; i < SEL_SLOTS; i++) {
+            sel_slot *z = &k->slot[i];
+            if (z->root == nullptr || z->nres < min_res) {
+                continue;
+            }
+            if (z->root == n) {
+                slot_drop(k, z);
+                continue;
+            }
+            for (uint32_t j = 0; j < z->list->n; j++) {
+                const embi_sel_complex *x = &z->list->items[j];
+                if (may_match(z, &x->comp[x->nc - 1u], (embi_element *)n)) {
+                    slot_drop(k, z);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void embi_impl_query_kept_children(embi_bind_ctx *c, embi_node *parent, embi_node *fa, embi_node *la, embi_node *fr,
+                                   embi_node *lr)
+{
+    sel_cache *k = c->sel_cache;
+    if (k == nullptr || k->nkept == 0 || !(parent->flags & EMBI_NF_CONNECTED)) {
+        return; /* a kept root is in the document, and so is all a kept result depends on */
+    }
+    for (embi_node *n = fa; n; n = n == la ? nullptr : n->next) {
+        drop_for_subtree(k, n, 0);
+    }
+    if (fr == nullptr) {
+        return;
+    }
+    /* A removal changes no ancestor of what stays: a kept result changes when it loses its root or one of its elements,
+     * which are out of the document now. A short result is looked over; a long one, the removed subtree. */
+    for (uint32_t i = 0; i < SEL_SLOTS; i++) {
+        sel_slot *z = &k->slot[i];
+        if (z->root == nullptr || z->nres > KEPT_SCAN) {
+            continue;
+        }
+        bool gone = !(z->root->flags & EMBI_NF_CONNECTED);
+        for (uint32_t j = 0; j < z->nres && !gone; j++) {
+            gone = !(z->res[j]->flags & EMBI_NF_CONNECTED);
+        }
+        if (gone) {
+            slot_drop(k, z);
+        }
+    }
+    for (embi_node *n = fr; n; n = n == lr ? nullptr : n->next) {
+        drop_for_subtree(k, n, KEPT_SCAN + 1u);
+    }
+}
+
+void embi_impl_query_kept_attr(embi_bind_ctx *c, embi_element *el, embi_atom local)
+{
+    sel_cache *k = c->sel_cache;
+    if (k == nullptr || k->nkept == 0 || !(el->base.flags & EMBI_NF_CONNECTED)) {
+        return; /* an element out of the document reaches a kept result only when it is inserted */
+    }
+    for (uint32_t i = 0; i < SEL_SLOTS; i++) {
+        sel_slot *z = &k->slot[i];
+        for (uint32_t j = 0; z->root != nullptr && j < z->ndeps; j++) {
+            if (z->deps[j] == local) {
+                slot_drop(k, z);
+            }
+        }
+    }
+}
+
+/* The slot of the list l, or nullptr. */
+static sel_slot *slot_of(embi_bind_ctx *c, const embi_sel_list *l)
+{
+    sel_cache *k = c->sel_cache;
+    for (uint32_t i = 0; k != nullptr && i < SEL_SLOTS; i++) {
+        if (k->slot[i].text != nullptr && k->slot[i].list == l) {
+            return &k->slot[i];
+        }
+    }
+    return nullptr;
+}
+
+/* The kept result of l from root, or nullptr. */
+static const sel_slot *kept_result(embi_bind_ctx *c, const embi_sel_list *l, embi_node *root)
+{
+    const sel_slot *z = slot_of(c, l);
+    if (z == nullptr || z->root != root || z->quirks != root->doc->quirks) {
+        return nullptr;
+    }
+    c->query_kept++;
+    return z;
+}
+
+/* Keeps found[0..n) as the result of l from root, when it can be kept. */
+static void keep_result(embi_bind_ctx *c, const embi_sel_list *l, embi_node *root, embi_node *const *found, uint32_t n)
+{
+    sel_slot *z = slot_of(c, l);
+    if (z == nullptr || !z->keepable || root->doc != c->doc || !(root->flags & EMBI_NF_CONNECTED)) {
+        return;
+    }
+    sel_cache *k = c->sel_cache;
+    if (n > z->capres) {
+        uint32_t cap = z->capres ? z->capres : 16u;
+        while (cap < n) {
+            cap *= 2u;
+        }
+        z->res = embi_realloc(z->res, (size_t)z->capres * sizeof *z->res, (size_t)cap * sizeof *z->res);
+        z->capres = cap;
+    }
+    if (n) {
+        SDL_memcpy(z->res, found, (size_t)n * sizeof *found);
+    }
+    z->nres = n;
+    if (z->root == nullptr) {
+        k->nkept++;
+    }
+    z->root = root;
+    z->quirks = root->doc->quirks;
+}
+
 static const embi_sel_list *parse_selectors(embi_bind_ctx *c, embi_dstr s, embi_dom_err *err)
 {
     embi_str text = embi_bind_utf8(c, s);
+    sel_cache *k = c->sel_cache;
+    if (k != nullptr) {
+        for (uint32_t i = 0; i < SEL_SLOTS; i++) {
+            const sel_slot *z = &k->slot[i];
+            if (z->text != nullptr && z->len == text.len && SDL_memcmp(z->text, text.ptr, text.len) == 0) {
+                c->sel_hits++;
+                return z->list;
+            }
+        }
+    }
+    if (text.len <= SEL_MAX_TEXT) {
+        embi_arena a;
+        embi_arena_init(&a, 1024);
+        const embi_sel_list *l = embi_sel_parse_text(&a, text, nullptr);
+        if (l) {
+            if (k == nullptr) {
+                k = embi_calloc(1, sizeof *k);
+                c->sel_cache = k;
+            }
+            sel_slot *z = &k->slot[k->next];
+            k->next = (k->next + 1u) % SEL_SLOTS;
+            slot_free(k, z);
+            char *t = embi_arena_alloc(&a, text.len + 1u, 1);
+            SDL_memcpy(t, text.ptr, text.len);
+            t[text.len] = '\0';
+            *z = (sel_slot){.arena = a, .text = t, .len = text.len, .list = l};
+            z->keepable = plan_keep(z);
+            return l;
+        }
+        embi_arena_free(&a);
+    }
     const embi_sel_list *l = embi_sel_parse_text(&c->arena, text, nullptr);
     if (!l) {
         char *msg = embi_bind_alloc(c, (size_t)text.len + 48);
@@ -261,6 +671,36 @@ static embi_node *query_scope(embi_bind_ctx *c, embi_node *root, const embi_sel_
     return root;
 }
 
+/* The walk of a query over the subtree of top, in tree order. Matching reads each element and its attribute block,
+ * and in a large tree both are cache misses that would come one after the other: the walk runs two nodes ahead,
+ * fetching the node after next and the attribute block of the next one while the current one is matched. */
+typedef struct query_walk {
+    embi_node *top;
+    embi_node *cur;
+    embi_node *next;
+} query_walk;
+
+static void walk_fetch(query_walk *w)
+{
+    embi_node *after = w->next ? embi_next_in_tree(w->top, w->next) : nullptr;
+    if (after) {
+        __builtin_prefetch(after);
+    }
+    if (w->next && w->next->type == EMBI_NODE_ELEMENT && ((embi_element *)w->next)->attrs) {
+        __builtin_prefetch(((embi_element *)w->next)->attrs);
+    }
+    w->cur = w->next;
+    w->next = after;
+}
+
+static embi_node *walk_start(query_walk *w, embi_node *top)
+{
+    w->top = top;
+    w->next = embi_next_in_tree(top, top);
+    walk_fetch(w);
+    return w->cur;
+}
+
 embi_dom_err embi_impl_query_first(embi_bind_ctx *c, embi_node *root, embi_element *scope,
                                    embi_dstr selectors, embi_node **out)
 {
@@ -268,6 +708,11 @@ embi_dom_err embi_impl_query_first(embi_bind_ctx *c, embi_node *root, embi_eleme
     const embi_sel_list *l = parse_selectors(c, selectors, &err);
     if (!l) {
         return err;
+    }
+    const sel_slot *z = kept_result(c, l, root);
+    if (z != nullptr) {
+        *out = z->nres ? z->res[0] : nullptr;
+        return EMBI_DOM_OK;
     }
     embi_sel_ctx sc;
     embi_sel_ctx_init(&sc, scope, nullptr);
@@ -281,8 +726,8 @@ embi_dom_err embi_impl_query_first(embi_bind_ctx *c, embi_node *root, embi_eleme
         embi_sel_ctx_free(&sc);
         return EMBI_DOM_OK;
     }
-    root = top;
-    for (embi_node *n = embi_next_in_tree(root, root); n; n = embi_next_in_tree(root, n)) {
+    query_walk w;
+    for (embi_node *n = walk_start(&w, top); n; walk_fetch(&w), n = w.cur) {
         if (n->type == EMBI_NODE_ELEMENT && embi_sel_match_list(l, (embi_element *)n, &sc)) {
             *out = n;
             break;
@@ -300,6 +745,11 @@ embi_dom_err embi_impl_query_all(embi_bind_ctx *c, embi_node *root, embi_element
     if (!l) {
         return err;
     }
+    const sel_slot *z = kept_result(c, l, root);
+    if (z != nullptr) {
+        *out = embi_impl_nodelist_static(c, z->res, z->nres);
+        return EMBI_DOM_OK;
+    }
     embi_sel_ctx sc;
     embi_sel_ctx_init(&sc, scope, nullptr);
     embi_node **found = nullptr;
@@ -307,7 +757,8 @@ embi_dom_err embi_impl_query_all(embi_bind_ctx *c, embi_node *root, embi_element
     bool only = false;
     embi_node *top = query_scope(c, root, l, &only);
     /* only: the one candidate is top; else the subtree of top, which is root's or inside it */
-    for (embi_node *k = only ? top : embi_next_in_tree(top, top); k; k = only ? nullptr : embi_next_in_tree(top, k)) {
+    query_walk w = {top, nullptr, nullptr};
+    for (embi_node *k = only ? top : walk_start(&w, top); k; k = only ? nullptr : (walk_fetch(&w), w.cur)) {
         if (k->type == EMBI_NODE_ELEMENT && embi_sel_match_list(l, (embi_element *)k, &sc)) {
             if (n == cap) {
                 uint32_t ncap = cap ? cap * 2 : 16;
@@ -322,6 +773,7 @@ embi_dom_err embi_impl_query_all(embi_bind_ctx *c, embi_node *root, embi_element
         }
     }
     embi_sel_ctx_free(&sc);
+    keep_result(c, l, root, found, n);
     *out = embi_impl_nodelist_static(c, found, n);
     return EMBI_DOM_OK;
 }
@@ -430,12 +882,18 @@ enum { FRAG_SLOTS = 16, FRAG_MAX_TEXT = 4096 };
 
 typedef struct frag_slot {
     uint64_t hash;
-    char *text;  /* the markup (UTF-8), nullptr when the slot is empty */
-    uint32_t len;
+    char *text;  /* the markup as the string holds it (Latin-1 or UTF-16 code units), nullptr when the slot is empty */
+    uint32_t len; /* in code units */
+    bool wide;
     uint8_t ctx_ns;
     embi_atom ctx_name;
     embi_node *frag;
 } frag_slot;
+
+static size_t frag_bytes(uint32_t len, bool wide)
+{
+    return (size_t)len * (wide ? 2u : 1u);
+}
 
 typedef struct frag_cache {
     frag_slot slot[FRAG_SLOTS];
@@ -450,7 +908,7 @@ void embi_impl_frag_cache_free(embi_bind_ctx *c)
     }
     for (uint32_t i = 0; i < FRAG_SLOTS; i++) {
         if (fc->slot[i].text != nullptr) {
-            embi_free(fc->slot[i].text, fc->slot[i].len + 1u);
+            embi_free(fc->slot[i].text, frag_bytes(fc->slot[i].len, fc->slot[i].wide) + 1u);
         }
     }
     embi_free(fc, sizeof *fc);
@@ -513,26 +971,30 @@ static bool frag_plain(const embi_node *frag)
     return true;
 }
 
-/* The fragment of html under context: a copy of a kept one, or parsed (and kept when frag_plain). */
+/* The fragment of html under context: a copy of a kept one, or parsed (and kept when frag_plain). The markup is
+ * compared as the string holds it: it is made UTF-8 for a parse only. A slot is filled under a context that
+ * frag_context_plain accepts, so a context of the same name in the same kind of document is one too. */
 static embi_node *parse_html_kept(embi_bind_ctx *c, embi_element *context, embi_dstr html)
 {
-    embi_str text = embi_bind_utf8(c, html);
     embi_html_parser_config cfg = {.scripting = true};
-    if (text.len > FRAG_MAX_TEXT || !frag_context_plain(c, context)) {
-        return embi_html_parse_fragment(context, text, &cfg);
-    }
-    uint64_t h = embi_hash_bytes(text.ptr, text.len, ((uint64_t)context->base.name << 8) ^ context->base.extra);
+    size_t bytes = frag_bytes(html.len, html.wide);
+    uint64_t h = embi_hash_bytes(html.ptr, bytes, ((uint64_t)context->base.name << 9) ^ ((uint64_t)html.wide << 8) ^
+                                                      context->base.extra);
     frag_cache *fc = c->frag_cache;
-    if (fc != nullptr) {
+    if (fc != nullptr && context->base.doc == c->doc && c->doc->is_html) {
         for (uint32_t i = 0; i < FRAG_SLOTS; i++) {
             const frag_slot *z = &fc->slot[i];
-            if (z->text != nullptr && z->hash == h && z->len == text.len && z->ctx_name == context->base.name &&
-                z->ctx_ns == context->base.extra &&
-                SDL_memcmp(z->text, text.ptr, text.len) == 0) {
+            if (z->text != nullptr && z->hash == h && z->len == html.len && z->wide == html.wide &&
+                z->ctx_name == context->base.name && z->ctx_ns == context->base.extra &&
+                SDL_memcmp(z->text, html.ptr, bytes) == 0) {
                 c->frag_hits++;
                 return embi_clone_node(z->frag, true);
             }
         }
+    }
+    embi_str text = embi_bind_utf8(c, html);
+    if (text.len > FRAG_MAX_TEXT || !frag_context_plain(c, context)) {
+        return embi_html_parse_fragment(context, text, &cfg);
     }
     embi_node *frag = embi_html_parse_fragment(context, text, &cfg);
     c->frag_misses++;
@@ -546,15 +1008,16 @@ static embi_node *parse_html_kept(embi_bind_ctx *c, embi_element *context, embi_
     frag_slot *z = &fc->slot[fc->next];
     fc->next = (fc->next + 1u) % FRAG_SLOTS;
     if (z->text != nullptr) {
-        embi_free(z->text, z->len + 1u);
+        embi_free(z->text, frag_bytes(z->len, z->wide) + 1u);
         embi_destroy_detached(z->frag);
     }
-    z->text = embi_alloc(text.len + 1u);
-    if (text.len > 0) {
-        SDL_memcpy(z->text, text.ptr, text.len);
+    z->text = embi_alloc(bytes + 1u);
+    if (bytes > 0) {
+        SDL_memcpy(z->text, html.ptr, bytes);
     }
-    z->text[text.len] = '\0';
-    z->len = (uint32_t)text.len;
+    z->text[bytes] = '\0';
+    z->len = html.len;
+    z->wide = html.wide;
     z->hash = h;
     z->ctx_name = context->base.name;
     z->ctx_ns = (uint8_t)context->base.extra;

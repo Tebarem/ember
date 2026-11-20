@@ -8,6 +8,7 @@
 #include "bindings/bind.h"
 #include "js/heap.h"
 #include "js/js.h"
+#include "js/string.h"
 
 #include <string.h>
 
@@ -476,6 +477,336 @@ EMB_TEST(bind_gc_frees_detached_trees_while_the_context_lives)
     embi_js_gc(e.rt);
     EMB_CHECK(grown > base);
     EMB_CHECK(embi_mem_live() <= base + 4096);
+    env_done(&e);
+}
+
+/* The wrappers of a detached tree live and die together: one reachable wrapper keeps the others (and their
+ * expandos), also when the only path to a tree runs through an expando of another detached tree, which the
+ * fixed point of the marking reaches in a later round. The root pass lists the detached wrappers once per
+ * collection, and the list is sorted once per collection (group_sorts). */
+EMB_TEST(bind_detached_tree_wrappers_live_together_and_group_once)
+{
+    env e;
+    env_init(&e, false);
+    EMB_CHECK(js_true(&e, "var held = [];"
+                          "function tree(i) { var r = document.createElement('div'); var a = document.createElement('a');"
+                          "  var b = document.createElement('b'); r.append(a, b); r.x = 'r' + i; a.x = 'a' + i; b.x = 'b' + i; return r; }"
+                          "for (var i = 0; i < 90; i++) { var r = tree(i);"
+                          "  if (i % 3 == 0) held.push(r.firstChild); else if (i % 3 == 1) held.push(r.lastChild); else held.push(null);"
+                          "  if (i % 9 == 0) { var far = tree(1000 + i); r.link = far.lastChild; far.firstChild.y = 'far' + i; }"
+                          "  r = null; } far = null; true"));
+    uint32_t sorts = e.c->group_sorts;
+    embi_js_gc(e.rt);
+    embi_js_gc(e.rt);
+    EMB_CHECK_EQ_INT((int)(e.c->group_sorts - sorts), 2);
+    EMB_CHECK(js_true(&e, "var ok = true; for (var i = 0; i < 90; i++) { var h = held[i]; if (!h) continue;"
+                          "  var r = h.parentNode; ok = ok && r.x === 'r' + i && r.firstChild.x === 'a' + i && r.lastChild.x === 'b' + i;"
+                          "  if (i % 9 == 0) { var f = r.link; ok = ok && f.x === 'b' + (1000 + i) && f.parentNode.x === 'r' + (1000 + i)"
+                          "    && f.previousSibling.y === 'far' + i; } } ok"));
+    /* Trees nothing holds are freed: a later collection keeps fewer wrappers. */
+    uint32_t before = e.c->nwrapped;
+    EMB_CHECK(js_true(&e, "held = null; true"));
+    embi_js_gc(e.rt);
+    embi_js_gc(e.rt);
+    EMB_CHECK(e.c->nwrapped < before);
+    env_done(&e);
+}
+
+/* Assignments to a DOMStringMap. The assignment of a string key to the map itself, with the key on no prototype, goes
+ * straight to the named setter (dataset_sets counts those); every other one takes the ordinary [[Set]] steps. The
+ * expected results are what the ordinary steps give, case by case. */
+static const char *k_dataset_cases =
+    "var log = []; function rec(x) { log.push(x); }"
+    "var el = document.createElement('div'); var ds = el.dataset;"
+    /* a new attribute, the same one again, a camel-case name, a value that converts, an empty string */
+    "ds.id = 7; ds.id = 'eight'; ds.fooBar = {toString() { rec('ts'); return 'fb'; }}; ds.e = '';"
+    "rec(el.getAttribute('data-id') + '|' + el.getAttribute('data-foo-bar') + '|' + el.hasAttribute('data-e'));"
+    /* a dash before a lowercase letter: SyntaxError, after the value converted, in sloppy and strict code */
+    "try { ds['a-b'] = {toString() { rec('ts2'); return 'x'; }}; } catch (err) { rec(err.name); }"
+    "(function () { 'use strict'; try { ds['c-d'] = 1; } catch (err) { rec('s' + err.name); } })();"
+    /* a symbol key takes the ordinary steps, which end in the map's [[DefineOwnProperty]]: it refuses the key */
+    "var sy = Symbol('k'); ds[sy] = 5; rec(ds[sy] + '/' + Object.getOwnPropertySymbols(ds).length);"
+    /* an accessor on DOMStringMap.prototype: its setter runs, no attribute is made */
+    "Object.defineProperty(Object.getPrototypeOf(ds), 'acc', {set(v) { rec('pset:' + v + ':' + (this === ds)); }, configurable: true});"
+    "ds.acc = 1; rec('acc:' + el.hasAttribute('data-acc'));"
+    /* the attribute exists and the accessor too: the own data property wins */
+    "el.setAttribute('data-acc', 'own'); ds.acc = 2; rec('acc2:' + el.getAttribute('data-acc'));"
+    "delete Object.getPrototypeOf(ds).acc;"
+    /* a read-only data property on Object.prototype: sloppy does nothing, strict throws */
+    "Object.defineProperty(Object.prototype, 'ro', {value: 0, writable: false, configurable: true});"
+    "ds.ro = 1; rec('ro:' + el.hasAttribute('data-ro'));"
+    "(function () { 'use strict'; try { ds.ro = 1; } catch (err) { rec('sro:' + err.name); } })();"
+    "delete Object.prototype.ro;"
+    /* another receiver: Reflect.set with a plain object, and the map as a prototype */
+    "var other = {}; rec('rs:' + Reflect.set(ds, 'rcv', 3, other) + ':' + other.rcv + ':' + el.hasAttribute('data-rcv'));"
+    "var child = Object.create(ds); child.kid = 4; rec('kid:' + child.hasOwnProperty('kid') + ':' + el.hasAttribute('data-kid'));"
+    /* a Proxy on the chain sees the key */
+    "var traps = []; var mid = new Proxy({}, {set(t, k, v, r) { traps.push(String(k)); return Reflect.set(t, k, v, r); }});"
+    "var saved = Object.getPrototypeOf(Object.getPrototypeOf(ds)); Object.setPrototypeOf(Object.getPrototypeOf(ds), mid);"
+    "ds.px = 9; Object.setPrototypeOf(Object.getPrototypeOf(ds), saved);"
+    "rec('px:' + el.getAttribute('data-px') + ':' + (traps.length > 0));"
+    /* the map of another element */
+    "var el2 = document.createElement('p'); var ds2 = el2.dataset; ds2.z = 'zz';"
+    "rec('ext:' + el2.getAttribute('data-z'));"
+    "true";
+
+static const char *k_dataset_want =
+    "ts eight|fb|true ts2 SyntaxError sSyntaxError undefined/0 pset:1:true acc:false acc2:2 ro:false sro:TypeError "
+    "rs:true:3:false kid:true:false px:9:true ext:zz";
+
+EMB_TEST(bind_dataset_assignments_follow_the_ordinary_steps)
+{
+    env e;
+    env_init(&e, false);
+    uint32_t direct = e.c->dataset_sets;
+    EMB_CHECK(js_true(&e, k_dataset_cases));
+    char want[512];
+    SDL_snprintf(want, sizeof want, "var got = log.join(' '); got === '%s' || (console.log(got), false)", k_dataset_want);
+    EMB_CHECK(js_true(&e, want));
+    /* the direct ones: id twice, fooBar, e, a-b, c-d and z */
+    EMB_CHECK_EQ_INT((int)(e.c->dataset_sets - direct), 7);
+    env_done(&e);
+}
+
+/* querySelector(All), matches and closest keep the lists of the selector texts they parsed lately (sel_hits counts the
+ * texts found there). The results must be those of a walk in JS that tests each element with a selector text that differs
+ * in white space only (parsed anew each time once more than eight texts are in use), while the tree and its attributes
+ * change between the queries; invalid texts throw each time. */
+EMB_TEST(bind_query_selectors_kept_and_walked)
+{
+    env e;
+    env_init(&e, false);
+    EMB_CHECK(js_true(&e,
+                      "var root = document.createElement('div'); document.body.append(root);"
+                      "function build(n) { root.replaceChildren(); for (var i = 0; i < n; i++) { var d = document.createElement(i % 3 ? 'div' : 'span');"
+                      "  d.className = 'c' + (i % 4) + (i % 5 ? ' x' : ''); if (i % 7 == 0) d.setAttribute('data-view', 'v' + i);"
+                      "  if (i % 11 == 0) d.id = 'id' + i; var t = document.createTextNode(' '); (i % 2 ? root.lastElementChild || root : root).append(d, t); } }"
+                      "var sels = ['[data-view]', '.c1', 'div.x', 'span + div', '#id11 .c2', 'div > span', '.c3:not(.x)', '[data-view=v14]',"
+                      "  'div div div', ':first-child', 'span ~ .x', '*'];"
+                      "function walk(sel) { var out = []; (function rec(n) { for (var k = n.firstChild; k; k = k.nextSibling) {"
+                      "  if (k.nodeType === 1) { if (k.matches(sel)) out.push(k); rec(k); } } })(root); return out; }"
+                      "function same(a, b) { if (a.length !== b.length) return false; for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false; return true; }"
+                      "var bad = 0, rounds = 0;"
+                      "for (var n of [0, 1, 30, 200]) { build(n); for (var r = 0; r < 3; r++) { rounds++;"
+                      "  for (var s of sels) { var q = [...root.querySelectorAll(s)], w = walk('  ' + s + ' ');"
+                      "    if (!same(q, w) || root.querySelector(s) !== (w[0] || null)) bad++;"
+                      "    var last = q[q.length - 1]; if (last && last.closest(s) !== last) bad++; }"
+                      "  var all = root.querySelectorAll('*'); if (all.length) { all[r % all.length].setAttribute('data-view', 'r' + r);"
+                      "    all[(r * 7) % all.length].className = 'c1 x'; all[(r * 3) % all.length].remove(); } } }"
+                      "var thrown = 0; for (var i = 0; i < 3; i++) { try { root.querySelectorAll('div[') } catch (err) { thrown += err.name === 'SyntaxError'; } }"
+                      "bad === 0 && rounds === 12 && thrown === 3"));
+    EMB_CHECK(js_true(&e, "root.querySelectorAll('.c1').length >= 0"));
+    uint32_t hits = e.c->sel_hits;
+    EMB_CHECK(js_true(&e, "root.querySelectorAll('.c1').length >= 0 && root.querySelector('.c1') !== undefined"));
+    EMB_CHECK(e.c->sel_hits == hits + 2);
+    /* nine texts in turn: each replaces the oldest kept one, so the first is parsed again */
+    EMB_CHECK(js_true(&e, "for (var i = 0; i < 9; i++) root.querySelectorAll('.k' + i); true"));
+    hits = e.c->sel_hits;
+    EMB_CHECK(js_true(&e, "root.querySelectorAll('.k0').length === 0"));
+    EMB_CHECK(e.c->sel_hits == hits);
+    EMB_CHECK(js_true(&e, "root.querySelectorAll('.k8').length === 0"));
+    EMB_CHECK(e.c->sel_hits == hits + 1);
+    env_done(&e);
+}
+
+/* The scratch memory of the calls keeps its first block; the parsed style attribute is kept in two blocks that take turns.
+ * A run of style writes on elements in turn must read back what a fresh parse of each attribute gives. */
+/* querySelectorAll keeps its last result for lists of type, id, class and attribute selectors joined by descendant and
+ * child combinators, until a change could alter it (query_kept counts the queries it answers). Between random changes of
+ * the tree and the attributes (ids, classes, the attributes the lists read and others; moves, removals, innerHTML,
+ * replaceChildren, moves of the query root itself under ancestors the lists name, elements changed out of the document
+ * and then inserted), the results of the queries from an element and from the document must be those of a walk that
+ * tests each element with matches(). Short results (64 elements at most) and long ones are checked differently on a
+ * removal: 'div' gives long ones. The queries of a list from one root follow each other across the changes, so the
+ * first query after a change is answered from the result kept before it unless the change dropped it. */
+EMB_TEST(bind_query_results_kept_until_a_change)
+{
+    env e;
+    env_init(&e, false);
+    EMB_CHECK(js_true(&e,
+                      "var seed = 7; function rnd(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; }"
+                      "var top1 = document.createElement('section'), top2 = document.createElement('div');"
+                      "document.body.append(top1, top2);"
+                      "var root = document.createElement('div'); top1.append(root);"
+                      "function fill(el, n) { for (var i = 0; i < n; i++) { var d = document.createElement(rnd(3) ? 'div' : 'span');"
+                      "  if (rnd(3) == 0) d.className = rnd(2) ? 'ov x' : 'x'; if (rnd(5) == 0) d.setAttribute('data-view', 'v');"
+                      "  if (rnd(9) == 0) d.id = 'a'; d.append(document.createTextNode('t'));"
+                      "  var kids = el.children; (kids.length && rnd(2) ? kids[rnd(kids.length)] : el).append(d); } }"
+                      "fill(root, 150);"
+                      "var sels = ['[data-view]', '#a .ov', 'section div > span.x', 'span, [data-View=v]', 'div'];"
+                      "function walk(top, sel) { var out = []; (function rec(n) { for (var k = n.firstChild; k; k = k.nextSibling) {"
+                      "  if (k.nodeType === 1) { if (k.matches(sel)) out.push(k); rec(k); } } })(top); return out; }"
+                      "function same(a, b) { if (a.length !== b.length) return false; for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false; return true; }"
+                      "function check(t) { var bad = 0; for (var s of sels) {"
+                      "  var q = [...t.querySelectorAll(s)], f = t.querySelector(s), w = walk(t, s); if (!same(q, w)) bad++;"
+                      "  if (f !== (w[0] || null)) bad++; if (!same([...t.querySelectorAll(s)], w)) bad++; } return bad; }"
+                      "function any() { var all = root.getElementsByTagName('*'); return all.length ? all[rnd(all.length)] : root; }"
+                      "var bad = check(root) + check(document);"
+                      "for (var r = 0; r < 300; r++) { var el = any(); switch (rnd(14)) {"
+                      "  case 0: el.setAttribute('data-view', 'w'); break;"
+                      "  case 1: el.removeAttribute('data-view'); break;"
+                      "  case 2: el.id = rnd(2) ? 'a' : 'b'; break;"
+                      "  case 3: el.className = ['', 'ov', 'x', 'ov x'][rnd(4)]; break;"
+                      "  case 4: el.classList.toggle('ov'); break;"
+                      "  case 5: el.title = 't' + r; break;"
+                      "  case 6: var o = any(); if (!o.contains(el) && !el.contains(o)) o.append(el); break;"
+                      "  case 7: if (el !== root) el.remove(); break;"
+                      "  case 8: el.innerHTML = rnd(2) ? '<span class=x data-view=1><i id=a></i></span>' : 'text'; break;"
+                      "  case 9: el.replaceChildren(document.createElement('span')); break;"
+                      "  case 10: (rnd(2) ? top1 : top2).append(root); break;"
+                      "  case 11: var d = document.createElement('div'); d.innerHTML = '<p class=ov></p>'; d.firstChild.setAttribute('data-view', '');"
+                      "    d.className = 'ov'; el.append(d); d.id = 'a'; break;"
+                      "  case 12: el.setAttribute('DATA-VIEW', 'v'); break;"
+                      "  case 13: if (root.childElementCount < 8) fill(root, 60); break; }"
+                      "  bad += check(r < 150 ? root : document); }"
+                      "bad === 0"));
+    /* most queries of the loop were answered from a kept result, across the changes before them */
+    EMB_CHECK(e.c->query_kept > 900);
+    /* the same queries with no change between them: each answered from what the first kept */
+    EMB_CHECK(js_true(&e, "root.querySelectorAll('[data-view]').length >= 0"));
+    uint32_t kept = e.c->query_kept;
+    EMB_CHECK(js_true(&e, "var a = root.querySelectorAll('[data-view]'), b = root.querySelectorAll('[data-view]');"
+                          "a !== b && a.length === b.length && root.querySelector('[data-view]') === (a[0] || null)"));
+    EMB_CHECK_EQ_INT((int)(e.c->query_kept - kept), 3);
+    /* a change of an attribute the list does not read, and a change out of the document, keep the result; a change of
+     * one it reads drops it */
+    kept = e.c->query_kept;
+    EMB_CHECK(js_true(&e, "root.title = 'z'; document.createElement('p').setAttribute('data-view', '1');"
+                          "root.querySelectorAll('[data-view]').length >= 0"));
+    EMB_CHECK_EQ_INT((int)(e.c->query_kept - kept), 1);
+    EMB_CHECK(js_true(&e, "top2.setAttribute('data-view', '1'); root.querySelectorAll('[data-view]').length >= 0"));
+    EMB_CHECK_EQ_INT((int)(e.c->query_kept - kept), 1);
+    /* lists with other selectors are walked each time */
+    kept = e.c->query_kept;
+    EMB_CHECK(js_true(&e, "root.querySelectorAll('div:first-child'); root.querySelectorAll('div:first-child');"
+                          "root.querySelectorAll('div + span'); root.querySelectorAll('div + span'); true"));
+    EMB_CHECK(e.c->query_kept == kept);
+    env_done(&e);
+}
+
+/* The work of a resize callback under a collection before every allocation: wrappers dropped and made again (their
+ * records are reused), kept query results, the markup cache, dataset stores, rest arguments, destructuring and the
+ * global's getters. The results equal those of the same script without the stress. */
+static const char stress_src[] =
+    "var host = document.body.appendChild(document.createElement('section')); var out = [];"
+    "function cells(...xs) { return xs.map(function (x) { var d = document.createElement('div'); d.className = 'c ' + x;"
+    "  d.dataset.k = x; d.innerHTML = '<span class=\"v\">' + x + '</span><b></b>'; return d; }); }"
+    "for (var i = 0; i < 6; i++) { host.replaceChildren(...cells('a' + i, 'b' + i, 'c' + i));"
+    "  var [first, second] = host.querySelectorAll('div.c'); var all = document.querySelectorAll('section .v');"
+    "  var again = document.querySelectorAll('section .v');"
+    "  var e = Object.entries({w: first.dataset.k, n: all.length, s: second.firstChild.textContent}).flat();"
+    "  first.classList.toggle('on'); out.push(e.join(':'), all[2].textContent, again.length === all.length,"
+    "    document.querySelector('.on > .v').textContent, window.document === document); }"
+    "out.join('|')";
+
+static void stress_run(uint32_t every, char *res, size_t cap)
+{
+    env e;
+    env_init(&e, false);
+    embi_js_gc_set_stress(e.rt, every);
+    embi_js_value v = embi_js_eval(embi_bind_realm(e.c), stress_src, sizeof stress_src - 1, "s.js", 0);
+    embi_js_gc_set_stress(e.rt, 0);
+    res[0] = '\0';
+    if (v == EMBI_JS_EXCEPTION || !embi_js_is_string(v)) {
+        embi_js_exception_clear(e.rt);
+        SDL_strlcpy(res, "threw", cap);
+    } else {
+        embi_sb sb = {0};
+        embi_js_str_append_utf8(embi_js_as_string(v), &sb);
+        SDL_strlcpy(res, embi_sb_cstr(&sb), cap);
+        embi_sb_free(&sb);
+    }
+    env_done(&e);
+}
+
+/* A kept root taken out of the document stops answering from what it kept: changes under it are no longer seen by the
+ * cache. Both for a short result (here an empty one) and a long one (more than 64 elements). */
+EMB_TEST(bind_query_results_of_a_removed_root)
+{
+    env e;
+    env_init(&e, false);
+    EMB_CHECK(js_true(&e, "var a = document.body.appendChild(document.createElement('div'));"
+                          "var n0 = a.querySelectorAll('span').length; a.remove(); a.append(document.createElement('span'));"
+                          "n0 === 0 && a.querySelectorAll('span').length === 1 && a.querySelector('span') === a.firstChild"));
+    EMB_CHECK(js_true(&e, "var b = document.body.appendChild(document.createElement('div'));"
+                          "for (var i = 0; i < 80; i++) b.append(document.createElement('p'));"
+                          "var n1 = b.querySelectorAll('p').length; b.remove(); b.firstChild.remove();"
+                          "n1 === 80 && b.querySelectorAll('p').length === 79"));
+    EMB_CHECK(js_true(&e, "document.body.append(a, b); a.firstChild.remove(); b.lastChild.remove();"
+                          "a.querySelectorAll('span').length === 0 && b.querySelectorAll('p').length === 78"));
+    env_done(&e);
+}
+
+/* The cases the random changes above reach seldom: an element that comes in with class names not yet split (and one
+ * whose class only starts like the name, which keeps the result), a query from a root out of the document (not kept),
+ * and a camel-case attribute of an SVG element. */
+EMB_TEST(bind_query_results_kept_edge_cases)
+{
+    env e;
+    env_init(&e, false);
+    EMB_CHECK(js_true(&e, "var h = document.body.appendChild(document.createElement('div'));"
+                          "var n0 = h.querySelectorAll('.ov').length; var p = document.createElement('p'); p.className = 'a ov';"
+                          "h.append(p); n0 === 0 && h.querySelectorAll('.ov').length === 1"));
+    uint32_t kept = e.c->query_kept;
+    EMB_CHECK(js_true(&e, "var q = document.createElement('p'); q.className = 'ovx'; h.append(q);"
+                          "h.querySelectorAll('.ov').length === 1"));
+    EMB_CHECK_EQ_INT((int)(e.c->query_kept - kept), 1);
+    kept = e.c->query_kept;
+    EMB_CHECK(js_true(&e, "var g = document.createElement('div'); var m0 = g.querySelectorAll('b').length;"
+                          "g.append(document.createElement('b')); m0 === 0 && g.querySelectorAll('b').length === 1"));
+    EMB_CHECK(e.c->query_kept == kept);
+    EMB_CHECK(js_true(&e, "var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); document.body.append(svg);"
+                          "var v0 = document.querySelectorAll('[viewBox]').length; svg.setAttribute('viewBox', '0 0 1 1');"
+                          "v0 === 0 && document.querySelectorAll('[viewBox]').length === 1"));
+    env_done(&e);
+}
+
+/* Clones made by copying the attribute block: the id is known to selectors and to the id map; and the important flag
+ * is written into the style attribute. More observers of one node than the matcher keeps on the stack. */
+EMB_TEST(bind_clones_style_text_and_many_observers)
+{
+    env e;
+    env_init(&e, false);
+    EMB_CHECK(js_true(&e, "var a = document.createElement('div'); a.id = 'q'; a.className = 'k'; a.title = '中';"
+                          "var c = a.cloneNode(); document.body.append(c);"
+                          "c.matches('#q.k') && document.getElementById('q') === c && document.querySelector('#q') === c && c.title === '中'"));
+    EMB_CHECK(js_true(&e, "var s = document.createElement('i'); s.style.setProperty('color', 'red', 'important'); s.style.width = '1px';"
+                          "s.getAttribute('style') === 'color: red !important; width: 1px;'"));
+    EMB_CHECK(js_true(&e, "var t = document.createElement('b'), obs = [];"
+                          "for (var i = 0; i < 24; i++) { var m = new MutationObserver(function () {}); m.observe(t, {attributes: true}); obs.push(m); }"
+                          "t.setAttribute('x', '1'); obs.every(function (m) { var r = m.takeRecords(); return r.length === 1 && r[0].target === t; })"));
+    env_done(&e);
+}
+
+EMB_TEST(bind_page_work_under_gc_stress)
+{
+    static char plain[2048], stressed[2048];
+    stress_run(0, plain, sizeof plain);
+    stress_run(1, stressed, sizeof stressed);
+    EMB_CHECK_EQ_STR(plain, "w:a0:n:3:s:b0|c0|true|a0|true|w:a1:n:3:s:b1|c1|true|a1|true|w:a2:n:3:s:b2|c2|true|a2|true|"
+                            "w:a3:n:3:s:b3|c3|true|a3|true|w:a4:n:3:s:b4|c4|true|a4|true|w:a5:n:3:s:b5|c5|true|a5|true");
+    EMB_CHECK_EQ_STR(stressed, plain);
+}
+
+EMB_TEST(bind_style_writes_and_scratch_memory)
+{
+    env e;
+    env_init(&e, false);
+    void *first = e.c->arena.first;
+    EMB_REQUIRE(first != nullptr);
+    EMB_CHECK(js_true(&e,
+                      "var els = []; for (var i = 0; i < 3; i++) els.push(document.createElement('div'));"
+                      "var props = ['top', 'left', 'marginLeft', 'width', 'color'];"
+                      "var vals = ['1px', '20px', '0', '3em', 'red', '', 'calc(1px + 2%)', 'inherit'];"
+                      "var bad = 0;"
+                      "for (var r = 0; r < 60; r++) { var el = els[r % 3]; var p = props[(r * 7) % 5]; var v = vals[(r * 5) % 8];"
+                      "  el.style[p] = v; if (r % 9 == 0) el.style.setProperty('padding', '2px', 'important');"
+                      "  for (var k = 0; k < 3; k++) { var t = els[k].getAttribute('style'); var f = document.createElement('div');"
+                      "    if (t !== null) f.setAttribute('style', t);"
+                      "    if (els[k].style.cssText !== f.style.cssText) bad++;"
+                      "    for (var q of props) if (els[k].style[q] !== f.style[q]) bad++; } }"
+                      "els[0].style.top = '5px'; els[0].style.top = ''; bad === 0 && els[0].style.top === ''"));
+    EMB_CHECK(e.c->arena.first == first);
     env_done(&e);
 }
 

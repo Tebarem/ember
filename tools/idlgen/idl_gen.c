@@ -1970,6 +1970,10 @@ static void emit_class(sink *o, const idl_iface *ifc)
     const idl_member *idx = indexed_getter(ifc);
     bool named = idl_has_ext(&ifc->ext, "CustomNamed");
     sp(o, "const embi_js_class embi_gen_class_%s = {\n    .name = \"%s\",\n", ifc->name, ifc->name);
+    if (!named && !idx) {
+        /* No property hooks (the Window class): inline caches may hold its named keys, as for embi_gen_class_plain. */
+        sp(o, "    .flags = EMBI_JS_CLASS_IC,\n");
+    }
     if (named) {
         sp(o, "    .get_own = embi_impl_%s_named_get_own,\n    .define_own = embi_impl_%s_named_define_own,\n    .delete = embi_impl_%s_named_delete,\n    .own_keys = embi_impl_%s_named_own_keys,\n",
                 ifc->name, ifc->name, ifc->name, ifc->name);
@@ -2545,7 +2549,10 @@ int idl_gen_shared(idl_db *db, FILE *out_types_h, FILE *out_ifaces_c)
     fprintf(out_ifaces_c, "/* The interfaces of a build option ([Feature=Canvas], [Feature=SVG]) are nullptr when it is off (SZ3b). */\n"
                           "#if EMBER_CANVAS\n#define EMBI_F_CANVAS(x) x\n#else\n#define EMBI_F_CANVAS(x) nullptr\n#endif\n"
                           "#if EMBER_SVG\n#define EMBI_F_SVG(x) x\n#else\n#define EMBI_F_SVG(x) nullptr\n#endif\n\n");
-    fprintf(out_ifaces_c, "/* The class of the interfaces without property hooks. */\nconst embi_js_class embi_gen_class_plain = {\n    .name = \"BindObject\",    .trace = embi_bind_trace,\n    .finalize = embi_bind_finalize,\n};\n");
+    /* Without property hooks a wrapper keeps its properties in ordinary storage, so the inline caches may hold their named
+     * keys (EMBI_JS_CLASS_IC): a property read or write on a DOM object hits the site cache like one on any other object
+     * instead of walking the prototype chain. */
+    fprintf(out_ifaces_c, "/* The class of the interfaces without property hooks. */\nconst embi_js_class embi_gen_class_plain = {\n    .name = \"BindObject\",\n    .flags = EMBI_JS_CLASS_IC,\n    .trace = embi_bind_trace,\n    .finalize = embi_bind_finalize,\n};\n");
     fprintf(out_ifaces_c, "\nconst embi_js_class *const embi_bind_classes[EMBI_IF_COUNT] = {\n");
     for (int i = 0; i < nids; i++) {
         if (feature_macro(&ids[i]->ext) && own_class(ids[i])) {

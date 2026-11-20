@@ -406,12 +406,25 @@ static void close_frame(embi_arena *a, cv_vec *scratch, frame_vec *stack, uint32
 
 embi_css_slice embi_css_parse_cvs(embi_arena *a, embi_str text)
 {
-    /* The token vector is dead once the tree exists, so it stays on the heap. Only the tree and
-     * the token strings it refers to go into the arena. */
+    /* The token vector is dead once the tree exists, so it stays on the heap (or on the stack, for a short text).
+     * Only the tree and the token strings it refers to go into the arena. */
+    enum { LOCAL = 32 };
+    embi_css_token tbuf[LOCAL];
     embi_css_token_vec toks;
-    embi_css_tokenize_vec(a, text, &toks);
+    bool toks_heap = embi_css_tokenize_buf(a, text, &toks, tbuf, LOCAL);
     cv_vec scratch = {0};
     frame_vec stack = {0};
+    /* Each token adds at most one node to the scratch vector and opens at most one frame, so a short token list
+     * never outgrows these. */
+    embi_css_cv sbuf[LOCAL];
+    cv_frame fbuf[LOCAL];
+    bool local = toks.len <= LOCAL;
+    if (local) {
+        scratch.data = sbuf;
+        scratch.cap = LOCAL;
+        stack.data = fbuf;
+        stack.cap = LOCAL;
+    }
     uint32_t last_end_off = 0;
     if (toks.len >= 1024) {
         embi_vec_reserve(&scratch, toks.len / 2 + 16); /* the top level and the open blocks: well under the tokens */
@@ -460,9 +473,13 @@ embi_css_slice embi_css_parse_cvs(embi_arena *a, embi_str text)
     embi_css_slice r;
     r.n = scratch.len;
     r.p = embi_css_arena_copy(a, scratch.data, scratch.len, sizeof(embi_css_cv));
-    embi_vec_free(&scratch);
-    embi_vec_free(&stack);
-    embi_vec_free(&toks);
+    if (!local) {
+        embi_vec_free(&scratch);
+        embi_vec_free(&stack);
+    }
+    if (toks_heap) {
+        embi_vec_free(&toks);
+    }
     return r;
 }
 

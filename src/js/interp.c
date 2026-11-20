@@ -562,15 +562,17 @@ static bool global_fill(embi_js_runtime *rt, embi_js_cell *owner, embi_js_ic *ic
     }
     uint32_t slot;
     uint8_t attrs;
-    if (!embi_js_obj_ic_own(g, ic->key, &slot, &attrs) || (attrs & EMBI_JS_ATTR_ACCESSOR)) {
+    if (!embi_js_obj_ic_own(g, ic->key, &slot, &attrs)) {
         return false;
     }
-    bool writable = (attrs & EMBI_JS_ATTR_WRITABLE) != 0;
+    /* An accessor is read through its getter, looked up in the slot at each read; a write takes the general route. */
+    bool accessor = (attrs & EMBI_JS_ATTR_ACCESSOR) != 0;
+    bool writable = !accessor && (attrs & EMBI_JS_ATTR_WRITABLE) != 0;
     if (write && !writable) {
         return false;
     }
     ic->isglob = 1;
-    ic->gkind = EMBI_JS_IC_G_OBJ;
+    ic->gkind = accessor ? EMBI_JS_IC_G_GET : EMBI_JS_IC_G_OBJ;
     ic->gwritable = writable;
     ic->gshape = g->shape;
     ic->gslot = slot;
@@ -590,7 +592,12 @@ static embi_js_value global_get_ic(embi_js_runtime *rt, embi_js_cell *owner, emb
                 return ic->gbox->value;
             }
         } else if (ic->gshape == r->global->shape) {
-            return *embi_js_obj_ic_value(r->global, ic->gslot);
+            embi_js_value v = *embi_js_obj_ic_value(r->global, ic->gslot);
+            if (ic->gkind == EMBI_JS_IC_G_OBJ) {
+                return v;
+            }
+            const embi_js_accessor *a = (const embi_js_accessor *)embi_js_as_cell(v);
+            return embi_js_ic_call_getter(rt, a->getter, embi_js_from_object(r->global), ic->key);
         }
     }
     if (embi_js_ic_may_fill(ic) && !global_fill(rt, owner, ic, false)) {
@@ -1350,6 +1357,15 @@ embi_js_string *embi_js_unit_string(embi_js_runtime *rt, uint16_t u)
 /* GetIterator(v, sync). With fast set, the fast records above are used when they apply. */
 static embi_js_value iter_init(embi_js_runtime *rt, embi_js_value v, bool fast)
 {
+    if (fast && embi_js_is_object(v) && (rt->protect & EMBI_JS_PROTECT_ARRAY_ITERATOR)) {
+        /* An Array with no own property but length, on the intrinsic Array.prototype: the lookup of @@iterator
+         * finds the intact intrinsic there, so the method is %Array.prototype.values% and its next is intact. */
+        embi_js_object *o = embi_js_as_object(v);
+        if (o->klass == &embi_js_class_array && o->shape->count == 1u && !embi_js_obj_dict(o) &&
+            o->shape->proto == rt->protos[EMBI_JS_PROTO_ARRAY] && embi_js_vm_ensure(rt)->realm) {
+            return ir_new(rt, v, embi_js_from_int32(0), IR_ARRAY);
+        }
+    }
     embi_js_value method = embi_js_get_method(rt, v, embi_js_wk_sym(rt, EMBI_JS_WK_ITERATOR));
     if (method == EXC) {
         return EXC;
@@ -1553,6 +1569,9 @@ static embi_js_value iter_rest(embi_js_runtime *rt, embi_js_varray *r)
  * is now generic, and -1 with the error pending. */
 static int ir_fast_real(embi_js_runtime *rt, embi_js_varray *r)
 {
+    if (rt->protect & EMBI_JS_PROTECT_ITER_RETURN) {
+        return 0; /* no return anywhere on the chain */
+    }
     int32_t flags = ir_flags(r);
     bool arr = (flags & IR_ARRAY) != 0;
     embi_js_value proto =
@@ -2930,9 +2949,13 @@ static bool push_frame(embi_js_runtime *rt, embi_js_object *callee, embi_js_code
         uint32_t k = code->rest_slot;
         embi_js_object *ra = embi_js_array_create_default(rt, 0);
         bool ok = ra != nullptr;
+        if (ok && argc > (int)k) {
+            embi_js_array_reserve(rt, ra, (uint32_t)(argc - (int)k));
+        }
         for (int i = (int)k; ok && i < argc; i++) {
-            ok = embi_js_create_data_property(rt, ra, embi_js_key_from_index((uint32_t)(i - (int)k)),
-                                              argv[i]) != EMBI_JS_THREW;
+            uint32_t j = (uint32_t)(i - (int)k);
+            ok = embi_js_obj_create_index_fast(rt, ra, j, argv[i]) ||
+                 embi_js_create_data_property(rt, ra, embi_js_key_from_index(j), argv[i]) != EMBI_JS_THREW;
         }
         if (!ok) {
             pop_frame(vm);
@@ -7004,6 +7027,18 @@ embi_js_realm *embi_js_realm_new_ex(embi_js_runtime *rt, const embi_js_class *gl
     r->eval_fn = embi_js_native_function_new(r, "eval", 1, js_eval_native, 0);
     embi_js_define_raw(rt, r->global, embi_js_key_c(rt, "eval"), embi_js_from_object(r->eval_fn),
                        EMBI_JS_ATTR_WRITABLE | EMBI_JS_ATTR_CONFIGURABLE);
+    /* The chain of the array and string iterators: a store of `return` on one of them, or a change of its prototype,
+     * clears ITER_RETURN (object.c). Watched from here on, after the setup. */
+    static const uint8_t iter_chain[] = {EMBI_JS_PROTO_ARRAY_ITERATOR, EMBI_JS_PROTO_STRING_ITERATOR,
+                                         EMBI_JS_PROTO_ITERATOR, EMBI_JS_PROTO_OBJECT};
+    for (size_t i = 0; i < sizeof iter_chain; i++) {
+        embi_js_object *o = embi_js_as_object(rt->protos[iter_chain[i]]);
+        o->hdr.flags |= EMBI_JS_OBJ_WATCHED;
+        embi_js_pdesc d;
+        if (embi_js_obj_get_own_property(rt, o, iter_keys(rt)->k_return, &d) != EMBI_JS_NO) {
+            rt->protect &= ~EMBI_JS_PROTECT_ITER_RETURN;
+        }
+    }
     embi_js_leave(rt);
     return r;
 }

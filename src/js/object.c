@@ -412,7 +412,8 @@ static void protect_index_store(embi_js_runtime *rt, const embi_js_object *o)
 }
 
 /* A store or delete of a named key on a watched intrinsic (Array.prototype, %Array%,
- * %ArrayIteratorPrototype%) clears the protector that depends on that key. */
+ * %ArrayIteratorPrototype%, and for `return` the other objects of the iterators' chain) clears the protector that
+ * depends on that key. */
 static void protect_named_store(embi_js_runtime *rt, const embi_js_object *o, embi_js_key k)
 {
     if (!(o->hdr.flags & EMBI_JS_OBJ_WATCHED)) {
@@ -424,6 +425,9 @@ static void protect_named_store(embi_js_runtime *rt, const embi_js_object *o, em
     }
     if (k == embi_js_wk_sym(rt, EMBI_JS_WK_ITERATOR) || k == embi_js_key_c(rt, "next")) {
         rt->protect &= ~EMBI_JS_PROTECT_ARRAY_ITERATOR;
+    }
+    if (k == embi_js_key_c(rt, "return")) {
+        rt->protect &= ~EMBI_JS_PROTECT_ITER_RETURN;
     }
 }
 
@@ -1221,8 +1225,8 @@ int embi_js_obj_set_prototype_of(embi_js_runtime *rt, embi_js_object *o, embi_js
         }
     }
     if (o->hdr.flags & EMBI_JS_OBJ_WATCHED) {
-        /* The intrinsic Array.prototype chain changes. */
-        rt->protect &= ~EMBI_JS_PROTECT_NO_PROTO_ELEMENTS;
+        /* The intrinsic Array.prototype chain, or the iterators' chain, changes. */
+        rt->protect &= ~(EMBI_JS_PROTECT_NO_PROTO_ELEMENTS | EMBI_JS_PROTECT_ITER_RETURN);
     }
     if (embi_js_obj_dict(o)) {
         /* A dictionary shape belongs to this object alone, so its prototype changes in place. */
@@ -1521,6 +1525,33 @@ bool embi_js_array_length_fast(embi_js_runtime *rt, embi_js_object *o, uint32_t 
     }
     *out = array_length_u32(rt, o);
     return true;
+}
+
+int embi_js_obj_plain_enum_props(const embi_js_object *o, embi_js_key *keys, embi_js_value *vals)
+{
+    const embi_js_class *k = o->klass;
+    if (k->get_own || k->own_keys || k->get || o->elements_len || o->rare ||
+        (o->hdr.flags & EMBI_JS_OBJ_LAZY_PROTO)) {
+        return -1;
+    }
+    const embi_js_shape *nodes[EMBI_JS_SHAPE_MAX_CHAIN];
+    uint32_t n = 0;
+    for (const embi_js_shape *s = o->shape; s->count > 0; s = s->parent) {
+        if (s->attrs & ATTR_A) {
+            return -1; /* a getter may run code */
+        }
+        nodes[n++] = s;
+    }
+    int m = 0;
+    for (uint32_t i = n; i-- > 0;) {
+        const embi_js_shape *s = nodes[i];
+        if ((s->attrs & ATTR_E) && !embi_js_is_symbol(s->key)) {
+            keys[m] = s->key;
+            vals[m] = *slot_at((embi_js_object *)o, s->count - 1u);
+            m++;
+        }
+    }
+    return m;
 }
 
 bool embi_js_obj_index_get_fast(embi_js_runtime *rt, const embi_js_object *o, uint32_t i,

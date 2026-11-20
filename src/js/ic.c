@@ -91,7 +91,7 @@ void embi_js_ic_trace(embi_js_ic *ics, uint32_t n, embi_js_tracer *t)
         }
         if (ic->gkind == EMBI_JS_IC_G_LEX) {
             embi_js_mark_cell(t, &ic->gbox->hdr);
-        } else if (ic->gkind == EMBI_JS_IC_G_OBJ) {
+        } else if (ic->gkind == EMBI_JS_IC_G_OBJ || ic->gkind == EMBI_JS_IC_G_GET) {
             embi_js_mark_cell(t, &ic->gshape->hdr);
         }
         for (uint32_t j = 0; j < ic->nentries; j++) {
@@ -205,6 +205,27 @@ static bool add_chain_ok(const embi_js_ic_chain *ch, embi_js_object *o)
         }
     }
     return !embi_js_is_object(o->shape->proto);
+}
+
+/* The holder of a SETTER entry for a store into o, or nullptr when the live objects no longer match: o and
+ * each prototype down to the holder have the recorded shape and an ordinary [[GetOwnProperty]] and [[Set]],
+ * so OrdinarySet finds no own property on the way and reaches the holder's accessor. */
+static embi_js_object *setter_holder(const embi_js_ic_entry *e, const embi_js_ic_chain *ch, embi_js_object *o)
+{
+    if (o->shape != e->shape || !class_get_ok(o) || o->klass->set) {
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < e->depth; i++) {
+        embi_js_value p = o->shape->proto;
+        if (!embi_js_is_object(p)) {
+            return nullptr;
+        }
+        o = embi_js_as_object(p);
+        if (o->shape != ch->s[i] || !class_get_ok(o) || o->klass->set) {
+            return nullptr;
+        }
+    }
+    return o;
 }
 
 /* Builds a side record (owned by the entry it is stored in) with the given shapes and next. */
@@ -564,10 +585,18 @@ static bool fill_put(embi_js_runtime *rt, embi_js_cell *owner, embi_js_ic *ic, e
         }
         uint32_t s2;
         uint8_t a2;
-        if (embi_js_obj_ic_own(cur, ic->key, &s2, &a2)) {
-            return false;
-        }
         sh[n++] = cur->shape;
+        if (embi_js_obj_ic_own(cur, ic->key, &s2, &a2)) {
+            /* An accessor on the chain takes the store through its setter (a data property there decides
+             * whether the add may happen, which the generic path answers). */
+            if (!(a2 & ATTR_A) || (a2 & EMBI_JS_ATTR_LAZY) || (o->hdr.flags & EMBI_JS_OBJ_WATCHED) ||
+                !class_get_ok(o)) {
+                return false;
+            }
+            embi_js_ic_entry se = {o->shape, s2, EMBI_JS_IC_SETTER, (uint8_t)n};
+            ic_insert(rt, owner, ic, se, chain_new(rt, owner, n, sh, nullptr));
+            return true;
+        }
     }
     embi_js_shape *next = embi_js_shape_add(rt, o->shape, ic->key, EMBI_JS_ATTR_DEFAULT);
     embi_js_ic_entry ne = {o->shape, 0, EMBI_JS_IC_ADD, (uint8_t)n};
@@ -615,6 +644,12 @@ static embi_js_value call_getter(embi_js_runtime *rt, embi_js_value getter, embi
         return restricted;
     }
     return embi_js_call(rt, getter, receiver, 0, nullptr);
+}
+
+embi_js_value embi_js_ic_call_getter(embi_js_runtime *rt, embi_js_value getter, embi_js_value receiver,
+                                     embi_js_key key)
+{
+    return call_getter(rt, getter, receiver, key);
 }
 
 /* A hit on a read entry of the site: the value, or the getter's result. Returns false on a miss. */
@@ -743,6 +778,22 @@ int embi_js_ic_put(embi_js_runtime *rt, embi_js_cell *owner, embi_js_ic *ic, emb
                 }
                 embi_js_obj_ic_add(rt, o, ch->next, v);
                 return EMBI_JS_YES;
+            }
+            if (e->kind == EMBI_JS_IC_SETTER) {
+                embi_js_object *h = setter_holder(e, *chain_at(ic, i), o);
+                if (!h) {
+                    continue;
+                }
+                const embi_js_accessor *a = (const embi_js_accessor *)embi_js_as_cell(*embi_js_obj_ic_value(h, e->slot));
+                if (a->setter == UNDEF) {
+                    if (strict) {
+                        (void)embi_js_throw_type_error(rt, "Cannot assign to read only property");
+                        return EMBI_JS_THREW;
+                    }
+                    return EMBI_JS_NO;
+                }
+                embi_js_value res = embi_js_call(rt, a->setter, embi_js_from_object(o), 1, &v);
+                return embi_js_is_exception(res) ? EMBI_JS_THREW : EMBI_JS_YES;
             }
         }
     }

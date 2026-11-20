@@ -50,6 +50,7 @@ embi_node * embi_impl_DOMParser_parseFromString(embi_bind_ctx *c, embi_bind_obj 
 int embi_impl_DOMStringMap_named_get_own(embi_js_runtime *rt, embi_js_object *o, embi_js_key k, embi_js_pdesc *out);
 int embi_impl_DOMStringMap_named_define_own(embi_js_runtime *rt, embi_js_object *o, embi_js_key k, const embi_js_pdesc *d);
 int embi_impl_DOMStringMap_named_delete(embi_js_runtime *rt, embi_js_object *o, embi_js_key k);
+int embi_impl_DOMStringMap_named_set(embi_js_runtime *rt, embi_js_object *o, embi_js_key k, embi_js_value v, embi_js_value receiver);
 int embi_impl_DOMStringMap_named_own_keys(embi_js_runtime *rt, embi_js_object *o, embi_js_key_vec *out);
 
 /* DOMTokenList */

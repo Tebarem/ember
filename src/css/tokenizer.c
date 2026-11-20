@@ -748,7 +748,9 @@ static void tokenize(css_tk *t)
     }
 }
 
-void embi_css_tokenize_vec(embi_arena *a, embi_str text, embi_css_token_vec *out)
+/* embi_css_tokenize_vec, or into buf (room for cap tokens) when the preprocessed text is shorter than cap bytes: a
+ * token takes at least one byte, so the vector never grows out of buf. Returns true when out is a heap vector. */
+static bool tokenize_into(embi_arena *a, embi_str text, embi_css_token_vec *out, embi_css_token *buf, uint32_t cap)
 {
     memset(out, 0, sizeof *out);
     /* The common case: ASCII with no CR, FF or NUL changes nothing. */
@@ -763,23 +765,28 @@ void embi_css_tokenize_vec(embi_arena *a, embi_str text, embi_css_token_vec *out
     size_t n = plain ? text.len : preprocess(text, nullptr);
     if (n >= UINT32_MAX) {
         embi_log_error("css: input of %llu bytes after preprocessing is too large", (unsigned long long)n);
-        return;
+        return true; /* the empty heap vector */
     }
-    char *buf = embi_arena_alloc(a, n + 1, 1);
+    char *src = embi_arena_alloc(a, n + 1, 1);
     if (plain) {
         if (n != 0) {
-            memcpy(buf, text.ptr, n);
+            memcpy(src, text.ptr, n);
         }
     } else {
-        preprocess(text, buf);
+        preprocess(text, src);
     }
-    buf[n] = '\0';
+    src[n] = '\0';
 
     css_tk t;
     memset(&t, 0, sizeof t);
-    t.s = buf;
+    t.s = src;
     t.n = (uint32_t)n;
     t.a = a;
+    bool heap = !(buf != nullptr && n < cap);
+    if (!heap) {
+        t.out.data = buf;
+        t.out.cap = cap;
+    }
     /* About one token per 3 bytes in real style sheets: reserving avoids the regrowth copies (untouched pages stay
      * uncommitted). */
     if (n >= 4096) {
@@ -789,6 +796,17 @@ void embi_css_tokenize_vec(embi_arena *a, embi_str text, embi_css_token_vec *out
 
     embi_sb_free(&t.sb);
     *out = t.out;
+    return heap;
+}
+
+void embi_css_tokenize_vec(embi_arena *a, embi_str text, embi_css_token_vec *out)
+{
+    (void)tokenize_into(a, text, out, nullptr, 0);
+}
+
+bool embi_css_tokenize_buf(embi_arena *a, embi_str text, embi_css_token_vec *out, embi_css_token *buf, uint32_t cap)
+{
+    return tokenize_into(a, text, out, buf, cap);
 }
 
 embi_css_tokens embi_css_tokenize(embi_arena *a, embi_str text)

@@ -255,6 +255,14 @@ struct embi_bind_ctx {
     embi_arena arena;        /* scratch memory of the current scopes */
     embi_bind_obj **wrapped; /* records of node wrappers (not strong references) */
     uint32_t nwrapped, cap_wrapped;
+    embi_bind_obj *bo_spare; /* records of node wrappers that died, for the next ones (linked through owner) */
+    uint32_t nbo_spare;
+    /* The wrappers of detached nodes with the root of their tree, listed by each collection's root pass and kept
+     * between collections for reuse (bind.c tree_mark); group_sorts counts the sorts, one per collection that has them. */
+    struct embi_bind_group_ent *groups;
+    uint32_t ngroups, cap_groups;
+    bool groups_sorted;
+    uint32_t group_sorts;
     uint32_t epoch;          /* GC epoch, bumped by every root pass */
     embi_js_value win_event; /* window.event: the event whose listener runs (kept alive by the dispatch) */
     bool has_win_event;
@@ -277,6 +285,10 @@ struct embi_bind_ctx {
     void *frag_cache;        /* the fragments of the markup innerHTML was set to lately (impl_element.c), nullptr: none */
     uint32_t frag_hits, frag_misses; /* innerHTML settings that cloned a kept fragment, and those that parsed one it may keep */
     uint32_t query_scoped;   /* querySelector(All) calls that looked at the subtree of an element with a unique id only */
+    void *sel_cache;         /* the selector lists parsed lately (impl_element.c), nullptr: none */
+    uint32_t sel_hits;       /* selector texts found there */
+    uint32_t query_kept;     /* querySelector(All) calls answered from a kept result (impl_element.c) */
+    uint32_t dataset_sets;   /* assignments to a DOMStringMap that went straight to its named setter (impl_coll.c) */
     uint32_t group_depth;    /* console.group nesting */
     embi_node *active;       /* document.activeElement (focus()), cleared when it leaves the tree */
     bool moving;             /* a node is being moved (insert of a node already in the tree): no focus fixup */
@@ -779,6 +791,11 @@ void embi_bind_adopt_new_target(embi_bind_ctx *c, embi_js_value v, embi_js_value
 void embi_impl_html_install_image(embi_bind_ctx *c);
 /* Frees the CSSStyleDeclaration parse cache (impl_cssom.c). */
 void embi_impl_style_cache_free(embi_bind_ctx *c);
+void embi_impl_sel_cache_free(embi_bind_ctx *c);
+/* The document observers' part in the kept query results (impl_element.c). */
+void embi_impl_query_kept_children(embi_bind_ctx *c, embi_node *parent, embi_node *fa, embi_node *la, embi_node *fr,
+                                   embi_node *lr);
+void embi_impl_query_kept_attr(embi_bind_ctx *c, embi_element *el, embi_atom local);
 /* Forgets the fragments innerHTML keeps (impl_element.c). Their nodes are not touched: they belong to the document. */
 void embi_impl_frag_cache_free(embi_bind_ctx *c);
 /* The UTF-8 text of a JS property key (index keys are formatted). Valid until the scope ends. */

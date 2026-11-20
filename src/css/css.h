@@ -98,6 +98,9 @@ typedef EMBI_VEC(embi_css_token) embi_css_token_vec;
 /* Internal: tokenizes into a heap vector. Token strings live in a. Leaves the vector empty when
  * the input is 4 GiB or more. */
 void embi_css_tokenize_vec(embi_arena *a, embi_str text, embi_css_token_vec *out);
+/* Internal: the same, into buf (room for cap tokens) when the text is short enough that it cannot outgrow it; then the
+ * vector must not be freed. Returns true when out is a heap vector (free it). */
+bool embi_css_tokenize_buf(embi_arena *a, embi_str text, embi_css_token_vec *out, embi_css_token *buf, uint32_t cap);
 
 typedef struct embi_css_slice {
     const embi_css_cv *p;

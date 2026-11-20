@@ -266,16 +266,20 @@ embi_dom_err embi_dom_create_element(embi_document *doc, embi_str local_name, em
     if (!embi_dom_valid_element_name(local_name)) {
         return EMBI_DOM_ERR_INVALID_CHAR;
     }
-    embi_sb sb = {nullptr, 0, 0};
+    /* The lowercase copy on the stack while it fits (element names are short), on the heap past that. */
+    char few[64];
+    char *buf = local_name.len <= sizeof few ? few : embi_alloc(local_name.len);
     for (uint32_t i = 0; i < local_name.len; i++) {
         char c = local_name.ptr[i];
         if (doc->is_html && c >= 'A' && c <= 'Z') {
             c = (char)(c + 32);
         }
-        embi_sb_append_char(&sb, c);
+        buf[i] = c;
     }
-    embi_atom local = embi_atom_intern(sb.data, sb.len);
-    embi_sb_free(&sb);
+    embi_atom local = embi_atom_intern(buf, local_name.len);
+    if (buf != few) {
+        embi_free(buf, local_name.len);
+    }
     uint8_t ns = (doc->is_html || doc->ctype == EMBI_CT_XHTML) ? EMBI_NS_HTML : EMBI_NS_NULL;
     *out = embi_new_element(doc, ns, 0, 0, local);
     return EMBI_DOM_OK;

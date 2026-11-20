@@ -170,6 +170,7 @@ const embi_js_class embi_gen_class_DOMStringMap = {
     .define_own = embi_impl_DOMStringMap_named_define_own,
     .delete = embi_impl_DOMStringMap_named_delete,
     .own_keys = embi_impl_DOMStringMap_named_own_keys,
+    .set = embi_impl_DOMStringMap_named_set,
     .trace = embi_bind_trace,
     .finalize = embi_bind_finalize,
 };
