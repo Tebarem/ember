@@ -37,10 +37,13 @@
  * NO_PROTO_ELEMENTS: no index property on any prototype object, so a hole read on an array whose
  * prototype is the intrinsic Array.prototype is undefined. ARRAY_SPECIES: Array.prototype.constructor
  * and %Array%[@@species] are intact. ARRAY_ITERATOR: Array.prototype[@@iterator] and
- * %ArrayIteratorPrototype%.next are intact. */
+ * %ArrayIteratorPrototype%.next are intact. ITER_RETURN: no `return` property on %ArrayIteratorPrototype%,
+ * %StringIteratorPrototype%, %IteratorPrototype% or Object.prototype, and none of their prototypes changed, so the
+ * array and string iterators have no return method (interp.c ir_fast_real). */
 #define EMBI_JS_PROTECT_NO_PROTO_ELEMENTS 0x1u
 #define EMBI_JS_PROTECT_ARRAY_SPECIES 0x2u
 #define EMBI_JS_PROTECT_ARRAY_ITERATOR 0x4u
+#define EMBI_JS_PROTECT_ITER_RETURN 0x8u
 
 /* Property descriptor fields that are present (has). */
 #define EMBI_JS_PD_VALUE 0x01u
@@ -293,6 +296,12 @@ static inline bool embi_js_obj_is_packed(const embi_js_object *o)
     return (o->hdr.flags & EMBI_JS_OBJ_PACKED) != 0;
 }
 
+/* The own enumerable string-keyed properties of an object with ordinary [[GetOwnProperty]], [[OwnPropertyKeys]]
+ * and [[Get]] whose own properties are data properties in shape storage, with no index property: keys and values
+ * in key order into keys and vals (room for EMBI_JS_SHAPE_MAX_CHAIN each), and their count. -1 when o is not such
+ * an object (a dictionary, elements, an accessor, a lazy prototype). No code runs to read them, so they are what
+ * EnumerableOwnProperties returns. */
+int embi_js_obj_plain_enum_props(const embi_js_object *o, embi_js_key *keys, embi_js_value *vals);
 /* Fast [[Get]] of index i for a dense object: a present element, or undefined for a hole of an
  * Array whose prototype is the intrinsic Array.prototype while NO_PROTO_ELEMENTS holds. Returns
  * false when the generic path must run. */

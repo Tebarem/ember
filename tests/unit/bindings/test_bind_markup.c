@@ -129,6 +129,40 @@ EMB_TEST(markup_cache_keeps_the_latest_strings)
     env_free(e);
 }
 
+/* The markup is compared as the string holds it: text beyond Latin-1 (UTF-16) is kept and found like the rest, and a
+ * string that differs in one code unit, or only past the first 256, is another entry. */
+EMB_TEST(markup_cache_compares_the_code_units)
+{
+    env e = env_new();
+    EMB_CHECK(js_true(e, "var w = '<b title=\"中文\">é中</b>'; var d = document.createElement('div');"
+                         "d.innerHTML = w; d.innerHTML = w; var r = document.createElement('template'); r.innerHTML = w;"
+                         "d.innerHTML === r.innerHTML && d.firstChild.title === '中文' && d.firstChild.textContent === 'é中'"));
+    EMB_CHECK(e.c->frag_hits == 1 && e.c->frag_misses == 1);
+    EMB_CHECK(js_true(e, "d.innerHTML = '<b title=\"中斈\">é中</b>'; d.firstChild.title === '中斈' &&"
+                         " (d.innerHTML = '<i>é</i>', d.innerHTML = '<i>è</i>', d.textContent === 'è')"));
+    EMB_CHECK(e.c->frag_hits == 1 && e.c->frag_misses == 4);
+    env_free(e);
+}
+
+/* A context of another document (made by the page, HTML or XML) gets a fragment parsed for it: in that document, and
+ * by the XML rules for an XML one (as markup that was never kept is), though the same markup is kept for this one. */
+EMB_TEST(markup_cache_is_for_the_page_document_only)
+{
+    env e = env_new();
+    EMB_CHECK(js_true(e, "var d = document.createElement('div'); d.innerHTML = '<br>'; d.innerHTML = '<br>';"
+                         "var h = document.implementation.createHTMLDocument(''); var x = h.createElement('div');"
+                         "x.innerHTML = '<br>'; x.firstChild.ownerDocument === h"));
+    uint32_t hits = e.c->frag_hits;
+    EMB_CHECK(hits == 1);
+    EMB_CHECK(js_true(e, "var xd = new DOMParser().parseFromString('<r xmlns=\"http://www.w3.org/1999/xhtml\"/>', 'application/xml');"
+                         "function r(m) { var y = xd.createElementNS('http://www.w3.org/1999/xhtml', 'div');"
+                         "  try { y.innerHTML = m; return 'ok ' + y.childNodes.length + ' ' + (!y.firstChild || y.firstChild.ownerDocument === xd); }"
+                         "  catch (err) { return err.name; } }"
+                         "var a = r('<br>'), b = r('<br >'); a === b"));
+    EMB_CHECK(e.c->frag_hits == hits);
+    env_free(e);
+}
+
 /* A context bound to another document: the fragments kept from the first are not used for the second. */
 EMB_TEST(markup_cache_follows_the_document_of_the_context)
 {

@@ -278,6 +278,55 @@ EMB_TEST(mut_repeated_append_and_remove_keeps_the_memory_bounded)
     embi_document_free(d);
 }
 
+/* The observers a change matches are gathered in a buffer on the stack while they fit (16), on the heap past that: with
+ * 3 and with 20 observers on the subtree, half of them watching attributes too, each change reaches each matching
+ * observer once, and nothing stays allocated. */
+EMB_TEST(mut_many_observers_each_get_each_record)
+{
+    for (uint32_t count = 3; count <= 20; count += 17) {
+        size_t before = embi_mem_live();
+        embi_document *d = embi_document_new(true);
+        embi_element *root = page(d);
+        embi_element *mid = mk(d, "m");
+        (void)embi_append_child(&root->base, &mid->base);
+        embi_mo mos[20];
+        memset(mos, 0, sizeof mos);
+        for (uint32_t i = 0; i < count; i++) {
+            embi_mo_opts o = child_opts();
+            o.subtree = true;
+            o.attributes = i % 2 == 0;
+            /* the odd ones observe the root twice over: the middle element too, with the same options */
+            (void)embi_mo_observe(&mos[i], d, &root->base, &o);
+            if (i % 2) {
+                (void)embi_mo_observe(&mos[i], d, &mid->base, &o);
+            }
+        }
+        embi_element *leaf = mk(d, "l");
+        (void)embi_append_child(&mid->base, &leaf->base);
+        embi_el_set_attr_atom(leaf, embi_atom_intern("k", 1), (embi_dstr){"v", 1, false});
+        for (uint32_t i = 0; i < count; i++) {
+            embi_mrec *recs = nullptr;
+            uint32_t nr = embi_mo_take_records(&mos[i], &recs);
+            EMB_CHECK_EQ_INT((int)nr, i % 2 == 0 ? 2 : 1);
+            EMB_CHECK(nr > 0 && recs[0].type == EMBI_MR_CHILD_LIST && recs[0].nadded == 1);
+            EMB_CHECK(nr < 2 || recs[1].type == EMBI_MR_ATTRIBUTES);
+            embi_mrec_free_all(recs, nr);
+        }
+        embi_mo **list = nullptr;
+        uint32_t n = embi_mut_take_active(d, &list);
+        EMB_CHECK_EQ_INT((int)n, (int)count);
+        if (n) {
+            embi_free(list, (size_t)n * sizeof *list);
+        }
+        embi_mut_release(d, nullptr, nullptr);
+        for (uint32_t i = 0; i < count; i++) {
+            (void)embi_mo_disconnect(&mos[i]);
+        }
+        embi_document_free(d);
+        EMB_CHECK_EQ_INT((long long)embi_mem_live(), (long long)before);
+    }
+}
+
 EMB_TEST(mut_removed_node_is_freed_once_its_record_is_delivered)
 {
     embi_document *d = embi_document_new(true);

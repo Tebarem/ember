@@ -119,10 +119,46 @@ embi_node *embi_template_contents(embi_element *el)
 /* ------------------------------------------------------------------ copies */
 
 /* Copies every attribute of src into dst (dst has none yet). Values are copied into dst's
- * document slab. */
+ * document slab: into the tail of the attribute block itself, as the parser does (one allocation
+ * for the entries and the values), when dst has no block yet. */
 static void copy_attrs(embi_element *dst, const embi_attrs *src)
 {
     if (src->len == 0) {
+        return;
+    }
+    if (dst->attrs == nullptr) {
+        size_t tail = 0;
+        for (uint32_t i = 0; i < src->len; i++) {
+            embi_dstr v = src->entries[i].value;
+            if (v.len != 0) {
+                tail = v.wide ? ((tail + 1u) & ~(size_t)1u) + (size_t)v.len * 2u : tail + v.len;
+            }
+        }
+        size_t base = sizeof(embi_attrs) + (size_t)src->len * sizeof(embi_attr);
+        embi_attrs *a = embi_slab_alloc(dst->base.doc->slab, base + tail);
+        SDL_memset(a, 0, sizeof(embi_attrs));
+        a->cap = src->len;
+        a->len = src->len;
+        a->flags = tail != 0 ? EMBI_ATTRS_INLINE_VALUES : 0u;
+        char *p = (char *)a + base;
+        for (uint32_t i = 0; i < src->len; i++) {
+            embi_attr at = src->entries[i];
+            embi_dom_note_attr_name(at.name);
+            if (at.value.len != 0) {
+                size_t bytes = (size_t)at.value.len * (at.value.wide ? 2u : 1u);
+                if (at.value.wide) {
+                    p = (char *)(((uintptr_t)p + 1u) & ~(uintptr_t)1u);
+                }
+                embi_copy_bytes(p, at.value.ptr, bytes);
+                at.value.ptr = p;
+                p += bytes;
+            } else {
+                at.value = embi_dstr_empty();
+            }
+            a->entries[i] = at;
+        }
+        dst->attrs = a;
+        embi_el_recompute_id(dst);
         return;
     }
     embi_attrs *da = embi_el_attrs_reserve(dst, src->len);

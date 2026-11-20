@@ -208,19 +208,25 @@ static decls parse_decls(embi_bind_ctx *c, embi_str src)
 /* The parsed declarations of the last style attribute value seen, kept on the context in one heap
  * block: [decl items][key text][name and value strings]. A read whose attribute text equals the
  * key skips the tokenizer, and a write primes the cache with what it wrote, so a series of
- * property writes parses the attribute once. */
+ * property writes parses the attribute once. Two blocks take turns: the new contents go to the one
+ * not in use (what they are made from may point into the other), which is kept for the next turn
+ * while it is large enough. */
 typedef struct style_cache {
     size_t size;
     uint32_t n;
     uint32_t key_len;
     decl *items;
     char *key;
+    struct style_cache *spare; /* the other block, not in use, or nullptr */
 } style_cache;
 
 void embi_impl_style_cache_free(embi_bind_ctx *c)
 {
     style_cache *sc = c->style_cache;
     if (sc) {
+        if (sc->spare) {
+            embi_free(sc->spare, sc->spare->size);
+        }
         embi_free(sc, sc->size);
         c->style_cache = nullptr;
     }
@@ -233,8 +239,18 @@ static void cache_fill(embi_bind_ctx *c, embi_str key, const decls *d)
         total += (size_t)d->items[i].name.len + d->items[i].value.len;
     }
     total = (total + 7) & ~(size_t)7;
-    style_cache *sc = embi_alloc(total);
-    sc->size = total;
+    style_cache *old = c->style_cache;
+    style_cache *sc = old ? old->spare : nullptr;
+    if (sc && sc->size < total) {
+        embi_free(sc, sc->size);
+        sc = nullptr;
+    }
+    if (!sc) {
+        size_t want = total < 256 ? 256 : total;
+        sc = embi_alloc(want);
+        sc->size = want;
+    }
+    sc->spare = nullptr;
     sc->n = d->n;
     sc->key_len = key.len;
     sc->items = (decl *)(sc + 1);
@@ -258,8 +274,11 @@ static void cache_fill(embi_bind_ctx *c, embi_str key, const decls *d)
         p += x.value.len;
         sc->items[i] = x;
     }
-    /* d and key may point into the previous block */
-    embi_impl_style_cache_free(c);
+    /* d and key may point into the previous block, which becomes the spare one only now */
+    if (old) {
+        old->spare = nullptr;
+        sc->spare = old;
+    }
     c->style_cache = sc;
 }
 
@@ -294,30 +313,41 @@ static void write_decls(embi_bind_ctx *c, embi_bind_obj *self, const decls *d)
     if (!el) {
         return;
     }
-    embi_sb sb = {0};
+    /* "name: value[ !important];" joined by spaces, in the call's scratch memory */
+    size_t len = 0;
     for (uint32_t i = 0; i < d->n; i++) {
-        if (i) {
-            embi_sb_append_char(&sb, ' ');
-        }
-        embi_sb_append(&sb, d->items[i].name);
-        embi_sb_append(&sb, EMBI_STR(": "));
-        embi_sb_append(&sb, d->items[i].value);
-        if (d->items[i].important) {
-            embi_sb_append(&sb, EMBI_STR(" !important"));
-        }
-        embi_sb_append_char(&sb, ';');
+        len += (i ? 1u : 0u) + d->items[i].name.len + 2u + d->items[i].value.len + (d->items[i].important ? 11u : 0u) + 1u;
     }
-    if (sb.len == 0 && !embi_el_has_attribute(el, STYLE_ATTR)) {
-        embi_sb_free(&sb);
+    if (len == 0 && !embi_el_has_attribute(el, STYLE_ATTR)) {
         return;
     }
-    embi_dstr v = sb.len ? embi_bind_tmp_utf8(c, (embi_str){sb.data, sb.len}) : embi_dstr_empty();
-    (void)embi_el_set_attribute(el, STYLE_ATTR, v);
-    if (sb.len) {
-        /* prime the cache with what was written (re-reading the text gives the same declarations) */
-        cache_fill(c, (embi_str){sb.data, sb.len}, d);
+    char *text = embi_bind_alloc(c, len + 1);
+    size_t w = 0;
+    for (uint32_t i = 0; i < d->n; i++) {
+        if (i) {
+            text[w++] = ' ';
+        }
+        memcpy(text + w, d->items[i].name.ptr, d->items[i].name.len);
+        w += d->items[i].name.len;
+        memcpy(text + w, ": ", 2);
+        w += 2;
+        if (d->items[i].value.len) {
+            memcpy(text + w, d->items[i].value.ptr, d->items[i].value.len);
+            w += d->items[i].value.len;
+        }
+        if (d->items[i].important) {
+            memcpy(text + w, " !important", 11);
+            w += 11;
+        }
+        text[w++] = ';';
     }
-    embi_sb_free(&sb);
+    embi_str s = {text, (uint32_t)w};
+    embi_dstr v = w ? embi_bind_tmp_utf8(c, s) : embi_dstr_empty();
+    (void)embi_el_set_attribute(el, STYLE_ATTR, v);
+    if (w) {
+        /* prime the cache with what was written (re-reading the text gives the same declarations) */
+        cache_fill(c, s, d);
+    }
 }
 
 static int find_decl(const decls *d, embi_str name)

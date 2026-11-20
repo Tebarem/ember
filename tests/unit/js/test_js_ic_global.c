@@ -160,6 +160,51 @@ EMB_TEST(js_ic_global_accessor_swap)
     EMB_CHECK(embi_mem_live() == base);
 }
 
+/* An own accessor of the global object (as window and document of a page are): a read site keeps it and calls its getter,
+ * looked up at each read, with the global object as this (seen as such by a strict getter). The reads follow a getter redefined in place, a getter removed,
+ * a data property in its place, a getter that throws and a later lexical binding of the name; typeof reads the same way,
+ * and a write site is not kept (the setter runs each time). */
+EMB_TEST(js_ic_global_getter)
+{
+    size_t base = warm_base();
+    es6_env e = es6_env_new();
+    EMB_REQUIRE(e.r != nullptr);
+    E6_BOOL(e,
+            "var calls = 0; Object.defineProperty(globalThis, 'gg', {get: function () { 'use strict'; calls++;"
+            "  return this === globalThis ? 'g' + calls : 'bad'; }, configurable: true});"
+            "function rg() { return gg; } function tg() { return typeof gg; } var r = [rg(), rg(), rg()];"
+            "r.join() === 'g1,g2,g3' && tg() === 'string' && tg() === 'string' && calls === 5",
+            true);
+    EMB_CHECK(site_holds(e, "rg", 0, EMBI_JS_IC_G_GET));
+    EMB_CHECK(site_holds(e, "tg", 0, EMBI_JS_IC_G_GET));
+    EMB_CHECK(hits_do_not_refill(e, "rg", 0, "rg()", 20));
+    E6_BOOL(e, "calls === 25", true);
+    E6_BOOL(e,
+            "Object.defineProperty(globalThis, 'gg', {get: function () { return 'second'; }});"
+            "var a = rg() === 'second';"
+            "Object.defineProperty(globalThis, 'gg', {get: undefined, set: function (v) {}});"
+            "var b = rg() === undefined && tg() === 'undefined';"
+            "Object.defineProperty(globalThis, 'gg', {value: 'data', writable: true});"
+            "var c = rg() === 'data' && rg() === 'data';"
+            "Object.defineProperty(globalThis, 'gg', {get: function () { throw new RangeError('no'); }});"
+            "var d = false; try { rg(); } catch (x) { d = x instanceof RangeError; }"
+            "a && b && c && d",
+            true);
+    E6_BOOL(e,
+            "Object.defineProperty(globalThis, 'gg', {get: function () { return 'acc'; }});"
+            "var f = rg() === 'acc' && rg() === 'acc';"
+            "var log = []; Object.defineProperty(globalThis, 'gw2', {get: function () { return 1; },"
+            "  set: function (v) { log.push(v); }, configurable: true});"
+            "function sw(v) { gw2 = v; } for (var i = 0; i < 4; i++) sw(i);"
+            "f && log.join() === '0,1,2,3' && gw2 === 1",
+            true);
+    EMB_CHECK(site_holds(e, "sw", 0, EMBI_JS_IC_G_NONE));
+    E6_BOOL(e, "let gg = 'let'; rg() === 'let' && tg() === 'string'", true);
+    EMB_CHECK(site_holds(e, "rg", 0, EMBI_JS_IC_G_LEX));
+    es6_env_free(e);
+    EMB_CHECK(embi_mem_live() == base);
+}
+
 /* Writes through a cached global entry: a read-only property refuses the write (sloppy mode keeps
  * the old value), and a strict write throws. */
 EMB_TEST(js_ic_global_write_attr_change)

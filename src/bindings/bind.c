@@ -344,9 +344,20 @@ embi_js_object *embi_bind_install_ns(embi_bind_ctx *c, int k)
 
 /* ------------------------------------------------------------------ wrappers */
 
+/* Node wrappers come and go in numbers (a list rebuilt on each frame): the records of the ones that died are kept for
+ * the next ones, up to BO_SPARE_MAX. */
+enum { BO_SPARE_MAX = 256 };
+
 static embi_bind_obj *bo_new(embi_bind_ctx *c, uint16_t iface, void *ptr)
 {
-    embi_bind_obj *bo = embi_calloc(1, sizeof *bo);
+    embi_bind_obj *bo = c->bo_spare;
+    if (bo != nullptr) {
+        c->bo_spare = bo->owner;
+        c->nbo_spare--;
+        *bo = (embi_bind_obj){};
+    } else {
+        bo = embi_calloc(1, sizeof *bo);
+    }
     bo->ctx = c;
     bo->iface = iface;
     bo->ptr = ptr;
@@ -568,10 +579,11 @@ static embi_document *owner_xdoc(embi_node *n)
     return nullptr;
 }
 
-typedef struct group_ent {
+struct embi_bind_group_ent {
     embi_node *root;
     embi_bind_obj *bo;
-} group_ent;
+};
+typedef struct embi_bind_group_ent group_ent;
 
 static int cmp_group(const void *a, const void *b)
 {
@@ -587,44 +599,50 @@ static bool obj_marked(const embi_bind_obj *bo)
 }
 
 /* Ephemeron rule of the wrappers of detached trees: once one wrapper of a tree is marked, every
- * wrapper of the tree is. Returns true when it marked something. */
+ * wrapper of the tree is. Returns true when it marked something.
+ *
+ * The root pass of the collection (bind_root) lists the wrappers of detached nodes with the root of
+ * their tree, once: nothing changes the trees or the wrappers while marking runs. The first call
+ * sorts the list by root, so each tree is a run of entries. A tree whose wrappers got marked leaves
+ * the list, so later calls of the fixed point look only at the trees nothing has reached yet. */
 static bool tree_mark(embi_js_tracer *t, void *data)
 {
     embi_bind_ctx *c = data;
-    uint32_t n = 0;
-    group_ent *g = embi_alloc((size_t)c->nwrapped * sizeof *g + 1);
-    for (uint32_t i = 0; i < c->nwrapped; i++) {
-        embi_bind_obj *bo = c->wrapped[i];
-        if (!bo->ptr || gc_rooted(bo->ptr)) {
-            continue;
+    group_ent *g = c->groups;
+    uint32_t n = c->ngroups;
+    if (!c->groups_sorted) {
+        if (n > 1) {
+            SDL_qsort(g, n, sizeof *g, cmp_group);
         }
-        g[n].root = life_root(bo->ptr);
-        g[n].bo = bo;
-        n++;
+        c->groups_sorted = true;
+        c->group_sorts++;
     }
     bool any = false;
-    if (n > 1) {
-        SDL_qsort(g, n, sizeof *g, cmp_group);
-        uint32_t i = 0;
-        while (i < n) {
-            uint32_t j = i;
-            bool marked = false;
-            while (j < n && g[j].root == g[i].root) {
-                marked = marked || obj_marked(g[j].bo);
-                j++;
-            }
-            if (marked) {
-                for (uint32_t k = i; k < j; k++) {
-                    if (!obj_marked(g[k].bo)) {
-                        embi_js_mark_value(t, embi_js_from_object(g[k].bo->obj));
-                        any = true;
-                    }
+    uint32_t keep = 0;
+    uint32_t i = 0;
+    while (i < n) {
+        uint32_t j = i;
+        bool marked = false;
+        while (j < n && g[j].root == g[i].root) {
+            marked = marked || obj_marked(g[j].bo);
+            j++;
+        }
+        if (marked) {
+            for (uint32_t k = i; k < j; k++) {
+                if (!obj_marked(g[k].bo)) {
+                    embi_js_mark_value(t, embi_js_from_object(g[k].bo->obj));
+                    any = true;
                 }
             }
-            i = j;
+        } else {
+            if (keep != i) {
+                SDL_memmove(&g[keep], &g[i], (size_t)(j - i) * sizeof *g);
+            }
+            keep += j - i;
         }
+        i = j;
     }
-    embi_free(g, (size_t)c->nwrapped * sizeof *g + 1);
+    c->ngroups = keep;
     return any;
 }
 
@@ -700,12 +718,25 @@ static void bind_root(embi_js_tracer *t, void *user)
     for (uint32_t i = 0; i < c->nhist; i++) {
         embi_js_mark_value(t, c->hist[i].state);
     }
-    /* Wrappers of connected nodes live as long as the document. */
+    /* Wrappers of connected nodes live as long as the document. The others are listed by the root of
+     * their tree for tree_mark. */
+    c->ngroups = 0;
+    c->groups_sorted = false;
     for (uint32_t i = 0; i < c->nwrapped; i++) {
         embi_bind_obj *bo = c->wrapped[i];
-        if (bo->ptr && gc_rooted(bo->ptr)) {
-            embi_js_mark_value(t, embi_js_from_object(bo->obj));
+        if (!bo->ptr) {
+            continue;
         }
+        if (gc_rooted(bo->ptr)) {
+            embi_js_mark_value(t, embi_js_from_object(bo->obj));
+            continue;
+        }
+        if (c->ngroups == c->cap_groups) {
+            uint32_t cap = c->cap_groups ? c->cap_groups * 2 : 64;
+            c->groups = embi_realloc(c->groups, c->cap_groups * sizeof *c->groups, cap * sizeof *c->groups);
+            c->cap_groups = cap;
+        }
+        c->groups[c->ngroups++] = (group_ent){life_root(bo->ptr), bo};
     }
     if (c->nwrapped || c->nxdocs) {
         embi_js_trace_ephemeron(t, c, tree_mark, tree_clear);
@@ -783,6 +814,13 @@ void embi_bind_finalize(embi_js_object *o)
     if (bo->same) {
         embi_free(bo->same, bo->nsame * sizeof *bo->same);
     }
+    /* c is the live context of a node wrapper (embi_bind_free clears it); other records may outlive theirs */
+    if (bo->is_node && c != nullptr && c->nbo_spare < BO_SPARE_MAX) {
+        bo->owner = c->bo_spare;
+        c->bo_spare = bo;
+        c->nbo_spare++;
+        return;
+    }
     embi_free(bo, sizeof *bo);
 }
 
@@ -797,11 +835,8 @@ static void pre_remove(void *ctx, embi_node *node)
 static void obs_children(void *ctx, embi_node *parent, embi_node *fa, embi_node *la,
                          embi_node *fr, embi_node *lr)
 {
-    (void)parent;
-    (void)fa;
-    (void)la;
-    (void)lr;
     embi_bind_ctx *c = ctx;
+    embi_impl_query_kept_children(c, parent, fa, la, fr, lr);
     c->mut_epoch++;
     c->tree_epoch++;
     if (c->active && fr && !(c->active->flags & EMBI_NF_CONNECTED)) {
@@ -814,6 +849,7 @@ static void obs_attr(void *ctx, embi_element *el, uint8_t ns, embi_atom ns_uri, 
 {
     embi_bind_ctx *c = ctx;
     c->mut_epoch++;
+    embi_impl_query_kept_attr(c, el, local);
     embi_impl_attr_changed(c, el, ns, ns_uri, local, old_value, had_old);
     embi_impl_canvas_attr_changed(c, el, local);
 }
@@ -873,6 +909,9 @@ embi_bind_ctx *embi_bind_new_detached(embi_js_runtime *rt)
     c->rt = rt;
     c->protos = embi_calloc(EMBI_IF_COUNT, sizeof *c->protos);
     embi_arena_init(&c->arena, 4096);
+    /* The first block stays for the context's life: a scope opened on an empty arena would free it again on leave,
+     * so every call that needs scratch memory would allocate and free a block. */
+    (void)embi_arena_alloc(&c->arena, 1, 1);
     embi_js_root_add(rt, bind_root, c);
 
     embi_bind_obj *gbo = bo_new(c, EMBI_IF_Window, c);
@@ -907,6 +946,7 @@ embi_bind_ctx *embi_bind_new_detached(embi_js_runtime *rt)
 void embi_bind_attach_doc(embi_bind_ctx *c, embi_document *doc)
 {
     embi_impl_frag_cache_free(c); /* its fragments are nodes of the document it had */
+    embi_impl_sel_cache_free(c);  /* so are the kept query results */
     c->doc = doc;
     embi_bind_observe_doc(c, doc);
 }
@@ -1013,6 +1053,7 @@ void embi_bind_free(embi_bind_ctx *c)
     embi_free(c->counters, c->cap_counters * sizeof *c->counters);
     embi_impl_style_cache_free(c);
     embi_impl_frag_cache_free(c);
+    embi_impl_sel_cache_free(c);
     for (uint32_t i = 0; i < c->nhist; i++) {
         embi_free(c->hist[i].url, c->hist[i].url_len + 1u);
         embi_sb_free(&c->hist[i].bytes);
@@ -1020,6 +1061,12 @@ void embi_bind_free(embi_bind_ctx *c)
     embi_free(c->hist, c->cap_hist * sizeof *c->hist);
     embi_arena_free(&c->arena);
     embi_free(c->wrapped, c->cap_wrapped * sizeof *c->wrapped);
+    while (c->bo_spare != nullptr) {
+        embi_bind_obj *bo = c->bo_spare;
+        c->bo_spare = bo->owner;
+        embi_free(bo, sizeof *bo);
+    }
+    embi_free(c->groups, c->cap_groups * sizeof *c->groups);
     embi_free(c->pins, c->cap_pins * sizeof *c->pins);
     embi_free(c->protos, EMBI_IF_COUNT * sizeof *c->protos);
     embi_free(c, sizeof *c);

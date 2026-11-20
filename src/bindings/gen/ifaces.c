@@ -22,7 +22,9 @@
 
 /* The class of the interfaces without property hooks. */
 const embi_js_class embi_gen_class_plain = {
-    .name = "BindObject",    .trace = embi_bind_trace,
+    .name = "BindObject",
+    .flags = EMBI_JS_CLASS_IC,
+    .trace = embi_bind_trace,
     .finalize = embi_bind_finalize,
 };
 

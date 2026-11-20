@@ -1083,23 +1083,26 @@ embi_js_value embi_impl_dataset_new(embi_bind_ctx *c, embi_bind_obj *el)
     return embi_bind_view_new(c, EMBI_IF_DOMStringMap, el, 0, nullptr, 0);
 }
 
-/* data-foo-bar for the property fooBar. Returns false when the name cannot be a data attribute
- * (a dash followed by a lowercase letter). */
-static bool dataset_attr_name(embi_str prop, embi_sb *out)
+/* data-foo-bar for the property fooBar, in the call's scratch memory. Returns false when the name cannot be a data
+ * attribute (a dash followed by a lowercase letter). */
+static bool dataset_attr_name(embi_bind_ctx *c, embi_str prop, embi_str *out)
 {
-    embi_sb_append(out, EMBI_STR("data-"));
+    char *buf = embi_bind_alloc(c, (size_t)prop.len * 2 + 6);
+    uint32_t w = 5;
+    memcpy(buf, "data-", 5);
     for (uint32_t i = 0; i < prop.len; i++) {
         char ch = prop.ptr[i];
         if (ch == '-' && i + 1 < prop.len && prop.ptr[i + 1] >= 'a' && prop.ptr[i + 1] <= 'z') {
             return false;
         }
         if (ch >= 'A' && ch <= 'Z') {
-            embi_sb_append_char(out, '-');
-            embi_sb_append_char(out, (char)(ch - 'A' + 'a'));
+            buf[w++] = '-';
+            buf[w++] = (char)(ch - 'A' + 'a');
         } else {
-            embi_sb_append_char(out, ch);
+            buf[w++] = ch;
         }
     }
+    *out = (embi_str){buf, w};
     return true;
 }
 
@@ -1110,13 +1113,12 @@ int embi_impl_DOMStringMap_named_get_own(embi_js_runtime *rt, embi_js_object *o,
         embi_bind_ctx *c = bo->ctx;
         embi_bind_scope sc = embi_bind_enter(c);
         embi_str prop = embi_bind_key_utf8(c, k);
-        embi_sb name = {0};
+        embi_str name;
         embi_node *n = embi_bind_owner_node(bo);
         const embi_attr *a = nullptr;
-        if (n && dataset_attr_name(prop, &name)) {
-            a = embi_el_get_attribute((embi_element *)n, (embi_str){name.data, name.len});
+        if (n && dataset_attr_name(c, prop, &name)) {
+            a = embi_el_get_attribute((embi_element *)n, name);
         }
-        embi_sb_free(&name);
         if (a) {
             out->value = embi_bind_dstr_value(c, a->value);
             out->get = EMBI_JS_UNDEFINED;
@@ -1149,25 +1151,96 @@ int embi_impl_DOMStringMap_named_define_own(embi_js_runtime *rt, embi_js_object 
         return EMBI_JS_THREW;
     }
     embi_str prop = embi_bind_key_utf8(c, k);
-    embi_sb name = {0};
+    embi_str name;
     int result = EMBI_JS_YES;
-    if (!dataset_attr_name(prop, &name)) {
+    if (!dataset_attr_name(c, prop, &name)) {
         (void)embi_bind_throw_named(c, "SyntaxError",
                                     "A property name containing a dash followed by a lowercase letter cannot be a data attribute.");
         result = EMBI_JS_THREW;
     } else {
         embi_node *n = embi_bind_owner_node(bo);
-        embi_dom_err e = n ? embi_el_set_attribute((embi_element *)n, (embi_str){name.data, name.len}, value)
-                           : EMBI_DOM_OK;
+        embi_dom_err e = n ? embi_el_set_attribute((embi_element *)n, name, value) : EMBI_DOM_OK;
         if (e != EMBI_DOM_OK) {
             (void)embi_bind_throw_named(c, "InvalidCharacterError", "The property name is not a valid attribute name.");
             result = EMBI_JS_THREW;
         }
     }
-    embi_sb_free(&name);
     embi_bind_leave(sc, EMBI_JS_UNDEFINED);
     (void)rt;
     return result;
+}
+
+/* True when no object on the prototype chain of o has the key k, and each of them has the ordinary
+ * [[GetOwnProperty]] (so looking runs no code). */
+static bool chain_lacks(embi_js_runtime *rt, embi_js_object *o, embi_js_key k)
+{
+    for (embi_js_value p = embi_js_obj_proto(o); embi_js_is_object(p);) {
+        embi_js_object *cur = embi_js_as_object(p);
+        if (cur->klass->get_own || cur->klass->set || cur->klass->get) {
+            return false;
+        }
+        embi_js_pdesc d;
+        if (embi_js_obj_get_own_property(rt, cur, k, &d) != EMBI_JS_NO) {
+            return false;
+        }
+        p = embi_js_obj_proto(cur);
+    }
+    return true;
+}
+
+/* [[Set]]. An assignment of a string key to the map itself, with the key on no prototype, ends in the named setter
+ * whether the data attribute exists (OrdinarySet finds the own data property and redefines its value) or not (it
+ * creates the data property on the receiver): either way [[DefineOwnProperty]] with the value, which this calls
+ * directly. Every other case takes the ordinary steps: the own property through the class hook, then the prototype. */
+int embi_impl_DOMStringMap_named_set(embi_js_runtime *rt, embi_js_object *o, embi_js_key k, embi_js_value v,
+                                     embi_js_value receiver)
+{
+    const embi_js_pdesc dd = {v, EMBI_JS_UNDEFINED, EMBI_JS_UNDEFINED,
+                              EMBI_JS_PD_VALUE | EMBI_JS_PD_WRITABLE | EMBI_JS_PD_ENUMERABLE | EMBI_JS_PD_CONFIGURABLE,
+                              EMBI_JS_ATTR_WRITABLE | EMBI_JS_ATTR_ENUMERABLE | EMBI_JS_ATTR_CONFIGURABLE};
+    embi_bind_obj *bo = o->internal;
+    if (receiver == embi_js_from_object(o) && embi_js_is_string(k) && chain_lacks(rt, o, k)) {
+        if (bo && bo->ctx) {
+            bo->ctx->dataset_sets++;
+        }
+        return embi_impl_DOMStringMap_named_define_own(rt, o, k, &dd);
+    }
+    embi_js_pdesc own;
+    int r = embi_impl_DOMStringMap_named_get_own(rt, o, k, &own);
+    if (r == EMBI_JS_THREW) {
+        return EMBI_JS_THREW;
+    }
+    if (r != EMBI_JS_YES) {
+        embi_js_value p = embi_js_obj_proto(o);
+        if (embi_js_is_object(p)) {
+            return embi_js_obj_set(rt, embi_js_as_object(p), k, v, receiver);
+        }
+        own = dd;
+        own.value = EMBI_JS_UNDEFINED;
+    }
+    if (embi_js_pd_is_accessor(&own)) {
+        if (embi_js_is_undefined(own.set)) {
+            return EMBI_JS_NO;
+        }
+        return embi_js_call(rt, own.set, receiver, 1, &v) == EMBI_JS_EXCEPTION ? EMBI_JS_THREW : EMBI_JS_YES;
+    }
+    if (!(own.attrs & EMBI_JS_ATTR_WRITABLE) || !embi_js_is_object(receiver)) {
+        return EMBI_JS_NO;
+    }
+    embi_js_object *rcv = embi_js_as_object(receiver);
+    embi_js_pdesc ex;
+    r = embi_js_obj_get_own_property(rt, rcv, k, &ex);
+    if (r == EMBI_JS_THREW) {
+        return EMBI_JS_THREW;
+    }
+    if (r == EMBI_JS_YES) {
+        if (embi_js_pd_is_accessor(&ex) || !(ex.attrs & EMBI_JS_ATTR_WRITABLE)) {
+            return EMBI_JS_NO;
+        }
+        embi_js_pdesc vd = {v, EMBI_JS_UNDEFINED, EMBI_JS_UNDEFINED, EMBI_JS_PD_VALUE, 0};
+        return embi_js_obj_define_own_property(rt, rcv, k, &vd);
+    }
+    return embi_js_obj_define_own_property(rt, rcv, k, &dd);
 }
 
 int embi_impl_DOMStringMap_named_delete(embi_js_runtime *rt, embi_js_object *o, embi_js_key k)
@@ -1180,12 +1253,11 @@ int embi_impl_DOMStringMap_named_delete(embi_js_runtime *rt, embi_js_object *o, 
     embi_bind_ctx *c = bo->ctx;
     embi_bind_scope sc = embi_bind_enter(c);
     embi_str prop = embi_bind_key_utf8(c, k);
-    embi_sb name = {0};
+    embi_str name;
     embi_node *n = embi_bind_owner_node(bo);
-    if (n && dataset_attr_name(prop, &name)) {
-        (void)embi_el_remove_attribute((embi_element *)n, (embi_str){name.data, name.len});
+    if (n && dataset_attr_name(c, prop, &name)) {
+        (void)embi_el_remove_attribute((embi_element *)n, name);
     }
-    embi_sb_free(&name);
     embi_bind_leave(sc, EMBI_JS_UNDEFINED);
     return EMBI_JS_YES;
 }

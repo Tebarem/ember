@@ -296,12 +296,15 @@ static void hit_add(hit *h, uint32_t *n, embi_mo *mo, bool old)
     (*n)++;
 }
 
-/* The observers that match a change of kind at target, each once. The caller frees *out with hits_free(*cap). */
-static uint32_t gather(embi_mut *m, embi_node *target, int kind, uint8_t ns, embi_atom local, hit **out,
+enum { HITS_LOCAL = 16 };
+
+/* The observers that match a change of kind at target, each once. *out is buf (room for HITS_LOCAL) when that is enough,
+ * else a heap array the caller frees with hits_free(*out, buf, *cap). */
+static uint32_t gather(embi_mut *m, embi_node *target, int kind, uint8_t ns, embi_atom local, hit *buf, hit **out,
                        uint32_t *cap)
 {
     *cap = m->nmos + m->ntrans;
-    hit *h = embi_alloc((size_t)(*cap ? *cap : 1u) * sizeof *h);
+    hit *h = *cap <= HITS_LOCAL ? buf : embi_alloc((size_t)*cap * sizeof *h);
     uint32_t n = 0;
     for (embi_node *x = target; x; x = x->parent) {
         bool self = x == target;
@@ -328,9 +331,11 @@ static uint32_t gather(embi_mut *m, embi_node *target, int kind, uint8_t ns, emb
     return n;
 }
 
-static void hits_free(hit *h, uint32_t cap)
+static void hits_free(hit *h, const hit *buf, uint32_t cap)
 {
-    embi_free(h, (size_t)(cap ? cap : 1u) * sizeof *h);
+    if (h != buf) {
+        embi_free(h, (size_t)cap * sizeof *h);
+    }
 }
 
 /* ------------------------------------------------------------------ document state */
@@ -686,9 +691,10 @@ void embi_mut_childlist(embi_node *parent, embi_node *first_added, embi_node *la
     if (nadded == 0 && nremoved == 0) {
         return;
     }
+    hit buf[HITS_LOCAL];
     hit *h = nullptr;
     uint32_t hcap = 0;
-    uint32_t nh = gather(m, parent, K_CHILD, EMBI_NS_NULL, 0, &h, &hcap);
+    uint32_t nh = gather(m, parent, K_CHILD, EMBI_NS_NULL, 0, buf, &h, &hcap);
     for (uint32_t i = 0; i < nh; i++) {
         embi_mrec *r = push_rec(h[i].mo);
         r->type = EMBI_MR_CHILD_LIST;
@@ -721,7 +727,7 @@ void embi_mut_childlist(embi_node *parent, embi_node *first_added, embi_node *la
         activate(m, h[i].mo);
     }
     flush(m, nh > 0);
-    hits_free(h, hcap);
+    hits_free(h, buf, hcap);
 }
 
 void embi_mut_attribute(embi_element *el, uint8_t ns, embi_atom ns_uri, embi_atom local, embi_dstr old,
@@ -732,9 +738,10 @@ void embi_mut_attribute(embi_element *el, uint8_t ns, embi_atom ns_uri, embi_ato
     if (!m || m->nmos == 0) {
         return;
     }
+    hit buf[HITS_LOCAL];
     hit *h = nullptr;
     uint32_t hcap = 0;
-    uint32_t nh = gather(m, target, K_ATTR, ns, local, &h, &hcap);
+    uint32_t nh = gather(m, target, K_ATTR, ns, local, buf, &h, &hcap);
     for (uint32_t i = 0; i < nh; i++) {
         embi_mrec *r = push_rec(h[i].mo);
         r->type = EMBI_MR_ATTRIBUTES;
@@ -750,7 +757,7 @@ void embi_mut_attribute(embi_element *el, uint8_t ns, embi_atom ns_uri, embi_ato
         activate(m, h[i].mo);
     }
     flush(m, nh > 0);
-    hits_free(h, hcap);
+    hits_free(h, buf, hcap);
 }
 
 void embi_mut_chardata(embi_node *node, embi_dstr old, bool had_old)
@@ -759,9 +766,10 @@ void embi_mut_chardata(embi_node *node, embi_dstr old, bool had_old)
     if (!m || m->nmos == 0) {
         return;
     }
+    hit buf[HITS_LOCAL];
     hit *h = nullptr;
     uint32_t hcap = 0;
-    uint32_t nh = gather(m, node, K_CHAR, EMBI_NS_NULL, 0, &h, &hcap);
+    uint32_t nh = gather(m, node, K_CHAR, EMBI_NS_NULL, 0, buf, &h, &hcap);
     for (uint32_t i = 0; i < nh; i++) {
         embi_mrec *r = push_rec(h[i].mo);
         r->type = EMBI_MR_CHARACTER_DATA;
@@ -774,5 +782,5 @@ void embi_mut_chardata(embi_node *node, embi_dstr old, bool had_old)
         activate(m, h[i].mo);
     }
     flush(m, nh > 0);
-    hits_free(h, hcap);
+    hits_free(h, buf, hcap);
 }

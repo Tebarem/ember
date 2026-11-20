@@ -324,7 +324,7 @@ interface NamedNodeMap {
     iterable<Attr>;
 };
 
-[Exposed=Window, BindObj, CustomNamed, LegacyUnenumerableNamedProperties]
+[Exposed=Window, BindObj, CustomNamed, CustomNamedSet, LegacyUnenumerableNamedProperties]
 interface DOMStringMap {
 };
 

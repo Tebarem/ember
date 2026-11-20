@@ -39,8 +39,13 @@
  * transition chain) is a separate allocation referenced from the site. The site keeps entry 0 and
  * its chain inline and allocates the entries 1..3 (and their chains) on the first polymorphic fill.
  *
- * Fill failures: a site that keeps failing to describe its receivers (a setter, a read-only
- * property, a Proxy, a Map) stops filling for EMBI_JS_IC_RETRY generic executions after
+ * Stores (SET_FIELD) that reach an accessor on the receiver's prototype chain (a DOM attribute such as
+ * element.className, whose setter lives on an interface prototype) keep a SETTER entry: the receiver and
+ * the prototypes down to the holder are checked by shape and class, with no [[Set]] hook on the way, as
+ * OrdinarySet walks them, and the setter is read from the holder's slot on each hit.
+ *
+ * Fill failures: a site that keeps failing to describe its receivers (a read-only property, a Proxy,
+ * a Map) stops filling for EMBI_JS_IC_RETRY generic executions after
  * EMBI_JS_IC_FAIL_LIMIT failures in a row. This bounds the cost of a site that cannot cache.
  *
  * Megamorphic sites (J5m1): once a site has seen more than EMBI_JS_IC_POLY shapes it stops using
@@ -59,8 +64,9 @@
 #include "js/value.h"
 
 #define EMBI_JS_IC_POLY 4u
-/* Deepest prototype a cached lookup may reach (the holder's depth). */
-#define EMBI_JS_IC_MAXDEPTH 4u
+/* Deepest prototype a cached lookup may reach (the holder's depth). Six hops reach Object.prototype from
+ * a DOM element wrapper (element, its interface, HTMLElement, Element, Node, EventTarget). */
+#define EMBI_JS_IC_MAXDEPTH 6u
 /* Failed fills in a row before a site stops filling, and the generic executions it then waits. */
 #define EMBI_JS_IC_FAIL_LIMIT 8u
 #define EMBI_JS_IC_RETRY 256u
@@ -83,6 +89,7 @@ enum : uint8_t {
     EMBI_JS_IC_STORE,    /* write the own writable data property (depth 0) in place */
     EMBI_JS_IC_ADD,      /* SET on an absent key: add by transition after the chain is validated */
     EMBI_JS_IC_DEF_ADD,  /* DEFINE on an absent key: add by transition (no chain involved) */
+    EMBI_JS_IC_SETTER,   /* SET that reaches an accessor at depth: call its setter, read from the slot each time */
 };
 
 /* The side record of an entry that needs more than its receiver shape. s[i] is the shape of the
@@ -100,7 +107,7 @@ typedef struct embi_js_ic_entry {
     embi_js_shape *shape; /* receiver shape */
     uint32_t slot;        /* shape slot of the holder, or its dictionary position */
     uint8_t kind;         /* EMBI_JS_IC_* kinds */
-    uint8_t depth;        /* prototype hops from the receiver to the holder (DATA and ACCESSOR), or the chain length (ADD) */
+    uint8_t depth;        /* prototype hops from the receiver to the holder (DATA, ACCESSOR and SETTER), or the chain length (ADD) */
 } embi_js_ic_entry;
 
 /* Entries 1..POLY-1 and their chains, allocated on the first fill that needs a second entry. */
@@ -154,7 +161,12 @@ enum : uint8_t {
     EMBI_JS_IC_G_NONE,
     EMBI_JS_IC_G_LEX, /* a binding of the realm's global declarative record */
     EMBI_JS_IC_G_OBJ, /* an own property of the global object */
+    EMBI_JS_IC_G_GET, /* an own accessor property of the global object, read through its getter (window, document) */
 };
+
+/* The getter's result for receiver, as a read through an accessor entry gives it (undefined for an absent getter). */
+embi_js_value embi_js_ic_call_getter(embi_js_runtime *rt, embi_js_value getter, embi_js_value receiver,
+                                     embi_js_key key);
 
 /* First-entry hits (J5m1). The interpreter tries these before the out-of-line probe. Each answers only
  * a hit on entry 0 that needs no chain, no getter and no dictionary lookup, with the same checks as

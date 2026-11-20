@@ -465,6 +465,7 @@ static embi_js_value gen_Window_scrollBy(embi_js_realm *r, embi_js_value this_v,
 
 const embi_js_class embi_gen_class_Window = {
     .name = "Window",
+    .flags = EMBI_JS_CLASS_IC,
     .trace = embi_bind_trace,
     .finalize = embi_bind_finalize,
 };
