@@ -1134,8 +1134,8 @@ EMB_TEST(the_entries_of_a_restack_stay_after_their_parents)
 EMB_TEST(a_restack_after_a_scroll_keeps_the_moved_transforms)
 {
     static const char *const content[6] = {
-        "<div id=s0 style='overflow:auto;height:40px;width:200px;transform:scale(1.02)'><div style='height:500px'>"
-        "<div style='position:relative;opacity:.7;transform:scale(1.04);background-color:#cfc'>in</div></div></div>",
+        ("<div id=s0 style='overflow:auto;height:40px;width:200px;transform:scale(1.02)'><div style='height:500px'>"
+         "<div style='position:relative;opacity:.7;transform:scale(1.04);background-color:#cfc'>in</div></div></div>"),
         "", "", "", "", ""};
     static char page[8192];
     mini_page(page, sizeof page, "ctx", 6, content);
