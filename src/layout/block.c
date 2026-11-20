@@ -1945,6 +1945,7 @@ void embi_lay_box(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *out)
         c->cl.on = false;
     }
     lay_box_dispatch(c, b, cs, out);
+    embi_lay_chg_laid(c->ld, b); /* what paint keeps across layouts (lchange.c) */
     if (iso) {
         c->cl = cl_saved;
     }

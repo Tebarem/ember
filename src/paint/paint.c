@@ -927,6 +927,19 @@ static bool recordable(const embi_frag *k)
     return embi_pb_frag_element(k) != nullptr;
 }
 
+/* A write to the set of unrecorded elements (an entry is made with 1, then the bits clr are cleared and set are set), logged for
+ * the part of the walk that makes it (embi_pseg). */
+static void unrec_write(embi_pst *p, const embi_element *el, uint8_t clr, uint8_t set)
+{
+    bool added = false;
+    uint64_t *v = embi_hashmap_ref(p->unrec, (uint64_t)(uintptr_t)el, 1, &added);
+    *v = (*v & ~(uint64_t)clr) | set;
+    if (p->ulog != nullptr) {
+        embi_punrec u = {el, clr, set};
+        embi_vec_push(p->ulog, u);
+    }
+}
+
 static void rec_push(embi_pst *p, const embi_frag *k, uint8_t kind, uint32_t first, uint32_t xf, uint32_t clip,
                      const float bb[4], float lx, float ly, float baseline, uint8_t flags)
 {
@@ -979,9 +992,7 @@ static void self_paint(embi_pst *p, const embi_frag *k, const float bb[4], uint3
             /* a form control painted here has no record to repaint: the flags tell a blink or a value change to build its
              * context again (a control inside a group, or with an opacity or a filter of its own) */
             const uint8_t cf = track ? (uint8_t)(p->ctl_flags & (EMBI_PRF_CTL | EMBI_PRF_FOCUSED)) : 0u;
-            bool added = false;
-            uint64_t *v = embi_hashmap_ref(p->unrec, (uint64_t)(uintptr_t)uel, 1, &added);
-            *v = (*v & ~(uint64_t)(EMBI_PRF_CTL | EMBI_PRF_FOCUSED)) | 1u | cf;
+            unrec_write(p, uel, (uint8_t)(EMBI_PRF_CTL | EMBI_PRF_FOCUSED), (uint8_t)(1u | cf));
         }
         if (track) {
             p->ctl_flags = 0;
@@ -1592,6 +1603,127 @@ static void gather_child(embi_pst *p, const embi_frag *k, float ox, float oy, ui
     gather_flow(p, k, kx, ky, xf, clip);
 }
 
+/* ------------------------------------------------------------------ the parts of the walk (embi_pseg, incr.c) */
+
+bool embi_pseg_plain(const embi_pst *p)
+{
+    return p->prec != nullptr && p->unrec != nullptr && p->grp == 0 && p->no_rec == 0 && p->unsnap == 0 && !p->in_rec &&
+           p->c3 == nullptr && p->pers.len == 0 && p->clamp_clip == 0 && !p->popup && !p->bg_pending;
+}
+
+/* Whether the walk of box k (not a stacking context) is a part of its own: one box with one fragment, not a table part, not the
+ * root's child (the canvas background reads the root and the body) and not sticky, in a plain state. */
+static bool seg_root(const embi_pst *p, const embi_frag *k)
+{
+    const embi_box *b = k->box;
+    return p->segs != nullptr && k->kind == EMBI_FK_BOX && b != nullptr && k->inl == 0 && k->cut == 0 && b->frag == k &&
+           b->tr == EMBI_TR_NONE && embi_frag_coll(k) == nullptr && k != p->html && k != p->root && k->parent != p->root &&
+           (b->el == nullptr || (const embi_element *)b->el != p->bg_skip) && !svg_fo(k) && embi_frag_sticky(k) == nullptr &&
+           embi_pseg_plain(p);
+}
+
+void embi_pshape_of(const embi_frag *f, embi_pshape *out)
+{
+    memset(out, 0, sizeof *out); /* (compared with memcmp: the padding too) */
+    out->w = f->w;
+    out->h = f->h;
+    out->kind = f->kind;
+    out->flags = f->flags;
+    if (f->kind == EMBI_FK_TEXT) {
+        return;
+    }
+    out->first = f->first;
+    out->last = f->last;
+    out->bl[0] = f->bl_first;
+    out->bl[1] = f->bl_last;
+    if (f->kind != EMBI_FK_BOX) {
+        return;
+    }
+    out->inl = f->inl;
+    if (f->met != nullptr) {
+        out->met = *f->met;
+    }
+    if (f->inl != 0) {
+        return;
+    }
+    out->cut = f->cut;
+    memcpy(out->ov, f->ov, sizeof out->ov);
+    const embi_fext *x = embi_frag_ext(f);
+    if (x != nullptr) {
+        memcpy(out->scr, x->scr, sizeof out->scr);
+        out->z = x->z_index;
+        out->mc = x->mc;
+    }
+}
+
+/* What a part must leave as it found it to be copied. */
+typedef struct seg_mark {
+    uint32_t si, ctxs, rec, fx, planes, cpaths, curves, own_runs, fx_items, nrigid, nblend, nbackdrop;
+} seg_mark;
+
+static void seg_open(embi_pst *p, const embi_frag *k, int ph, float kx, float ky, uint32_t xf, uint32_t clip, seg_mark *m)
+{
+    const embi_dl *d = p->d;
+    embi_pseg g;
+    memset(&g, 0, sizeof g);
+    g.f = k;
+    g.box = k->box;
+    embi_pshape_of(k, &g.sh);
+    g.kx = kx;
+    g.ky = ky;
+    g.xf = xf;
+    g.clip = clip;
+    g.cur_scroll = d->cur_scroll;
+    g.i0 = d->items.len;
+    g.r0 = p->prec->len;
+    g.c0 = d->clips.len;
+    g.x0 = d->xforms.len;
+    g.s0 = d->scrolls.len;
+    g.u0 = p->ulog != nullptr ? p->ulog->len : 0u;
+    g.ph = (uint8_t)ph;
+    m->si = p->segs->len;
+    embi_vec_push(p->segs, g);
+    m->ctxs = d->ctxs.len;
+    m->rec = p->rec != nullptr ? p->rec->len : 0u;
+    m->fx = d->fx.len;
+    m->planes = d->planes.len;
+    m->cpaths = d->cpaths.len;
+    m->curves = d->curves.len;
+    m->own_runs = d->own_runs.len;
+    m->fx_items = d->fx_items;
+    m->nrigid = p->nrigid;
+    m->nblend = p->nblend;
+    m->nbackdrop = p->nbackdrop;
+}
+
+static void seg_close(embi_pst *p, const seg_mark *m)
+{
+    const embi_dl *d = p->d;
+    embi_pseg *g = &p->segs->data[m->si];
+    g->i1 = d->items.len;
+    g->r1 = p->prec->len;
+    g->c1 = d->clips.len;
+    g->x1 = d->xforms.len;
+    g->s1 = d->scrolls.len;
+    g->u1 = p->ulog != nullptr ? p->ulog->len : 0u;
+    g->end = p->segs->len;
+    g->scroll_out = d->cur_scroll;
+    bool ok = p->ulog != nullptr && d->ctxs.len == m->ctxs && (p->rec != nullptr ? p->rec->len : 0u) == m->rec &&
+              d->fx.len == m->fx && d->planes.len == m->planes && d->cpaths.len == m->cpaths && d->curves.len == m->curves &&
+              d->own_runs.len == m->own_runs && d->fx_items == m->fx_items && p->nrigid == m->nrigid && p->nblend == m->nblend &&
+              p->nbackdrop == m->nbackdrop && embi_pseg_plain(p);
+    for (uint32_t r = g->r0; r < g->r1 && ok; r++) {
+        ok = (p->prec->data[r].flags & EMBI_PRF_FOCUSED) == 0; /* a caret blinks without a layout */
+    }
+    g->ok = ok ? 1u : 0u;
+    if (g->i0 == g->i1 && g->r0 == g->r1 && g->c0 == g->c1 && g->x0 == g->x1 && g->s0 == g->s1 && g->u0 == g->u1 &&
+        g->end == m->si + 1u && g->scroll_out == g->cur_scroll) {
+        p->segs->len = m->si; /* a part that paints nothing is not kept: walking it again is cheap, and most parts are such */
+    }
+}
+
+static void paint_unit_body(embi_pst *p, embi_pent u);
+
 /* Paints one unit of step 6: a z-index 0 context, or a positioned or table box with its own scope. */
 static void paint_unit(embi_pst *p, embi_pent u)
 {
@@ -1600,6 +1732,22 @@ static void paint_unit(embi_pst *p, embi_pent u)
         paint_ctx(p, k, u.ox, u.oy, u.xform, u.clip, p->cur_ctx);
         return;
     }
+    if (positioned(k) && seg_root(p, k)) {
+        if (p->keep != nullptr && embi_pkeep_copy(p, k, EMBI_SEG_UNIT, u.ox, u.oy, u.xform, u.clip)) {
+            return;
+        }
+        seg_mark m;
+        seg_open(p, k, EMBI_SEG_UNIT, u.ox, u.oy, u.xform, u.clip, &m);
+        paint_unit_body(p, u);
+        seg_close(p, &m);
+        return;
+    }
+    paint_unit_body(p, u);
+}
+
+static void paint_unit_body(embi_pst *p, embi_pent u)
+{
+    const embi_frag *k = u.f;
     uint32_t kclip = abs_clip(p, k, u.ox, u.oy, u.xform, u.clip);
     if (positioned(k)) {
         paint_pseudo(p, k, u.ox, u.oy, u.xform, u.clip);
@@ -1635,6 +1783,8 @@ static void walk_pos(embi_pst *p, const embi_frag *f, float ox, float oy, uint32
     p->keys.len = kmark;
 }
 
+static void walk_box(embi_pst *p, const embi_frag *k, float kx, float ky, uint32_t xf, uint32_t clip, int ph, bool flt);
+
 static void walk_child(embi_pst *p, const embi_frag *k, float ox, float oy, uint32_t xf, uint32_t clip, int ph)
 {
     if (is_stacking(p, k)) {
@@ -1656,6 +1806,22 @@ static void walk_child(embi_pst *p, const embi_frag *k, float ox, float oy, uint
     if (pos) {
         return; /* step 6 */
     }
+    if ((!flt || ph == PH_FLOAT) && seg_root(p, k)) {
+        if (p->keep != nullptr && embi_pkeep_copy(p, k, ph, kx, ky, xf, clip)) {
+            return;
+        }
+        seg_mark m;
+        seg_open(p, k, ph, kx, ky, xf, clip, &m);
+        walk_box(p, k, kx, ky, xf, clip, ph, flt);
+        seg_close(p, &m);
+        return;
+    }
+    walk_box(p, k, kx, ky, xf, clip, ph, flt);
+}
+
+/* One phase of the walk of box k (not a stacking context, not positioned), its border box at kx, ky. */
+static void walk_box(embi_pst *p, const embi_frag *k, float kx, float ky, uint32_t xf, uint32_t clip, int ph, bool flt)
+{
     if (ph == PH_BLOCK) {
         if (flt) {
             return;
@@ -1861,8 +2027,7 @@ static void paint_text_frag(embi_pst *p, const embi_frag *c, float lx, float ly,
         if (p->prec != nullptr && p->unrec != nullptr && c->box != nullptr) {
             const embi_element *el = embi_pb_frag_element(c);
             if (el != nullptr) {
-                bool added = false;
-                (void)embi_hashmap_ref(p->unrec, (uint64_t)(uintptr_t)el, 1, &added); /* keeps the control bits it may have */
+                unrec_write(p, el, 0, 0); /* keeps the control bits it may have */
             }
         }
         paint_text_frag_body(p, c, lx, ly, baseline, xf, clip);
@@ -2536,6 +2701,9 @@ bool embi_paint_begin(embi_pst *pp, embi_dl *d, const embi_layout_engine *e, con
     p.svgc = pp->svgc;
     p.ctl_phase = pp->ctl_phase;
     p.ctl_phase_replay = pp->ctl_phase_replay;
+    p.segs = pp->segs;
+    p.ulog = pp->ulog;
+    p.keep = pp->keep;
     if (p.sc != nullptr) {
         /* the vectors and maps of the walk are the caller's, kept from build to build (embi_paint_end gives them back) */
         p.pend = p.sc->pend;

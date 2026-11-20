@@ -595,6 +595,7 @@ static int incr_plan(embi_layout_engine *e, embi_lay_doc *ld, embi_document *doc
     ld->abs_gone = false;
     embi_style_delta d;
     embi_style_take_delta(e->style, doc, &d);
+    embi_lay_chg_delta(ld, &d); /* what paint keeps across layouts (lchange.c) */
 
     static int off = -1;
     if (off < 0) {

@@ -1,0 +1,571 @@
+/*
+ * Display lists built after layouts that copy the parts of the list before whose boxes the layouts kept
+ * (embi_paint_cache_keep_next, src/paint/incr.c keep_build). Every list must equal a full build (embi_dl_equal), and the
+ * counters say how much was copied.
+ */
+#include "paint_harness.h"
+
+#include "dom/dstr.h"
+#include "layout/box.h"
+#include "layout/fragment.h"
+
+#include <stdio.h>
+
+static embi_str S(const char *s)
+{
+    return (embi_str){s, (uint32_t)strlen(s)};
+}
+
+static void set_attr(ph *h, const char *id, const char *name, const char *v)
+{
+    embi_element *el = ph_id(h, id);
+    EMB_REQUIRE(el != nullptr);
+    EMB_REQUIRE(embi_el_set_attribute(el, S(name), embi_dstr_from_utf8(h->doc->slab, S(v))) == EMBI_DOM_OK);
+}
+
+static const embi_paint_cfg k_cfg = {nullptr, nullptr, 0xFF1A73E8u, 800.0f, 600.0f, 1.0f};
+
+/* Lays out, lets the cache keep parts and builds the whole list (no incremental patch). */
+static void keep_paint(ph *h, embi_paint_cache *c, embi_dl *out, bool keep)
+{
+    (void)embi_layout_document(h->eng, h->doc);
+    embi_paint_cache_keep_next(c, keep);
+    embi_paint_document_incr(c, out, h->eng, h->doc, &k_cfg, false);
+}
+
+/* Whether got equals a full build of the document (embi_paint_document: no cache, and the layout's records untouched). */
+static bool equals_full(ph *h, const embi_dl *got)
+{
+    embi_dl fresh;
+    embi_dl_init(&fresh);
+    embi_paint_document(&fresh, h->eng, h->doc, &k_cfg);
+    bool eq = embi_dl_equal(got, &fresh);
+    if (!eq) {
+        SDL_Log("  items got=%u fresh=%u clips %u/%u xforms %u/%u", got->items.len, fresh.items.len, got->clips.len,
+                fresh.clips.len, got->xforms.len, fresh.xforms.len);
+    }
+    embi_dl_free(&fresh);
+    return eq;
+}
+
+static const embi_frag *frag_of(const embi_frag *f, const embi_element *el)
+{
+    for (const embi_frag *k = embi_frag_first(f); k != nullptr; k = k->next) {
+        if (k->kind == EMBI_FK_BOX && k->box != nullptr && k->box->el == el && k->box->pe == 0 && k->inl == 0) {
+            return k;
+        }
+        if (k->kind != EMBI_FK_TEXT) {
+            const embi_frag *r = frag_of(k, el);
+            if (r != nullptr) {
+                return r;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static void rows_page(char *buf, size_t cap, int n, bool controls)
+{
+    size_t k = 0;
+    k += (size_t)snprintf(buf + k, cap - k,
+                          "<style>.row{height:14px;background:#eef;border-bottom:1px solid #ccc;padding-left:3px}"
+                          ".w{width:300px} .tall{height:30px} .red{background:#f00} .pos{position:relative;left:2px}"
+                          ".abs{position:absolute;right:0;top:0;width:40px;height:10px;background:#0f0}"
+                          "#sc{overflow:auto;height:80px} .ib{display:inline-block;width:12px;height:8px;background:#00f}"
+                          "#side{position:absolute;left:600px;top:10px;width:150px;background:#ffe}"
+                          "#grid{display:grid;grid-template-columns:var(--c,100px) 1fr} #list{display:flex;flex-direction:column}</style>"
+                          "<div id=side>side <b>bold</b><div id=sabs class=abs></div></div><div id=list>");
+    for (int i = 0; i < n; i++) {
+        k += (size_t)snprintf(buf + k, cap - k, "<div id=r%d class=row>row %d <span class=ib></span> <i id=t%d>text %d</i></div>",
+                              i, i, i, i);
+    }
+    k += (size_t)snprintf(buf + k, cap - k, "</div><div id=sc>");
+    for (int i = 0; i < 12; i++) {
+        k += (size_t)snprintf(buf + k, cap - k, "<div id=s%d class=row>scrolled %d</div>", i, i);
+    }
+    k += (size_t)snprintf(buf + k, cap - k,
+                          "</div><div id=grid><div id=g1 class=row>left</div><div id=g2 class=row>right</div></div>"
+                          "<div id=pr class=pos>positioned <div class=abs></div></div>");
+    if (controls) {
+        (void)snprintf(buf + k, cap - k, "<div id=form><input id=in value=typed> <button>press</button> <input type=checkbox checked></div>");
+    }
+}
+
+/* A box beside the list moves: the rows of the list are copied, the rest is walked. */
+EMB_TEST(a_moved_box_keeps_the_rest)
+{
+    char page[16384];
+    rows_page(page, sizeof page, 40, false);
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true); /* the builds note their parts from now on */
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    embi_paint_keep_stats st0;
+    embi_paint_cache_keep_stats(c, &st0);
+    EMB_CHECK_EQ_INT((int)st0.builds, 0);
+    /* row 35 grows: everything above it and the side box stay */
+    /* the box in the side panel moves: the rows of the list stay */
+    set_attr(&h, "sabs", "style", "top:30px");
+    keep_paint(&h, c, &out, true);
+    EMB_CHECK(equals_full(&h, &out));
+    embi_paint_keep_stats st;
+    embi_paint_cache_keep_stats(c, &st);
+    SDL_Log("moved box: parts %u items %u painted %u missed %u of %u", st.parts, st.items, st.painted, st.missed,
+            out.items.len);
+    EMB_CHECK_EQ_INT((int)st.builds, 1);
+    EMB_CHECK(st.parts >= 35u);
+    EMB_CHECK(st.items * 2u > out.items.len);
+    EMB_CHECK_EQ_INT((int)(st.items + st.painted), (int)out.items.len);
+    /* the same change back, and a call without the caller's leave: a full build */
+    set_attr(&h, "sabs", "style", "top:0");
+    keep_paint(&h, c, &out, false);
+    EMB_CHECK(equals_full(&h, &out));
+    embi_paint_cache_keep_stats(c, &st);
+    EMB_CHECK_EQ_INT((int)st.builds, 1);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Without a change the whole list is copied from its parts. */
+EMB_TEST(an_unchanged_layout_copies_everything_it_can)
+{
+    char page[16384];
+    rows_page(page, sizeof page, 20, false);
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true); /* the builds note their parts from now on */
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    keep_paint(&h, c, &out, true);
+    EMB_CHECK(equals_full(&h, &out));
+    embi_paint_keep_stats st;
+    embi_paint_cache_keep_stats(c, &st);
+    EMB_CHECK_EQ_INT((int)st.builds, 1);
+    EMB_CHECK_EQ_INT((int)st.missed, 0);
+    EMB_CHECK(st.items * 10u > out.items.len * 8u);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Generated changes: sizes, positions, new and removed rows, text, scroll offsets between layouts, a grid track. Every
+ * list equals a full build and the library's own check (verify mode 2: counted, not fatal) finds nothing. */
+/* Generated changes on page (with form controls when controls: their text comes from the cache's control text, which a list
+ * built elsewhere does not share, so then only the library's own check against a fresh build of the same cache runs). */
+static void generated(bool controls)
+{
+    embi_incr_set_verify(2);
+    uint32_t fails0 = embi_incr_verify_failures();
+    char page[16384];
+    rows_page(page, sizeof page, 30, controls);
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true); /* the builds note their parts from now on */
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    static const char *const cls[] = {"row", "row w", "row tall", "row red", "row pos", "row w tall", "row pos red"};
+    uint32_t rng = 7u, copied = 0u, added = 0u;
+    for (int step = 0; step < 400; step++) {
+        rng = rng * 1664525u + 1013904223u;
+        uint32_t r = (rng >> 8) % 10u, i = (rng >> 16) % 30u;
+        char id[16];
+        if (r < 4) {
+            snprintf(id, sizeof id, "r%u", i);
+            set_attr(&h, id, "class", cls[(rng >> 4) % 7u]);
+        } else if (r < 5) {
+            snprintf(id, sizeof id, "t%u", i);
+            char txt[24];
+            snprintf(txt, sizeof txt, "text %u", (rng >> 3) % 97u);
+            (void)embi_text_content_set(&ph_id(&h, id)->base, embi_dstr_from_utf8(h.doc->slab, S(txt)));
+        } else if (r < 6) {
+            snprintf(id, sizeof id, "r%u", i);
+            embi_element *row = ph_id(&h, id), *nd = nullptr;
+            if (embi_dom_create_element(h.doc, S("div"), &nd) == EMBI_DOM_OK) {
+                (void)embi_append_child(&nd->base, &embi_new_text_utf8(h.doc, S("added"))->base);
+                (void)embi_pre_insert(&ph_id(&h, "list")->base, &nd->base, &row->base);
+                added++;
+            }
+        } else if (r < 7 && added > 0) {
+            embi_node *n = ph_id(&h, "list")->base.first_child;
+            while (n != nullptr && (n->type != EMBI_NODE_ELEMENT || embi_el_id((embi_element *)n) != 0)) {
+                n = n->next;
+            }
+            if (n != nullptr) {
+                (void)embi_remove_child(&ph_id(&h, "list")->base, n);
+                added--;
+            }
+        } else if (r < 8) {
+            embi_frag *f = (embi_frag *)frag_of(embi_layout_root(h.eng, h.doc), ph_id(&h, "sc"));
+            if (f != nullptr) {
+                embi_layout_frag_set_scroll(h.eng, h.doc, f, 0.0f, (float)((rng >> 5) % 90u) + ((rng & 8u) != 0 ? 0.375f : 0.0f));
+            }
+        } else if (r < 9) {
+            char v[32];
+            snprintf(v, sizeof v, "--c:%upx", 60u + (rng >> 6) % 120u);
+            set_attr(&h, "grid", "style", v);
+        } else {
+            set_attr(&h, "sabs", "style", (rng & 64u) != 0 ? "top:30px" : "top:0");
+        }
+        keep_paint(&h, c, &out, true);
+        if (!controls && !equals_full(&h, &out)) {
+            SDL_Log("  differs after step %d (r=%u i=%u)", step, r, i);
+            EMB_REQUIRE(false);
+        }
+        embi_paint_keep_stats st;
+        embi_paint_cache_keep_stats(c, &st);
+        copied += st.parts > 0 ? 1u : 0u;
+    }
+    embi_paint_keep_stats st;
+    embi_paint_cache_keep_stats(c, &st);
+    SDL_Log("generated: %llu kept builds, %llu refused, %u with parts copied", (unsigned long long)st.builds,
+            (unsigned long long)st.refused, copied);
+    EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - fails0), 0);
+    EMB_CHECK(st.builds > 300u);
+    EMB_CHECK(copied > 300u);
+    embi_incr_set_verify(0);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+EMB_TEST(generated_layout_changes_equal_a_full_build)
+{
+    generated(false);
+}
+
+EMB_TEST(generated_layout_changes_with_form_controls)
+{
+    generated(true);
+}
+
+/* A change of the root font size moves every rem length: the list is built in full. */
+EMB_TEST(a_new_root_font_size_builds_in_full)
+{
+    char page[16384];
+    rows_page(page, sizeof page, 10, false);
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true); /* the builds note their parts from now on */
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    embi_element *html = embi_document_element(h.doc);
+    EMB_REQUIRE(html != nullptr);
+    EMB_REQUIRE(embi_el_set_attribute(html, S("style"), embi_dstr_from_utf8(h.doc->slab, S("font-size:20px"))) == EMBI_DOM_OK);
+    keep_paint(&h, c, &out, true);
+    EMB_CHECK(equals_full(&h, &out));
+    embi_paint_keep_stats st;
+    embi_paint_cache_keep_stats(c, &st);
+    EMB_CHECK_EQ_INT((int)st.builds, 0);
+    EMB_CHECK_EQ_INT((int)st.refused, 1);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* A record that someone else cleared after the last paint does not say what changed since that paint: the list is built in
+ * full. */
+EMB_TEST(a_record_cleared_by_someone_else_is_not_used)
+{
+    char page[16384];
+    rows_page(page, sizeof page, 10, false);
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    set_attr(&h, "sabs", "style", "top:30px");
+    (void)embi_layout_document(h.eng, h.doc);
+    (void)embi_layout_changes_clear(h.eng, h.doc);
+    keep_paint(&h, c, &out, true);
+    EMB_CHECK(equals_full(&h, &out));
+    embi_paint_keep_stats st;
+    embi_paint_cache_keep_stats(c, &st);
+    EMB_CHECK_EQ_INT((int)st.builds, 0);
+    EMB_CHECK_EQ_INT((int)st.refused, 1);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* ------------------------------------------------------------------ fragments their parent set again in place */
+
+/* The keep stats of the last build, after a layout and a build that may keep parts. */
+static embi_paint_keep_stats keep_once(ph *h, embi_paint_cache *c, embi_dl *out)
+{
+    keep_paint(h, c, out, true);
+    embi_paint_keep_stats st;
+    embi_paint_cache_keep_stats(c, &st);
+    return st;
+}
+
+/* Rows the layout cache gives back when their parent is laid out again (a flex column: plain blocks in block flow are laid
+ * out again with it, incr.c). */
+static const char *k_rows = "<div id=rows style=display:flex;flex-direction:column><div class=r>row a</div><div class=r>row b"
+                            "</div><div class=r>row c</div><div class=r>row d</div></div>";
+
+/* A row flex container stretches its items to the height of their line. When one item grows, the others, which the layout
+ * cache gives back, are stretched in place without being laid out (flex.c): their boxes are not in the layout's record, but
+ * their backgrounds must take the new height. The rows beside the container are still copied. */
+EMB_TEST(a_flex_item_stretched_in_place_is_painted_again)
+{
+    char page[2048];
+    snprintf(page, sizeof page,
+             "<style>html,body{margin:0} #fx{display:flex;gap:3px;background:#ffe} #fx>div{background:#cfc;padding:2px}"
+             ".r{height:12px;background:#eef}</style>"
+             "%s<div id=fx><div id=x1>one</div><div id=x2>two two</div><div id=x3>three</div></div>",
+             k_rows);
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    const embi_frag *x1 = frag_of(embi_layout_root(h.eng, h.doc), ph_id(&h, "x1"));
+    EMB_REQUIRE(x1 != nullptr);
+    const float h0 = x1->h;
+    set_attr(&h, "x2", "style", "height:42px");
+    embi_paint_keep_stats st = keep_once(&h, c, &out);
+    x1 = frag_of(embi_layout_root(h.eng, h.doc), ph_id(&h, "x1"));
+    SDL_Log("flex stretch: x1 %g -> %g, parts %u items %u painted %u reshaped %u", h0, x1->h, st.parts, st.items, st.painted,
+            st.reshaped);
+    EMB_CHECK(x1->h > h0 + 10.0f);
+    EMB_CHECK(equals_full(&h, &out));
+    EMB_CHECK_EQ_INT((int)st.builds, 1);
+    EMB_CHECK(st.reshaped >= 2u); /* x1 and x3 */
+    EMB_CHECK(st.parts >= 4u);    /* the rows */
+    /* and back: the items shrink in place */
+    set_attr(&h, "x2", "style", "");
+    st = keep_once(&h, c, &out);
+    EMB_CHECK(equals_full(&h, &out));
+    EMB_CHECK(st.reshaped >= 2u);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* A grid stretches the items of a row to its height; an item whose measuring layout is reused only gets the new height
+ * (grid.c). */
+EMB_TEST(a_grid_item_stretched_in_place_is_painted_again)
+{
+    char page[2048];
+    snprintf(page, sizeof page,
+             "<style>html,body{margin:0} #gr{display:grid;grid-template-columns:100px 100px;gap:2px;background:#eff}"
+             "#gr>div{background:#fcc;padding:2px;border:1px solid #933} .r{height:12px;background:#eef}</style>"
+             "%s<div id=gr><div id=g1>g1</div><div id=g2>g2</div><div id=g3>g3</div><div id=g4>g4</div></div>",
+             k_rows);
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    const float h0 = frag_of(embi_layout_root(h.eng, h.doc), ph_id(&h, "g1"))->h;
+    set_attr(&h, "g2", "style", "height:40px");
+    embi_paint_keep_stats st = keep_once(&h, c, &out);
+    const float h1 = frag_of(embi_layout_root(h.eng, h.doc), ph_id(&h, "g1"))->h;
+    SDL_Log("grid stretch: g1 %g -> %g, parts %u items %u painted %u reshaped %u", h0, h1, st.parts, st.items, st.painted,
+            st.reshaped);
+    EMB_CHECK(h1 > h0 + 10.0f);
+    EMB_CHECK(equals_full(&h, &out));
+    EMB_CHECK(st.reshaped >= 1u); /* g1 */
+    EMB_CHECK(st.parts >= 4u);
+    set_attr(&h, "g2", "style", "");
+    st = keep_once(&h, c, &out);
+    EMB_CHECK(equals_full(&h, &out));
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* An item stretched in place is painted again, but what it holds is where it was: the blocks inside it are copied. Items of
+ * a second flex line move down and are painted again. */
+EMB_TEST(a_stretched_item_keeps_its_content)
+{
+    char page[4096];
+    snprintf(page, sizeof page,
+             "<style>html,body{margin:0} #fx{display:flex;flex-wrap:wrap;width:300px;gap:2px} #fx>div{background:#cfc;width:90px}"
+             ".in{height:6px;margin:1px;background:#36c} .r{height:12px;background:#eef}</style>"
+             "%s<div id=fx><div id=x1><div class=in></div><div class=in></div></div><div id=x2>two</div><div id=x3>three</div>"
+             "<div id=x4><div class=in></div>four</div><div id=x5>five</div></div>",
+             k_rows);
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    set_attr(&h, "x2", "style", "height:50px");
+    embi_paint_keep_stats st = keep_once(&h, c, &out);
+    SDL_Log("stretched content: parts %u items %u painted %u reshaped %u", st.parts, st.items, st.painted, st.reshaped);
+    EMB_CHECK(equals_full(&h, &out));
+    EMB_CHECK(st.reshaped >= 2u);
+    EMB_CHECK(st.parts >= 6u); /* the two blocks inside x1, and the rows */
+    set_attr(&h, "x2", "style", "height:30px");
+    st = keep_once(&h, c, &out);
+    EMB_CHECK(equals_full(&h, &out));
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Generated size, margin, padding, display, font and position changes on a page of flex and grid containers (whose items are
+ * stretched in place), a table, a multi-column container, absolutely and relatively positioned boxes, floats and inline
+ * blocks. Every list built with kept parts equals a full build. */
+EMB_TEST(generated_changes_of_containers_equal_a_full_build)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    static const char *const page =
+        "<style>html,body{margin:0} .b{height:20px;background:#eef;border-bottom:1px solid #99c}"
+        ".rel{position:relative;top:3px;left:2px;background:#fde} #c1{position:relative;height:80px;background:#efe;margin:4px}"
+        ".sa{position:absolute;width:30px;height:10px;background:#f80} .sb{position:absolute;right:0;bottom:0;width:20px;"
+        "height:10px;background:#08f} .sf{position:absolute;top:2px;bottom:2px;right:30px;width:8px;background:#0a0}"
+        ".fl{float:left;width:40px;height:20px;background:#ccc} #fx{display:flex;gap:3px;background:#ffe}"
+        "#fx>div{background:#cfc;padding:2px} #fw{display:flex;flex-wrap:wrap;width:260px;background:#fef}"
+        "#fw>div{background:#ddf;width:80px;border:1px solid #66a} #gr{display:grid;grid-template-columns:1fr 1fr;gap:2px;"
+        "background:#eff} #gr>div{background:#fcc} .ib{display:inline-block;width:30px;height:12px;background:#a0a}"
+        "#mc{column-count:2;column-gap:10px;width:300px} td{background:#dde;padding:1px 3px} .in{height:5px;background:#369}</style>"
+        "<div id=top class=b>top</div>"
+        "<div id=c1><div id=in1 class=b>in1</div><div id=sa1 class=sa>sa</div><div id=in2 class=b>in2 <span class=rel id=r1>rel"
+        "</span></div><div id=sa2 class=sa>sa2</div><div class=sb>sb</div><div id=sf class=sf></div></div>"
+        "<div id=fl class=b><div class=fl id=f1></div><div class=fl></div>float text <span class=ib></span> "
+        "<span class=ib id=ib2></span> more</div>"
+        "<div id=fx><div id=x1>one<div class=in></div></div><div id=x2>two two</div><div id=x3 class=rel>three</div></div>"
+        "<div id=fw><div id=w1>w1</div><div id=w2>w2 w2</div><div id=w3><div class=in></div>w3</div><div id=w4>w4</div></div>"
+        "<div id=gr><div id=g1>g1</div><div id=g2>g2</div><div id=g3>g3<div class=in></div></div></div>"
+        "<div id=mc><p id=m1>col one text that is longer to flow into columns and more words here</p><p id=m2>more text</p></div>"
+        "<table><tr><td id=t1>a</td><td id=t2>b b</td></tr><tr><td>c</td><td id=t3>d</td></tr></table>"
+        "<div id=last class=b>last</div>";
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    static const char *const ids[] = {"top", "in1", "in2", "sa1", "sa2", "sf", "fl", "f1", "ib2", "x1", "x2", "x3", "w1", "w2",
+                                      "w3", "w4", "g1", "g2", "g3", "m1", "m2", "t1", "t2", "t3", "last", "r1", "c1"};
+    const uint32_t nids = sizeof ids / sizeof ids[0];
+    uint32_t rng = 77u, bad = 0u, reshaped = 0u, copied = 0u;
+    for (int step = 0; step < 700; step++) {
+        rng = rng * 1664525u + 1013904223u;
+        const char *id = ids[(rng >> 8) % nids];
+        char v[64];
+        switch ((rng >> 16) % 8u) {
+        case 0:
+            snprintf(v, sizeof v, "height:%upx", 10u + (rng >> 4) % 40u);
+            break;
+        case 1:
+            snprintf(v, sizeof v, "width:%upx", 20u + (rng >> 4) % 200u);
+            break;
+        case 2:
+            snprintf(v, sizeof v, "margin-top:%upx", (rng >> 4) % 20u);
+            break;
+        case 3:
+            snprintf(v, sizeof v, "padding:%upx", (rng >> 4) % 12u);
+            break;
+        case 4:
+            snprintf(v, sizeof v, "top:%upx;left:%upx", (rng >> 4) % 20u, (rng >> 9) % 20u);
+            break;
+        case 5:
+            snprintf(v, sizeof v, "display:%s", (rng & 16u) != 0 ? "none" : "block");
+            break;
+        case 6:
+            snprintf(v, sizeof v, "font-size:%upx", 8u + (rng >> 4) % 14u);
+            break;
+        default:
+            snprintf(v, sizeof v, "position:%s;top:%upx", (rng & 16u) != 0 ? "relative" : "static", (rng >> 4) % 9u);
+            break;
+        }
+        set_attr(&h, id, "style", v);
+        embi_paint_keep_stats st = keep_once(&h, c, &out);
+        reshaped += st.reshaped;
+        copied += st.parts > 0 ? 1u : 0u;
+        if (!equals_full(&h, &out)) {
+            if (bad < 4u) {
+                SDL_Log("  differs after step %d (%s: %s)", step, id, v);
+            }
+            bad++;
+        }
+    }
+    embi_paint_keep_stats st;
+    embi_paint_cache_keep_stats(c, &st);
+    SDL_Log("generated containers: %llu kept builds, %llu refused, %u with parts copied, %u parts reshaped, %u differ",
+            (unsigned long long)st.builds, (unsigned long long)st.refused, copied, reshaped, bad);
+    EMB_CHECK_EQ_INT((int)bad, 0);
+    EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - fails0), 0);
+    EMB_CHECK(st.builds > 600u);
+    EMB_CHECK(copied > 400u);
+    EMB_CHECK(reshaped > 20u);
+    embi_incr_set_verify(0);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* ------------------------------------------------------------------ the control text cache across kept builds */
+
+static void new_input(ph *h, embi_node *parent, const char *value, embi_element **out)
+{
+    embi_element *el = nullptr;
+    *out = nullptr;
+    EMB_REQUIRE(embi_dom_create_element(h->doc, S("input"), &el) == EMBI_DOM_OK);
+    EMB_REQUIRE(embi_el_set_attribute(el, S("value"), embi_dstr_from_utf8(h->doc->slab, S(value))) == EMBI_DOM_OK);
+    EMB_REQUIRE(embi_append_child(parent, &el->base) == EMBI_DOM_OK);
+    *out = el;
+}
+
+/* A control that leaves the document while only builds that keep parts run: its text goes from the cache (the cache stays
+ * bounded), while the text of a control whose items are copied stays (the copied items draw its runs). */
+EMB_TEST(control_text_is_bounded_across_kept_builds)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    ph h = ph_make("<style>.row{height:14px;background:#eef} #side{position:absolute;left:600px;top:10px;width:150px;"
+                   "background:#ffe} #keep,#list{display:flex;flex-direction:column}</style><div id=side>s</div>"
+                   "<div id=keep><div><input id=stay value=stays></div></div><div id=list><div class=row>a</div>"
+                   "<div class=row>b</div></div>",
+                   "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    EMB_CHECK_EQ_INT((int)embi_paint_cache_controls(c), 1);
+    embi_element *list = ph_id(&h, "list");
+    uint32_t most = 0, kept_parts = 0;
+    for (int i = 0; i < 200; i++) {
+        embi_element *inp = nullptr;
+        new_input(&h, &list->base, (i & 1) != 0 ? "hello" : "world", &inp);
+        EMB_REQUIRE(inp != nullptr);
+        embi_paint_keep_stats st = keep_once(&h, c, &out);
+        kept_parts += st.parts;
+        most = embi_paint_cache_controls(c) > most ? embi_paint_cache_controls(c) : most;
+        EMB_REQUIRE(embi_remove_child(&list->base, &inp->base) == EMBI_DOM_OK);
+        set_attr(&h, "side", "style", (i & 1) != 0 ? "top:30px" : "top:0");
+        st = keep_once(&h, c, &out);
+        kept_parts += st.parts;
+        most = embi_paint_cache_controls(c) > most ? embi_paint_cache_controls(c) : most;
+    }
+    embi_paint_keep_stats st;
+    embi_paint_cache_keep_stats(c, &st);
+    SDL_Log("control text: at most %u entries, %u at the end, %llu kept builds, %u parts copied (last: missed %u reshaped %u)",
+            most, embi_paint_cache_controls(c), (unsigned long long)st.builds, kept_parts, st.missed, st.reshaped);
+    EMB_CHECK_EQ_INT((int)st.builds, 400);
+    EMB_CHECK(kept_parts > 400u);
+    EMB_CHECK(most <= 3u);
+    EMB_CHECK_EQ_INT((int)embi_paint_cache_controls(c), 1); /* the input that stays, whose items were copied */
+    EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - fails0), 0);
+    embi_incr_set_verify(0);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+EMB_TEST_MAIN()

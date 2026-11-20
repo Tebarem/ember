@@ -179,6 +179,8 @@ double embi_doc_paint_ex(embi_doc *d, embi_dl *out, float vw, float vh, uint32_t
 /* What the caller knows changed that the layout does not say: mode is EMBI_TOUCH_FOCUSED (the caret of the focused control
  * blinked) or EMBI_TOUCH_CONTROLS (a form control changed). The next cached paint repaints those controls. */
 void embi_doc_paint_touch(embi_doc *d, int mode);
+/* The next paint after layouts may keep the parts of the list whose boxes the layouts kept (embi_paint_cache_keep_next). */
+void embi_doc_paint_keep(embi_doc *d, bool on);
 /* Updates the list on screen (list, its first *content_len items are the page) in place when the change since the last
  * cached paint is a patch of single elements: 1 when it did, with the page-px rects (x0, y0, x1, y1) of what changed in
  * *rects (valid until the next paint) and *content_len the new length of the page; 0 when it cannot (nothing changed). */

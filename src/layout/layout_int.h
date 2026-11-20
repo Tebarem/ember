@@ -395,6 +395,7 @@ typedef struct embi_lay_doc {
      * as the entry's layout left it, whatever the final passes did since. */
     bool ulog_on;                        /* the final pass of this run logs what it changes */
     EMBI_VEC(struct embi_lc_undo) ulog;
+    struct embi_lay_chg *chg; /* what the runs changed since the paint module last looked (lchange.c) */
 } embi_lay_doc;
 
 struct embi_layout_engine {

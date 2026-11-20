@@ -272,6 +272,53 @@ bool embi_layout_paint_restacked(embi_layout_engine *e, const embi_document *doc
                                  embi_element *const **stk, uint32_t *nstk);
 /* The paint module has painted: forget the dirty elements. */
 void embi_layout_paint_clean(embi_layout_engine *e, const embi_document *doc);
+
+/* What the layout runs of a document changed since the paint module last cleared the record (lchange.c), for a paint that keeps
+ * the items of what did not change across layouts. A box is in the record when it was laid out (its fragments may be new or
+ * different), when a fragment of it was changed in place (the final pass of a run: relative offsets, out-of-flow children, the
+ * overflow they add) and differs from what it was when the record was cleared, or when a change of its element's style or
+ * attributes may reach paint (the box and its subtree). Every box above one in the record is in it too (EMBI_LCH_BELOW). A box
+ * that is not in it was not laid out: it has the fragment it had then, with the same fragments below it, or the layout cache
+ * gave back another layout of it (another fragment, with that layout's fragments below it). Its own fragment may have been
+ * placed again by the layout of its parent, which does not always lay a child out again: moved, or given another size,
+ * margins or flags (a flex or grid item stretched in place, the height an absolutely positioned box fills). A user that keeps
+ * what it made from a fragment compares those itself (paint: embi_pshape). The record is conservative: a box that might have
+ * changed otherwise is in it. */
+typedef struct embi_lay_chg embi_layout_changes;
+enum {
+    EMBI_LCH_KEPT = 0,  /* not in the record */
+    EMBI_LCH_SELF = 1,  /* laid out, changed in place or restyled */
+    EMBI_LCH_BELOW = 2, /* a box below it is in the record */
+    EMBI_LCH_MOVED = 4, /* (embi_layout_change_of only) not in the record, but its parent was laid out: it may have been placed
+                         * again (moved or resized) */
+};
+/* The record of doc, or nullptr when everything may have changed (no record yet, a layout that made all the fragments again, or
+ * a record that grew past its bound). *serial is the record's serial: it moves with every clear, so the caller that cleared it
+ * last knows whether someone else did since. Valid until the next layout. */
+const embi_layout_changes *embi_layout_changes_get(embi_layout_engine *e, const embi_document *doc, uint64_t *serial);
+/* EMBI_LCH_* of box b (a box of the document's current box tree) in the record. */
+uint32_t embi_layout_change_of(const embi_layout_changes *ch, const struct embi_box *b);
+/* Starts a new record: the fragments as they are now are the reference. Returns the new serial (0 when the document has no
+ * layout state). */
+uint64_t embi_layout_changes_clear(embi_layout_engine *e, const embi_document *doc);
+/* Counters of the record of doc since it was last cleared (for the tests). */
+typedef struct embi_layout_changes_stats {
+    bool all;        /* everything may have changed */
+    uint32_t boxes;  /* boxes in the record (with the ones above them) */
+    uint32_t laid;   /* times a box was laid out */
+    uint32_t snaps;  /* fragments a final pass changed in place, whose contents were kept to be compared */
+    uint32_t differ; /* ... of which the ones that were found to differ */
+    uint32_t styled; /* boxes put in the record by a style or attribute change */
+} embi_layout_changes_stats;
+void embi_layout_changes_stats_get(embi_layout_engine *e, const embi_document *doc, embi_layout_changes_stats *out);
+/* The layout's calls that fill the record (lchange.c). */
+struct embi_lay_doc;
+struct embi_style_delta;
+void embi_lay_chg_all(struct embi_lay_doc *ld);
+void embi_lay_chg_laid(struct embi_lay_doc *ld, const struct embi_box *b);
+void embi_lay_chg_keep(struct embi_lay_doc *ld, struct embi_frag *f, bool ext);
+void embi_lay_chg_delta(struct embi_lay_doc *ld, const struct embi_style_delta *d);
+void embi_lay_chg_free(struct embi_lay_doc *ld);
 /* The epoch of the document's shaped runs: it changes whenever a layout freed runs that a display list may name, and a layout
  * state made again for the document has a new one. A list built at another epoch must not be read (compared, reused or
  * drawn). 0 when the document has no layout state; never 0 otherwise, and never repeated. */
