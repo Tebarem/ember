@@ -198,6 +198,8 @@ typedef struct embi_style_stats {
     size_t bytes;        /* interned styles, groups and custom maps (not the element slots) */
     size_t arena_bytes;  /* the engine arena: declared and canonical values, cached declarations */
     uint64_t share_hits, share_misses; /* style sharing cache lookups of non-root elements */
+    uint64_t share_xhits;              /* ... the hits of slots an earlier restyle pass stored (a new element equal to one it
+                                        * replaces takes its style without a cascade) */
     uint64_t match_hits;               /* elements that took the style of the matched-declarations cache */
     uint64_t pseudo_shared;            /* elements whose pseudo-element styles came from a sharing-cache slot */
 } embi_style_stats;

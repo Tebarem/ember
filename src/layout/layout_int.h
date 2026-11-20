@@ -395,6 +395,11 @@ typedef struct embi_lay_doc {
      * as the entry's layout left it, whatever the final passes did since. */
     bool ulog_on;                        /* the final pass of this run logs what it changes */
     EMBI_VEC(struct embi_lc_undo) ulog;
+    /* ---- adopt.c: the children of hosts of out-of-flow boxes that a surgery built, and what took them back ---- */
+    embi_hashmap adopt_fa, adopt_fb;     /* box -> the two halves of the digest of its element subtree */
+    uint32_t adopted;                    /* children the last update took back (embi_lay_oof_adopt) */
+    uint64_t adopt_total, adopted_boxes; /* ... since the state was made, and their boxes */
+    bool adopt_same;                     /* every child of that update took the old child at its place */
 } embi_lay_doc;
 
 struct embi_layout_engine {
@@ -1082,9 +1087,28 @@ bool embi_lay_rebuild_element(embi_lctx *c, embi_element *el, embi_box *old);
  * records its children, with one record (embi_lay_abspos_host), except where a line clamp leaves them out (linecl.c),
  * which records them one by one: after that (ld->lc_oof_skip) no host is kept. EMBI_OOF_NONE: old is not such a host (or
  * may not be kept), nothing was done; EMBI_OOF_FAILED: as embi_lay_rebuild_element failing; EMBI_OOF_REBUILT: el has the new
- * box (as embi_lay_rebuild_element succeeding); EMBI_OOF_KEPT: old stays with the new children. */
-enum { EMBI_OOF_NONE = 0, EMBI_OOF_FAILED, EMBI_OOF_REBUILT, EMBI_OOF_KEPT };
+ * box (as embi_lay_rebuild_element succeeding); EMBI_OOF_KEPT: old stays with the new children; EMBI_OOF_SAME: old stays,
+ * and each new child took the box subtree of the old child at its place (adopt.c): the box tree is the one laid out last,
+ * but for the elements of its boxes. */
+enum { EMBI_OOF_NONE = 0, EMBI_OOF_FAILED, EMBI_OOF_REBUILT, EMBI_OOF_KEPT, EMBI_OOF_SAME };
 int embi_lay_rebuild_oof(embi_lctx *c, embi_element *el, embi_box *old);
+/* adopt.c. The kept host's children change from the list olds to the newly built list news: returns the list the host
+ * takes, in which each new child whose element subtree and boxes equal an old child's is that old child (its boxes take the
+ * new elements, and the layout cache keeps their entries), and ends the entries of the old children nothing took. Records
+ * the digest of the element subtree of each new child it keeps (see adopt.c). */
+embi_box *embi_lay_oof_adopt(embi_lay_doc *ld, embi_box *olds, embi_box *news);
+/* Forgets the digest of b (its box subtree changed, or it went), or of b and every box above it. */
+void embi_lay_adopt_forget(embi_lay_doc *ld, const embi_box *b);
+void embi_lay_adopt_forget_up(embi_lay_doc *ld, const embi_box *b);
+/* Fragment f gets the scroll offset (sx, sy): a nonzero one is state outside the DOM, so the boxes above f lose their digests. */
+void embi_lay_adopt_scrolled(embi_lay_doc *ld, const embi_frag *f, float sx, float sy);
+/* Forgets every digest (with the cache's entries: lcache.c), and frees the tables. */
+void embi_lay_adopt_clear(embi_lay_doc *ld);
+void embi_lay_adopt_free(embi_lay_doc *ld);
+size_t embi_lay_adopt_bytes(const embi_lay_doc *ld);
+/* Turns taking old children back on or off (on by default; for tests and bisecting). */
+void embi_lay_set_adopt_enabled(bool on);
+bool embi_lay_adopt_enabled(void);
 /* Plans the next layout of ld from the style engine's delta: sets ld->plan and does the surgery. Returns the kind of
  * update: EMBI_LU_NONE or EMBI_LU_PAINT (the fragments stay as they are: no layout run), EMBI_LU_SURGERY (the tree was
  * patched: run the layout on it), EMBI_LU_FULL (rebuild). */

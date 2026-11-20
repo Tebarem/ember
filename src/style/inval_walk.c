@@ -521,8 +521,9 @@ static void light_up(pwalk *w)
 {
     for (uint32_t i = w->nlit; i < w->n; i++) {
         pframe *f = &w->st[i];
-        f->child_anc = embi_style_mix(i > 0 ? w->st[i - 1].child_anc : 0,
-                                      embi_style_anc_identity(w->ds, f->el, embi_style_identity_hash(f->el)));
+        uint64_t fanc = 0;
+        (void)embi_style_identities(w->ds, f->el, &fanc);
+        f->child_anc = embi_style_mix(i > 0 ? w->st[i - 1].child_anc : 0, fanc);
         embi_bloom_push(&w->e->bloom, f->el);
         w->ds->lit++;
     }
@@ -638,7 +639,8 @@ static void walk_root(pwalk *w, embi_element *root)
     if (!force && fl == 0) {
         return;
     }
-    uint64_t ident = embi_style_identity_hash(root);
+    uint64_t rootanc = 0;
+    uint64_t ident = embi_style_identities(ds, root, &rootanc);
     const embi_style *rs = (const embi_style *)root->style;
     const embi_custom_map *imap = e->init != nullptr ? e->init->custom : nullptr;
     const embi_custom_map *romap = embi_style_map_of(rs, imap), *rmap = romap;
@@ -666,7 +668,7 @@ static void walk_root(pwalk *w, embi_element *root)
     w->n = 0;
     w->nlit = 0;
     w->ncover = 0;
-    push_frame(w, root, rs, rmap, romap, true, embi_style_mix(0, embi_style_anc_identity(ds, root, ident)), kids, all, kinval, rcustom,
+    push_frame(w, root, rs, rmap, romap, true, embi_style_mix(0, rootanc), kids, all, kinval, rcustom,
                rmask);
     while (w->n > 0) {
         pframe *top = &w->st[w->n - 1];
@@ -708,7 +710,7 @@ static void walk_root(pwalk *w, embi_element *root)
         }
         const embi_style *parent = top->style;
         bool lit = false; /* the frames are lit and cident, anc are known */
-        uint64_t anc = 0, cident = 0;
+        uint64_t anc = 0, cident = 0, canc = 0;
         const embi_style *cs = (const embi_style *)ce->style;
         const embi_custom_map *pmap = top->map, *comap = embi_style_map_of(cs, top->omap), *cmap = comap;
         bool cchanged = false, ccustom = false;
@@ -737,7 +739,7 @@ static void walk_root(pwalk *w, embi_element *root)
                 top = &w->st[w->n - 1];
                 lit = true;
                 anc = top->child_anc;
-                cident = embi_style_identity_hash(ce);
+                cident = embi_style_identities(ds, ce, &canc);
                 ds->lit++;
             }
             cs = kept != nullptr ? kept : embi_style_enter_element(e, ds, ce, parent, pmap, top->omap, false, anc, cident);
@@ -759,7 +761,7 @@ static void walk_root(pwalk *w, embi_element *root)
         if (!ckids && (cf & EMBI_IVD_SUB) == 0) {
             continue; /* restyled, nothing changed for its children and nothing below is marked */
         }
-        push_frame(w, ce, cs, cmap, comap, lit, lit ? embi_style_mix(anc, embi_style_anc_identity(ds, ce, cident)) : 0, ckids, call,
+        push_frame(w, ce, cs, cmap, comap, lit, lit ? embi_style_mix(anc, canc) : 0, ckids, call,
                    ckinval, ccustom, cmask);
     }
 }
@@ -767,7 +769,9 @@ static void walk_root(pwalk *w, embi_element *root)
 void embi_style_partial_pass(embi_style_engine *e, embi_docstate *ds, embi_document *doc)
 {
     e->pass_no++;
-    embi_style_cache_clear(e);
+    /* the sharing slots of the last passes stay; the other caches are of this pass */
+    embi_style_share_pass(e, ds);
+    embi_style_match_cache_clear(e);
     embi_sel_ctx_init(&e->selctx, nullptr, e->hooks.state != nullptr ? &e->hooks : nullptr);
     embi_bloom_clear(&e->bloom);
     pwalk w;

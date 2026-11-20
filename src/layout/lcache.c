@@ -798,6 +798,7 @@ void embi_lay_lc_free(embi_lay_doc *ld)
     seg_drop(ld, ld->lcseg.len);
     embi_vec_free(&ld->lcseg);
     embi_vec_free(&ld->ulog);
+    embi_lay_adopt_free(ld);
     ld->ulog_on = false;
     ld->lc_on = false;
     ld->lc_keep = false;
@@ -815,7 +816,7 @@ void embi_lay_lc_mem(const embi_lay_doc *ld, embi_lc_mem *out)
     out->states = LC_VBYTES(ld->lcs) + LC_VBYTES(ld->lcg);
     out->refs = LC_VBYTES(ld->lcref);
     out->maps = ((size_t)ld->lcmap.cap + ld->lcf.cap) * sizeof(embi_hash_slot) + LC_VBYTES(ld->lcr) + LC_VBYTES(ld->lct) +
-                LC_VBYTES(ld->lcstk) + LC_VBYTES(ld->lcgrave) + LC_VBYTES(ld->lcseg);
+                LC_VBYTES(ld->lcstk) + LC_VBYTES(ld->lcgrave) + LC_VBYTES(ld->lcseg) + embi_lay_adopt_bytes(ld);
     for (uint32_t i = 0; i < ld->lcseg.len; i++) {
         out->seg += seg_bytes(&ld->lcseg.data[i]);
     }
@@ -980,6 +981,7 @@ static void ent_kill(embi_lay_doc *ld, const embi_box *b)
 
 void embi_lay_lc_dirty(embi_lay_doc *ld, const embi_box *b)
 {
+    embi_lay_adopt_forget_up(ld, b); /* the digests of the children above no longer describe their boxes (adopt.c) */
     if (embi_hashmap_len(&ld->lcmap) == 0) {
         return;
     }
@@ -990,6 +992,12 @@ void embi_lay_lc_dirty(embi_lay_doc *ld, const embi_box *b)
 
 void embi_lay_lc_dirty_subtree(embi_lay_doc *ld, const embi_box *b)
 {
+    if (b != nullptr && embi_hashmap_len(&ld->adopt_fa) != 0) {
+        for (embi_box *x = (embi_box *)(uintptr_t)b; x != nullptr; x = walk_next(b, x)) {
+            embi_lay_adopt_forget(ld, x);
+        }
+        embi_lay_adopt_forget_up(ld, b->parent);
+    }
     if (embi_hashmap_len(&ld->lcmap) == 0 || b == nullptr) {
         return;
     }
@@ -1004,6 +1012,11 @@ void embi_lay_lc_dirty_subtree(embi_lay_doc *ld, const embi_box *b)
 
 void embi_lay_lc_kill_subtree(embi_lay_doc *ld, const embi_box *b)
 {
+    if (b != nullptr && embi_hashmap_len(&ld->adopt_fa) != 0) {
+        for (embi_box *x = (embi_box *)(uintptr_t)b; x != nullptr; x = walk_next(b, x)) {
+            embi_lay_adopt_forget(ld, x);
+        }
+    }
     if (embi_hashmap_len(&ld->lcmap) == 0 || b == nullptr) {
         return;
     }

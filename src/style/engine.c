@@ -401,6 +401,11 @@ void embi_style_forget_document(embi_style_engine *e, embi_document *doc)
 void embi_style_cache_clear(embi_style_engine *e)
 {
     embi_style_share_clear(e);
+    embi_style_match_cache_clear(e);
+}
+
+void embi_style_match_cache_clear(embi_style_engine *e)
+{
     embi_style_cswap_clear(e);
     if (!e->mcache_used) {
         return;
@@ -433,6 +438,7 @@ void embi_style_engine_stats(const embi_style_engine *e, embi_style_stats *out)
     out->share_hits = e->cache_hits;
     out->match_hits = e->mcache_hits;
     out->share_misses = e->cache_misses;
+    out->share_xhits = e->cache_xhits;
     out->pseudo_shared = e->pseudo_shared;
     out->arena_bytes = 0;
     for (const embi_arena_block *b = e->arena.first; b != nullptr; b = b->next) {
