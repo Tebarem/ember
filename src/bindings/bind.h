@@ -255,6 +255,9 @@ struct embi_bind_ctx {
     embi_arena arena;        /* scratch memory of the current scopes */
     embi_bind_obj **wrapped; /* records of node wrappers (not strong references) */
     uint32_t nwrapped, cap_wrapped;
+    /* wrapped[young_from..nwrapped) are the records listed since the last collection; the ones before it survived a
+     * collection, so in a generational heap their wrappers are old (bind.c bind_root). */
+    uint32_t young_from;
     embi_bind_obj *bo_spare; /* records of node wrappers that died, for the next ones (linked through owner) */
     uint32_t nbo_spare;
     /* The wrappers of detached nodes with the root of their tree, listed by each collection's root pass and kept
@@ -263,6 +266,10 @@ struct embi_bind_ctx {
     uint32_t ngroups, cap_groups;
     bool groups_sorted;
     uint32_t group_sorts;
+    /* Root passes by kind (bind.c bind_root): minor ones that listed only the young records, minor ones whose tree
+     * searches ran over budget and fell back to the full listing, and partial ones (the start of an incremental major). */
+    uint32_t young_passes, young_fallbacks, partial_passes;
+    uint32_t dead_relinks; /* nodes whose dead, unswept wrapper was replaced by a new one (embi_bind_node_value) */
     uint32_t epoch;          /* GC epoch, bumped by every root pass */
     embi_js_value win_event; /* window.event: the event whose listener runs (kept alive by the dispatch) */
     bool has_win_event;

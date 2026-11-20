@@ -322,6 +322,7 @@ void embi_js_root_add(embi_js_runtime *rt, embi_js_root_fn fn, void *user)
 
 void embi_js_root_remove(embi_js_runtime *rt, embi_js_root_fn fn, void *user)
 {
+    embi_js_gc_forget(rt, user);
     for (uint32_t i = 0; i < rt->roots.len; i++) {
         if (rt->roots.data[i].fn == fn && rt->roots.data[i].user == user) {
             rt->roots.data[i] = rt->roots.data[rt->roots.len - 1u];

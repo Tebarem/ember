@@ -1,7 +1,7 @@
 /*
  * Atom table: one interned string per content per runtime. Open addressing with linear probing,
  * keyed by the cached string hash. Atoms are permanent in J1, so the collector marks every atom
- * as a root (see gc.c).
+ * as a root (see gc.c); a minor collection marks only the ones interned since the last collection (fresh).
  */
 #include "js/runtime.h"
 #include "js/string.h"
@@ -17,6 +17,7 @@ void embi_js_atoms_init(embi_js_atoms *a)
 
 void embi_js_atoms_free(embi_js_atoms *a)
 {
+    embi_vec_free(&a->fresh);
     embi_free(a->slots, (size_t)a->cap * sizeof *a->slots);
     memset(a, 0, sizeof *a);
 }
@@ -73,6 +74,7 @@ embi_js_string *embi_js_atom_intern(embi_js_runtime *rt, embi_js_string *s)
     s->hdr.flags |= EMBI_JS_FLAG_ATOM;
     slots_place(a->slots, a->cap, s, hash);
     a->count++;
+    embi_vec_push(&a->fresh, s);
     return s;
 }
 

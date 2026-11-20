@@ -512,6 +512,163 @@ EMB_TEST(bind_detached_tree_wrappers_live_together_and_group_once)
     env_done(&e);
 }
 
+/* Detached trees across many minor collections and incremental majors: the young root pass (only the records listed since
+ * the last collection, with each of their trees searched for a marked wrapper) and the partial pass that starts an
+ * incremental collection must keep exactly what full stop-the-world passes keep. The script holds some trees by one
+ * node, gives old held trees new young wrappers, splits trees, connects and disconnects them, and reads every expando
+ * back at the end: a wrapper dropped while its tree lived would come back without its expando. */
+static const char gen_src[] =
+    "var held = [], sig = [];"
+    "function tree(i) { var r = document.createElement('div'); var a = document.createElement('a');"
+    "  var b = document.createElement('b'); r.append(a, b); r.x = 'r' + i; a.x = 'a' + i; b.x = 'b' + i; return r; }"
+    /* Big trees built by innerHTML, each held by its last leaf: the leaf's wrapper gets old, then young wrappers of its
+     * ancestors join; garbage trees of the same kind hold young wrappers only, and a minor collection's search for a marked
+     * wrapper in one runs over its budget (few wrappers are listed yet). */
+    "var big = [], uid = 0;"
+    "for (var it = 0; it < 14; it++) { var root = document.createElement('div');"
+    "  root.innerHTML = '<p><i></i><b></b></p>'.repeat(2500); var leaf = root.lastChild.lastChild;"
+    "  leaf.mark = 'm' + (++uid); big.push(leaf); if (big.length > 4) big.shift(); root = null;"
+    "  var junk = []; for (var k = 0; k < 6000; k++) junk.push({k: k, s: 'j' + k}); junk = null;"
+    "  var h = big[(it * 3) % big.length]; var n = h.parentNode, d = 0;"
+    "  while (n && d < 4) { if (n.stamp === undefined) n.stamp = h.mark + '.' + d; n = n.parentNode; d++; }"
+    "  var g2 = document.createElement('div'); g2.innerHTML = '<p><i></i></p>'.repeat(900); g2.lastChild.lastChild.y = 1;"
+    "  g2 = null; junk = []; for (var k = 0; k < 3000; k++) junk.push({k: k}); junk = null; }"
+    "for (var round = 0; round < 60; round++) {"
+    "  for (var i = 0; i < 150; i++) { var r = tree(round * 1000 + i);"
+    "    if (i % 5 == 0) held.push(r.lastChild);"
+    "    if (i % 7 == 0) document.body.appendChild(r);"
+    "    if (i % 11 == 0 && held.length > 3) { var h = held[held.length - 3].parentNode || held[held.length - 3];"
+    "      h.appendChild(document.createElement('i')).x = 'late' + round + '.' + i; }"
+    "    if (i % 13 == 0 && held.length > 0) { var g = held[(i * 7 + round) % held.length].parentNode;"
+    "      if (g && g.firstChild && g.firstChild !== g.lastChild) { var cut = g.firstChild; cut.remove(); cut.y = 'cut' + i;"
+    "        if (i % 26 == 0) held.push(cut); } }"
+    "    r = null; }"
+    "  var junk = []; for (var k = 0; k < 4000; k++) junk.push({k: k, s: 'j' + k}); junk = null;"
+    "  if (round % 4 == 3) { var kids = document.body.childNodes; while (kids.length > 0) kids[0].remove(); }"
+    "}"
+    "for (var h of held) { var p = h.parentNode; var row = [h.x, h.y, p ? p.x : '-'];"
+    "  if (p) for (var c = p.firstChild; c; c = c.nextSibling) row.push(c.x, c.y);"
+    "  sig.push(row.join(',')); }"
+    "for (var l of big) { var row = [l.mark]; for (var a = l.parentNode; a; a = a.parentNode) row.push(a.stamp);"
+    "  sig.push(row.join('/')); }"
+    "sig.join('|')";
+
+static void gen_run(int mode, char *res, size_t cap, embi_bind_ctx *counters)
+{
+    env e;
+    env_init(&e, false);
+    if (mode == 1) {
+        embi_js_gc_set_generational(e.rt, false);
+    } else if (mode == 2) {
+        embi_js_gc_set_incremental(e.rt, 0, 1.0);
+    } else if (mode == 3) {
+        embi_js_gc_set_stress(e.rt, 211);
+    } else if (mode == 4) {
+        embi_js_gc_set_incremental(e.rt, 4096, 1.0);
+        embi_js_gc_set_stress_incremental(e.rt, 97);
+    }
+    /* what the setup ran (it may have started an incremental collection) does not count */
+    e.c->young_passes = e.c->young_fallbacks = e.c->partial_passes = 0;
+    embi_js_value v = embi_js_eval(embi_bind_realm(e.c), gen_src, sizeof gen_src - 1, "gen.js", 0);
+    embi_js_gc_set_stress(e.rt, 0);
+    res[0] = '\0';
+    if (v == EMBI_JS_EXCEPTION || !embi_js_is_string(v)) {
+        embi_js_exception_clear(e.rt);
+        SDL_strlcpy(res, "threw", cap);
+    } else {
+        embi_sb sb = {0};
+        embi_js_str_append_utf8(embi_js_as_string(v), &sb);
+        SDL_strlcpy(res, embi_sb_cstr(&sb), cap);
+        embi_sb_free(&sb);
+    }
+    if (counters) {
+        counters->young_passes = e.c->young_passes;
+        counters->young_fallbacks = e.c->young_fallbacks;
+        counters->partial_passes = e.c->partial_passes;
+    }
+    env_done(&e);
+}
+
+EMB_TEST(bind_young_and_partial_root_passes_keep_what_full_passes_keep)
+{
+    static char want[1 << 18], got[1 << 18];
+    static embi_bind_ctx counters;
+    gen_run(1, want, sizeof want, nullptr); /* no generations: every pass is a full one */
+    EMB_CHECK(SDL_strcmp(want, "threw") != 0);
+    EMB_CHECK(SDL_strstr(want, "late") != nullptr && SDL_strstr(want, "cut") != nullptr);
+    EMB_CHECK(SDL_strstr(want, "m14/") != nullptr);
+    gen_run(0, got, sizeof got, &counters);
+    EMB_CHECK(SDL_strcmp(want, got) == 0);
+    EMB_CHECK(counters.young_passes > 0u);
+    EMB_CHECK(counters.partial_passes > 0u);
+    gen_run(2, got, sizeof got, &counters);
+    EMB_CHECK(SDL_strcmp(want, got) == 0);
+    /* without incremental majors, the big garbage trees meet minor collections: their searches run over budget */
+    EMB_CHECK(counters.young_passes > 0u && counters.young_fallbacks > 0u && counters.partial_passes == 0u);
+    gen_run(3, got, sizeof got, &counters);
+    EMB_CHECK(SDL_strcmp(want, got) == 0);
+    EMB_CHECK(counters.young_passes > 0u);
+    gen_run(4, got, sizeof got, &counters); /* incremental collections under the stress hook */
+    EMB_CHECK(SDL_strcmp(want, got) == 0);
+    EMB_CHECK(counters.young_passes > 0u && counters.partial_passes > 0u);
+}
+
+/* A wrapper that a collection found dead is not handed out again while it waits for the lazy sweep (minor collections
+ * carry unswept pages over): the node gets a new wrapper, and its tree is not freed under it when the old one is
+ * finalized. */
+static EMB_TEST_NOIPA void scrub_stack(void)
+{
+    volatile uint8_t pad[16384];
+    for (size_t i = 0; i < sizeof pad; i++) {
+        pad[i] = 0;
+    }
+}
+
+/* One minor collection, from an allocation of a large cell: it takes no page from a size class, so no queued page is
+ * swept for it. */
+static EMB_TEST_NOIPA void one_minor(env *e)
+{
+    static char buf[40000];
+    SDL_memset(buf, 'q', sizeof buf - 1);
+    embi_js_gc_set_stress(e->rt, 1);
+    (void)embi_js_str_new_utf8(e->rt, buf, sizeof buf - 1);
+    embi_js_gc_set_stress(e->rt, 0);
+}
+
+EMB_TEST(bind_dead_unswept_wrapper_is_replaced)
+{
+    env e;
+    env_init(&e, false);
+    embi_js_gc_set_incremental(e.rt, 0, 1.0);
+    embi_js_gc(e.rt);
+    EMB_CHECK(js_true(&e, "var d = document.body.appendChild(document.createElement('div'));"
+                          "d.appendChild(document.createElement('span')).x = 'old'; d.x = 'old'; true"));
+    embi_node *body = e.doc->base.first_child->last_child;
+    embi_node *n = body->last_child;
+    EMB_CHECK(n != nullptr && n->wrapper != nullptr && n->first_child != nullptr);
+    EMB_CHECK(js_true(&e, "d.remove(); d = null; true"));
+    scrub_stack();
+    size_t minors = e.rt->heap.minor_count;
+    one_minor(&e);
+    EMB_CHECK(e.rt->heap.minor_count == minors + 1u);
+    embi_bind_obj *old = n->wrapper;
+    EMB_CHECK(old != nullptr && embi_js_cell_dead(e.rt, &old->obj->hdr));
+    uint32_t relinks = e.c->dead_relinks;
+    embi_js_value v = embi_bind_node_value(e.c, n);
+    EMB_CHECK(e.c->dead_relinks == relinks + 1u);
+    EMB_CHECK(!embi_js_cell_dead(e.rt, embi_js_as_cell(v)));
+    EMB_CHECK(n->wrapper != old);
+    uint32_t id = embi_js_persistent_new(e.rt, v);
+    /* The old wrappers are finalized; the tree stays, owned by the new wrapper, which has no expando. */
+    embi_js_gc(e.rt);
+    embi_js_gc(e.rt);
+    EMB_CHECK(embi_bind_node_value(e.c, n) == embi_js_persistent_get(e.rt, id));
+    EMB_CHECK(n->first_child != nullptr && n->first_child->type == EMBI_NODE_ELEMENT);
+    EMB_CHECK(embi_js_is_undefined(embi_js_get(e.rt, embi_js_as_object(embi_js_persistent_get(e.rt, id)), embi_js_key_c(e.rt, "x"))));
+    embi_js_persistent_free(e.rt, id);
+    env_done(&e);
+}
+
 /* Assignments to a DOMStringMap. The assignment of a string key to the map itself, with the key on no prototype, goes
  * straight to the named setter (dataset_sets counts those); every other one takes the ordinary [[Set]] steps. The
  * expected results are what the ordinary steps give, case by case. */
