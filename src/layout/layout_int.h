@@ -192,7 +192,8 @@ void embi_lay_pool_free(embi_lay_pool *p, void *e, size_t sz);
 void embi_lay_pool_destroy(embi_lay_pool *p);
 
 typedef struct embi_lay_ssum {
-    const embi_style *key;
+    const embi_style *key; /* embi_style_values_key of the styles it is for, with kser */
+    uint32_t kser;
     uint16_t disp, pos, flt, ox, oy; /* keywords: display (block when not a keyword), position, float, overflow-x/y (0: none) */
     int32_t zi;                      /* z-index when it is an integer */
     bool zauto;                      /* z-index is auto */
@@ -217,6 +218,7 @@ typedef struct embi_lay_ssum {
                                       * writing mode): not a link of a partial relayout's chain (incr.c) */
 } embi_lay_ssum;
 #define EMBI_SSUM_N 256u /* initial size of the table; it doubles at half load */
+#define EMBI_SSUM_MAX 8192u /* past this size, a table at half load is emptied instead (the styles of most entries are gone) */
 
 /* CF1: a box the last surgery built again (an entry of embi_lay_doc.reb) and, when it replaced a recorded box of the same
  * style, that box's fragment and record (index + 1 in precs): the partial relayout starts at the new box itself. */
@@ -251,8 +253,9 @@ typedef struct embi_lay_doc {
     const embi_frag *keep_icb;
     uint32_t keep_walks; /* the calls that had to walk the fragments for them (a count for the tests) */
     embi_lay_pool pool;                /* tents and analyses (see embi_lay_pool) */
-    embi_lay_ssum *stab;               /* open-addressed table by style pointer (position.c); emptied with the box tree */
+    embi_lay_ssum *stab;               /* open-addressed table by style values key (position.c); emptied with the box tree */
     uint32_t stab_n, stab_cnt;
+    uint64_t stab_ser0;                /* embi_style_serial_now when the table was last emptied */
     struct { embi_atom a; uint16_t ns; uint8_t f; } tagc[256]; /* box.c: what the element names mean (tag_flags), by atom; atoms never change */
     embi_ifc_slot ifc_pool[EMBI_IFC_POOL_DEPTH][EMBI_IFC_SLOTS];
     uint32_t ifc_depth;
@@ -272,8 +275,6 @@ typedef struct embi_lay_doc {
     uint64_t t_epoch;
     float t_vw, t_vh, t_sb;
     uint32_t t_depth;
-    uint64_t deep_epoch;   /* the style epoch deep was computed at (0: not computed) */
-    bool deep;             /* the DOM is nested deeper than EMBI_LAY_INLINE_DEPTH (valid at deep_epoch) */
     uint32_t builds;       /* how many times the box tree was built (embi_layout_tree_builds) */
     bool has_images;       /* the build asked the embedder for an image size */
     bool has_sticky;       /* the built tree has a position: sticky box (position.c walks for them only then) */
@@ -373,6 +374,7 @@ typedef struct embi_lay_doc {
     uint32_t lc_rput;                    /* ... the fragment records the hits wrote back in it */
     uint32_t lc_rvisit;                  /* ... the references their write-backs visited (a count for the tests) */
     uint32_t lc_compacts;                /* the times the entries' arrays were compacted (a count for the tests) */
+    uint32_t flex_pre;                   /* stretched flex items measured at their stretched width (flex.c, a count for the tests) */
     uint32_t lc_evicted;                 /* the entries removed by the compactions for their age (a count for the tests) */
     uint32_t lc_compact_drops;           /* the compactions that dropped the whole cache (a count for the tests) */
     uint32_t lc_compact_unordered;       /* the compactions whose ranges could not move in the entries' order (for the tests) */
@@ -498,6 +500,9 @@ typedef struct embi_lctx {
     bool via_flow;
     embi_clamp cl; /* the line clamp of the BFC being laid out (linecl.c) */
     float cl_limit; /* the block size limit (content box) of the block container laid out last: height and max-height, else infinity */
+    /* The box whose fragments embi_lay_clear_before was asked to clear, until its layout starts (embi_lay_box): a hit of the
+     * layout cache gives every box of the subtree its fragment back, so the clear is needed only for a layout. */
+    embi_box *clear_box;
 } embi_lctx;
 
 /* Elements nested deeper than this get no box, in every build: the recursion of the box builder and of
@@ -948,6 +953,9 @@ bool embi_lay_ratio_content(const embi_lctx *c, const embi_box *b);
  * the box's own previous layout that nothing attaches (the root fragment has no parent) go to the
  * document's free list, so a pass that is thrown away costs no new fragments. */
 void embi_lay_clear_frags(embi_lctx *c, embi_box *b);
+/* As embi_lay_clear_frags, for a box whose layout (embi_lay_box) comes next: while the layout cache is on, the clear is
+ * left to that layout, which skips it when the cache gives the subtree back (each box gets its fragment back then). */
+void embi_lay_clear_before(embi_lctx *c, embi_box *b);
 /* True when the fragment tree of box b (a plain block-flow box) is the same whatever height it is given,
  * except for its own border-box height: nothing in its subtree reads a definite height of its
  * containing block (no percentage, calc or keyword height, min-height or max-height, no out-of-flow or
@@ -956,6 +964,10 @@ void embi_lay_clear_frags(embi_lctx *c, embi_box *b);
  * that is stretched in the block axis, or laid out first without a height and then in a row of a given
  * height, can then reuse its first layout and only change its height (W3p). Cached on the box. */
 bool embi_lay_height_independent(const embi_lctx *c, embi_box *b);
+/* True when b or a box below it is a scroll container with overflow: auto on an axis, whose layout starts from the scrollbar
+ * gutters its last layout in the run needed (block.c): the result of a later layout of such a subtree can depend on which
+ * layouts of it came before. The marks are made once per layout run (lcache.c). */
+bool embi_lay_gutter_below(const embi_lctx *c, const embi_box *b);
 
 /* Flex containers (flex.c, W3e). embi_lay_flex lays out the container as a block box whose content
  * is the flex layout: block_pass (block.c) calls embi_flex_content for the content of a flex
@@ -1166,7 +1178,9 @@ void embi_lay_frag_shift(const embi_lctx *c, const embi_box *b, float *dx, float
 typedef struct embi_lc_mark {
     uint32_t slot, pos0, nrects0, ih_need0, t0;
 } embi_lc_mark;
-bool embi_lay_lc_get(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *out, embi_lc_mark *m);
+/* clear: the fragments of b's subtree are to be cleared before it is laid out (embi_lay_clear_before): a hit clears only
+ * what it does not give back. */
+bool embi_lay_lc_get(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *out, embi_lc_mark *m, bool clear);
 void embi_lay_lc_put(embi_lctx *c, embi_box *b, const embi_cs *cs, const embi_lres *out, const embi_lc_mark *m);
 /* Starts a layout run (on: the cache is used). The entries of the earlier runs stay (ld->lc_keep) unless embi_lay_lc_drop
  * dropped them; embi_lay_lc_end ends the run and keeps them for the next one, embi_lay_lc_free frees it all. */

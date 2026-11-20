@@ -454,4 +454,89 @@ EMB_TEST(layout_changes_kept_moved_and_changed)
     lh_free(&h);
 }
 
+static bool self_of(lh *h, const char *id)
+{
+    uint64_t serial = 0;
+    const embi_layout_changes *ch = embi_layout_changes_get(h->eng, h->doc, &serial);
+    const embi_element *el = lh_id(h, id);
+    EMB_CHECK(ch != nullptr && el != nullptr && el->box != nullptr);
+    return ch == nullptr || el == nullptr || el->box == nullptr ||
+           (embi_layout_change_of(ch, (const embi_box *)el->box) & EMBI_LCH_SELF) != 0;
+}
+
+/* One change of the class of id, laid out, checked against the fragments before (check); returns the boxes the style change
+ * put in the record. */
+static uint32_t restyle_step(lh *h, const char *id, const char *cls, snapv *old, snapv *now, tally *t, int step)
+{
+    (void)embi_layout_changes_clear(h->eng, h->doc);
+    take(h, old);
+    set_class(h, lh_id(h, id), cls);
+    lh_relayout(h);
+    take(h, now);
+    check(h, old, now, t, step);
+    embi_layout_changes_stats st;
+    embi_layout_changes_stats_get(h->eng, h->doc, &st);
+    EMB_CHECK(!st.all);
+    return st.styled;
+}
+
+/* A change of only the geometry an element gives its content puts in the record the boxes that hold its style, not the boxes
+ * below (lchange.c change_stays_own): a box below whose style changes with it (a custom property it reads, an inherited
+ * value) is in the change set as its own element's change, and one whose layout changes is laid out again. A box below whose
+ * computed style stays (its own color over an inherited one, a custom property it does not read) may stay out. Decorations,
+ * ::first-line and query containers above keep the whole subtree in. */
+EMB_TEST(layout_changes_of_geometry_keep_out_the_boxes_below)
+{
+    static const char *css =
+        "body{display:flex;flex-direction:column} #e{display:grid;grid-template-columns:100px 1fr;color:var(--c,black)} #e.m{margin-top:7px;--k:red}"
+        "#e.mc{margin-top:7px;--c:green} #e.g{grid-template-columns:140px 1fr} #e.cl{margin-top:7px;color:green}"
+        "#d1{color:var(--k,black)} #d2{color:blue} #d3{background:var(--k,white)}"
+        "#f{text-decoration:underline} #f.m{margin-top:5px} #g{container-type:inline-size;width:300px}"
+        "#gi{box-shadow:0 0 0 2cqw red} #g.m{margin-top:5px} #fl::first-line{color:red} #fl.m{margin-top:5px}"
+        "#d5{color:var(--c,black)}";
+    lh h = lh_make("<div id=e><div id=d1>one</div><div id=d2>two</div><div id=d3>three</div><div id=d4>four <i>it</i></div>"
+                   "<div id=d5>five</div></div>"
+                   "<div id=f><div id=fi>under</div><div id=fj>more</div></div>"
+                   "<div id=g><div id=gi>query</div><div id=gj>more</div></div>"
+                   "<div id=fl><div id=fli>first</div><div id=flj>more</div></div>",
+                   css);
+    snapv old = {0}, now = {0};
+    tally t = {0};
+    /* margin and a custom property only: e's boxes, and d1 and d3 that read the property */
+    uint32_t styled = restyle_step(&h, "e", "m", &old, &now, &t, 0);
+    SDL_Log("geometry and a custom property: %u boxes styled", styled);
+    EMB_CHECK(self_of(&h, "e") && self_of(&h, "d1") && self_of(&h, "d3"));
+    EMB_CHECK(!self_of(&h, "d2") && !self_of(&h, "d4") && !self_of(&h, "d5"));
+    EMB_CHECK(styled <= 6u);
+    /* back, then margin and an inherited color through a custom property: the inherited change keeps the subtree in */
+    (void)restyle_step(&h, "e", "", &old, &now, &t, 1);
+    styled = restyle_step(&h, "e", "mc", &old, &now, &t, 2);
+    SDL_Log("geometry and an inherited color: %u boxes styled", styled);
+    EMB_CHECK(self_of(&h, "d4") && self_of(&h, "d5") && self_of(&h, "d2"));
+    /* the same with a color set on e: d4 inherits it */
+    (void)restyle_step(&h, "e", "", &old, &now, &t, 3);
+    styled = restyle_step(&h, "e", "cl", &old, &now, &t, 4);
+    EMB_CHECK(self_of(&h, "d4"));
+    EMB_CHECK(styled >= 10u);
+    /* grid columns only: e's boxes styled, the items laid out again */
+    (void)restyle_step(&h, "e", "", &old, &now, &t, 5);
+    styled = restyle_step(&h, "e", "g", &old, &now, &t, 6);
+    SDL_Log("grid columns: %u boxes styled", styled);
+    EMB_CHECK(styled <= 2u);
+    EMB_CHECK(self_of(&h, "d1") && self_of(&h, "d2"));
+    /* decorations, a query container and ::first-line: the whole subtree */
+    static const char *const whole[] = {"f", "g", "fl"};
+    static const char *const kept[] = {"fj", "gj", "flj"};
+    for (int i = 0; i < 3; i++) {
+        styled = restyle_step(&h, whole[i], "m", &old, &now, &t, 7 + i);
+        SDL_Log("%s: %u boxes styled", whole[i], styled);
+        EMB_CHECK(styled >= 5u);
+        EMB_CHECK(self_of(&h, kept[i]));
+    }
+    EMB_CHECK_EQ_INT((int)t.missed, 0);
+    SDL_free(old.v);
+    SDL_free(now.v);
+    lh_free(&h);
+}
+
 EMB_TEST_MAIN()

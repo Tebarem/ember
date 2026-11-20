@@ -656,7 +656,7 @@ static bool lay_at(embi_lctx *c, embi_box *k, float avail, float cbw, float cbh,
     c->force_hsoft = false;
     c->force_nominmaxw = false;
     c->hraw_box = nullptr;
-    embi_lay_clear_frags(c, k);
+    embi_lay_clear_before(c, k);
     memset(r, 0, sizeof *r);
     embi_lay_box(c, k, &cs, r);
     c->force_box = sb;

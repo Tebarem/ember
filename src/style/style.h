@@ -116,6 +116,20 @@ void embi_style_resolve_document(embi_style_engine *e, embi_document *doc);
  * (that is, after any DOM mutation, sheet change or environment change). Zero for a document the engine
  * does not know. Layout (W3p) keeps its box tree while the epoch is unchanged. */
 uint64_t embi_style_document_epoch(embi_style_engine *e, embi_document *doc);
+/* True when the node tree under the document element of doc is nested deeper than limit (the document element is at
+ * depth 1, and every node counts, text included). The answer is kept with the document and follows its changes: an
+ * inserted subtree can only make the tree deeper and is measured where it lands, a removal can only make it shallower and
+ * leaves an answer of deeper unknown. So the document is walked only for the first question, after a removal from a deep
+ * tree, or when another limit is asked; embi_style_document_depth_walks counts those walks. */
+bool embi_style_document_deeper_than(embi_style_engine *e, embi_document *doc, uint32_t limit);
+uint32_t embi_style_document_depth_walks(embi_style_engine *e, embi_document *doc);
+/* The style that holds the computed values and the flags of s: s, or the style s was made from with only another custom
+ * map (its values are that style's). Styles with the same key have the same value of every property (embi_style_value) and
+ * the same animation flags. *serial: the low 32 bits of that style's number (the styles are numbered as they are made), so
+ * a cache keyed by the pair does not answer for a freed style whose address a new one took, as long as it holds no entry
+ * older than 2^32 styles: embi_style_serial_now is the number of styles made so far. */
+const embi_style *embi_style_values_key(const embi_style *s, uint32_t *serial);
+uint64_t embi_style_serial_now(void);
 /* Releases the document's element and pseudo-element styles, and detaches the engine from it. The
  * document must still be alive. */
 void embi_style_forget_document(embi_style_engine *e, embi_document *doc);

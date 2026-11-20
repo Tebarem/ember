@@ -243,6 +243,7 @@ typedef struct embi_layout_prof {
     uint64_t boxes;
     uint64_t reused; /* boxes whose layout the layout cache gave back (lcache.c) */
     uint64_t reused_xrun; /* ... of which an earlier layout run made (the cache is kept while the box tree is) */
+    uint64_t threaded;    /* the layouts run on the thread with a big stack (a page nested deeper than the inline limit) */
 } embi_layout_prof;
 void embi_layout_prof_get(const embi_layout_engine *e, embi_layout_prof *out);
 /* The number of fragments the last layout run allocated: the boxes it laid out (0 when the last update ran no layout). */
@@ -277,7 +278,8 @@ void embi_layout_paint_clean(embi_layout_engine *e, const embi_document *doc);
  * the items of what did not change across layouts. A box is in the record when it was laid out (its fragments may be new or
  * different), when a fragment of it was changed in place (the final pass of a run: relative offsets, out-of-flow children, the
  * overflow they add) and differs from what it was when the record was cleared, or when a change of its element's style or
- * attributes may reach paint (the box and its subtree). Every box above one in the record is in it too (EMBI_LCH_BELOW). A box
+ * attributes may reach paint (the box and its subtree; for a change of only the geometry the element gives its content, the
+ * boxes that hold the element's style, as a box below whose style or layout changed is in the record for that). Every box above one in the record is in it too (EMBI_LCH_BELOW). A box
  * that is not in it was not laid out: it has the fragment it had then, with the same fragments below it, or the layout cache
  * gave back another layout of it (another fragment, with that layout's fragments below it). Its own fragment may have been
  * placed again by the layout of its parent, which does not always lay a child out again: moved, or given another size,
@@ -317,7 +319,7 @@ struct embi_style_delta;
 void embi_lay_chg_all(struct embi_lay_doc *ld);
 void embi_lay_chg_laid(struct embi_lay_doc *ld, const struct embi_box *b);
 void embi_lay_chg_keep(struct embi_lay_doc *ld, struct embi_frag *f, bool ext);
-void embi_lay_chg_delta(struct embi_lay_doc *ld, const struct embi_style_delta *d);
+void embi_lay_chg_delta(struct embi_lay_doc *ld, struct embi_style_engine *se, const struct embi_style_delta *d);
 void embi_lay_chg_free(struct embi_lay_doc *ld);
 /* The epoch of the document's shaped runs: it changes whenever a layout freed runs that a display list may name, and a layout
  * state made again for the document has a new one. A list built at another epoch must not be read (compared, reused or

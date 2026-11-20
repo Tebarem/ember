@@ -15,7 +15,10 @@
  *   - a change of an element's style that is more than custom properties, or of its children, text or attributes (the style
  *     engine's change set, taken by the layout's plan): the element's box and every box below it, since the style of a box is
  *     inherited by the text and anonymous boxes below it. A surgery builds the boxes of most of them again, which are then laid
- *     out; a paint-only change keeps the boxes, whose styles are refreshed in place, and only this tells paint about it.
+ *     out; a paint-only change keeps the boxes, whose styles are refreshed in place, and only this tells paint about it. A change
+ *     of only the geometry an element gives its content puts in only the boxes that hold the element's style (change_stays_own):
+ *     a box below whose style changed with it is listed in the change set as its element's own change, and one whose layout
+ *     changed is laid out again or changed in place;
  * Every box above one in the record is put in it too, so a box that is not in it has nothing below it that is.
  *
  * What does not put a box in the record: the layout of a parent placing a child that the layout cache gave back. It moves the
@@ -244,8 +247,31 @@ static void resolve(embi_lay_chg *r)
     embi_vec_clear(&r->snaps);
 }
 
-/* The box of el (or of the nearest element above it that has one) and every box below it. */
-static void mark_element(embi_lay_chg *r, const embi_element *el)
+static bool kw_is(const embi_style *s, embi_prop_id p, uint16_t kw)
+{
+    const embi_value *v = embi_style_value(s, p);
+    return v != nullptr && v->kind == EMBI_V_KEYWORD && v->kw == kw;
+}
+
+/* Whether the paint of a box below b may read the style or fragment of b or of a box above it: a size query container (the cq
+ * units of paint) or a box that sets text decorations (painted on the text below it). A container's size does not depend on
+ * its content and the decorations read the lines of the text's own block, so this is a margin: such boxes keep the subtree. */
+static bool reads_above(const embi_box *b)
+{
+    for (; b != nullptr; b = b->parent) {
+        if (b->el != nullptr && b->pe == 0 && b->style != nullptr &&
+            (!kw_is(b->style, EMBI_PROP_text_decoration_line, EMBI_KW_none) ||
+             !kw_is(b->style, EMBI_PROP_container_type, EMBI_KW_normal))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The box of el (or of the nearest element above it that has one) and every box below it; with own_only, of the boxes below
+ * only those that hold el's style: el's own (its pseudo-elements, its marker wherever it sits) and the anonymous boxes whose
+ * nearest box of an element is el's (incr.c refresh_walk). */
+static void mark_element(embi_lay_chg *r, const embi_element *el, bool own_only)
 {
     const embi_box *top = nullptr;
     for (const embi_node *n = el != nullptr ? &el->base : nullptr; n != nullptr && top == nullptr; n = n->parent) {
@@ -256,9 +282,18 @@ static void mark_element(embi_lay_chg *r, const embi_element *el)
     if (top == nullptr) {
         return;
     }
+    own_only = own_only && top->el == el && !reads_above(top);
     const embi_box *b = top;
     while (b != nullptr && !r->all) {
-        if ((bits_of(r, b) & EMBI_LCH_SELF) == 0) {
+        bool own = !own_only || b == top || b->el == el;
+        if (!own && b->el == nullptr) {
+            const embi_box *a = b->parent;
+            while (a != top && a->el == nullptr) {
+                a = a->parent;
+            }
+            own = a->el == el;
+        }
+        if (own && (bits_of(r, b) & EMBI_LCH_SELF) == 0) {
             r->st.styled++;
             mark(r, b);
         }
@@ -273,7 +308,63 @@ static void mark_element(embi_lay_chg *r, const embi_element *el)
     }
 }
 
-void embi_lay_chg_delta(embi_lay_doc *ld, const embi_style_delta *d)
+/* The properties whose change reaches the boxes below an element only through their layout: the sizes, spacing and placement
+ * the element gives its content. The layout of a box below that changes is in the record (laid out again, or its fragment
+ * changed in place: the kept copies), and paint reads none of them from the style of a box above the one it paints. */
+static bool geometry_prop(embi_prop_id p)
+{
+    switch (p) {
+    case EMBI_PROP_width: case EMBI_PROP_height: case EMBI_PROP_min_width: case EMBI_PROP_min_height:
+    case EMBI_PROP_max_width: case EMBI_PROP_max_height: case EMBI_PROP_box_sizing: case EMBI_PROP_aspect_ratio:
+    case EMBI_PROP_margin_top: case EMBI_PROP_margin_right: case EMBI_PROP_margin_bottom: case EMBI_PROP_margin_left:
+    case EMBI_PROP_padding_top: case EMBI_PROP_padding_right: case EMBI_PROP_padding_bottom: case EMBI_PROP_padding_left:
+    case EMBI_PROP_grid_template_columns: case EMBI_PROP_grid_template_rows: case EMBI_PROP_grid_template_areas:
+    case EMBI_PROP_grid_auto_columns: case EMBI_PROP_grid_auto_rows: case EMBI_PROP_grid_auto_flow:
+    case EMBI_PROP_grid_row_start: case EMBI_PROP_grid_row_end: case EMBI_PROP_grid_column_start:
+    case EMBI_PROP_grid_column_end: case EMBI_PROP_column_gap: case EMBI_PROP_row_gap:
+    case EMBI_PROP_flex_basis: case EMBI_PROP_flex_grow: case EMBI_PROP_flex_shrink: case EMBI_PROP_flex_direction:
+    case EMBI_PROP_flex_wrap: case EMBI_PROP_justify_content: case EMBI_PROP_justify_items: case EMBI_PROP_justify_self:
+    case EMBI_PROP_align_content: case EMBI_PROP_align_items: case EMBI_PROP_align_self:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Whether the change of ch reaches no box below the element but through the style the boxes below hold (the style delta then
+ * lists the element of each box whose style changed: embi_style_note_change) or through their layout (in the record). Paint
+ * reads the style of a box above the one it paints for the decorations a box propagates to the text inside it, for the
+ * ::first-line of a block and for the size of a query container (cq units): an element with any of them keeps the whole
+ * subtree in the record, as does a change of anything but the element's geometry (geometry_prop). */
+static bool change_stays_own(embi_style_engine *se, const embi_style_change *ch)
+{
+    const embi_style *os = ch->old_style, *ns = (const embi_style *)ch->el->style;
+    if (ch->cls != EMBI_SCH_LAYOUT || ch->pseudo || os == nullptr || ns == nullptr || se == nullptr) {
+        return false;
+    }
+    enum { CAP = 8 };
+    embi_prop_id ids[CAP];
+    const uint32_t n = embi_style_diff_props(os, ns, ids, CAP);
+    if (n == 0 || n == CAP) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (!geometry_prop(ids[i])) {
+            return false;
+        }
+    }
+    const embi_style *ss[2] = {os, ns};
+    for (int i = 0; i < 2; i++) {
+        if (!kw_is(ss[i], EMBI_PROP_text_decoration_line, EMBI_KW_none) ||
+            !kw_is(ss[i], EMBI_PROP_container_type, EMBI_KW_normal)) {
+            return false;
+        }
+    }
+    return embi_style_generated(se, ch->el, EMBI_PE_FIRST_LINE) == nullptr &&
+           embi_style_generated(se, ch->el, EMBI_PE_FIRST_LETTER) == nullptr;
+}
+
+void embi_lay_chg_delta(embi_lay_doc *ld, embi_style_engine *se, const embi_style_delta *d)
 {
     embi_lay_chg *r = ld->chg;
     if (r == nullptr || r->all) {
@@ -285,11 +376,11 @@ void embi_lay_chg_delta(embi_lay_doc *ld, const embi_style_delta *d)
     }
     for (uint32_t i = 0; i < d->nchanges && !r->all; i++) {
         if (d->changes[i].cls > EMBI_SCH_REFRESH) {
-            mark_element(r, d->changes[i].el);
+            mark_element(r, d->changes[i].el, change_stays_own(se, &d->changes[i]));
         }
     }
     for (uint32_t i = 0; i < d->norigins && !r->all; i++) {
-        mark_element(r, d->origins[i].el);
+        mark_element(r, d->origins[i].el, false);
     }
 }
 

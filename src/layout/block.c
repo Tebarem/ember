@@ -1191,6 +1191,19 @@ void embi_lay_clear_frags(embi_lctx *c, embi_box *b)
     }
 }
 
+void embi_lay_clear_before(embi_lctx *c, embi_box *b)
+{
+    if (c->clear_box != nullptr) {
+        embi_lay_clear_frags(c, c->clear_box); /* (one that no layout took: cannot happen) */
+        c->clear_box = nullptr;
+    }
+    if (c->ld->lc_on && !embi_box_is_text(b)) {
+        c->clear_box = b; /* embi_lay_box clears it (frag_release keeps the fragments while the cache is on) */
+        return;
+    }
+    embi_lay_clear_frags(c, b);
+}
+
 /* True when the layout of b does not read a definite height of its containing block (see
  * layout_int.h). */
 static bool hi_value_depends(const embi_value *v)
@@ -1924,11 +1937,19 @@ void embi_lay_box(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *out)
     /* The layout cache (lcache.c): the box's last layout in this run, when it was for the same constraints. A box on the
      * chain is recorded instead (and so are the ones below it), and is not cached. */
     embi_lc_mark lcm = {0, 0, 0, 0, 0};
-    if (!rec && c->ld->lc_on && embi_lay_lc_get(c, b, cs, out, &lcm)) {
+    bool clear = c->clear_box == b;
+    if (c->clear_box != nullptr && !clear) {
+        embi_lay_clear_frags(c, c->clear_box); /* (asked for another box: cannot happen) */
+    }
+    c->clear_box = nullptr;
+    if (!rec && c->ld->lc_on && embi_lay_lc_get(c, b, cs, out, &lcm, clear)) {
         if (saved) {
             embi_lay_incr_forget(c->ld, b);
         }
         return;
+    }
+    if (clear) {
+        embi_lay_clear_frags(c, b);
     }
     /* The intrinsic sizes this layout asks for have their own percentage basis (embi_lctx.ih_on). */
     embi_ih ih = embi_lay_ih_push(c, NAN);

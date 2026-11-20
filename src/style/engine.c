@@ -26,16 +26,69 @@ static void obs_chardata(void *ctx, embi_node *node)
     embi_inval_chardata(ctx, node);
 }
 
+/* True when a node of the subtree of top, which is at depth d, is deeper than limit (an iterative walk that stops at the
+ * first one). */
+static bool subtree_deeper(const embi_node *top, uint32_t d, uint32_t limit)
+{
+    const embi_node *n = top;
+    for (;;) {
+        if (d > limit) {
+            return true;
+        }
+        if (n->first_child != nullptr) {
+            n = n->first_child;
+            d++;
+            continue;
+        }
+        while (n != top && n->next == nullptr) {
+            n = n->parent;
+            d--;
+        }
+        if (n == top) {
+            return false;
+        }
+        n = n->next;
+    }
+}
+
+/* The depth of n in the tree of the document element (which is at depth 1), or 0 when n is not in that tree. */
+static uint32_t node_depth(embi_document *doc, const embi_node *n)
+{
+    const embi_element *root = embi_document_element(doc);
+    if (root == nullptr) {
+        return 0;
+    }
+    uint32_t d = 1;
+    for (const embi_node *x = n; x != &root->base; x = x->parent) {
+        if (x->parent == nullptr) {
+            return 0; /* a detached subtree, or a node beside the document element */
+        }
+        d++;
+    }
+    return d;
+}
+
 static void obs_inserted(void *ctx, embi_node *node)
 {
-    (void)node;
-    ((embi_docstate *)ctx)->dirty = true;
+    embi_docstate *ds = ctx;
+    ds->dirty = true;
+    if (ds->depth_state == EMBI_DEPTH_WITHIN) {
+        /* An insertion can only deepen the tree: the subtree is measured where it landed (one that lands outside the tree
+         * of the document element is measured when it is inserted into it). */
+        uint32_t d = node_depth(ds->doc, node);
+        if (d != 0 && subtree_deeper(node, d, ds->depth_limit)) {
+            ds->depth_state = EMBI_DEPTH_DEEPER;
+        }
+    }
 }
 
 static void obs_removed(void *ctx, embi_node *node)
 {
     embi_docstate *ds = ctx;
     ds->dirty = true;
+    if (ds->depth_state == EMBI_DEPTH_DEEPER) {
+        ds->depth_state = EMBI_DEPTH_UNKNOWN; /* a removal can only make it shallower: a walk finds out whether it did */
+    }
     /* The detached subtree keeps no styles: they are released now, so a removed element can never
      * leave a reference behind (it is restyled if it is inserted again). */
     embi_style_release_subtree(ds->eng, ds, node);
@@ -65,6 +118,28 @@ static embi_docstate *ds_get(embi_style_engine *e, embi_document *doc)
     ds->observed = true;
     embi_hashmap_put(&e->docs, (uint64_t)(uintptr_t)doc, (uint64_t)(uintptr_t)ds);
     return ds;
+}
+
+bool embi_style_document_deeper_than(embi_style_engine *e, embi_document *doc, uint32_t limit)
+{
+    embi_docstate *ds = embi_style_ds_find(e, doc);
+    if (ds == nullptr || ds->depth_state == EMBI_DEPTH_UNKNOWN || ds->depth_limit != limit) {
+        const embi_element *root = embi_document_element(doc);
+        bool deep = root != nullptr && subtree_deeper(&root->base, 1, limit);
+        if (ds == nullptr) {
+            return deep; /* (a document the engine does not observe: nothing would keep the answer up to date) */
+        }
+        ds->depth_walks++;
+        ds->depth_limit = limit;
+        ds->depth_state = deep ? EMBI_DEPTH_DEEPER : EMBI_DEPTH_WITHIN;
+    }
+    return ds->depth_state == EMBI_DEPTH_DEEPER;
+}
+
+uint32_t embi_style_document_depth_walks(embi_style_engine *e, embi_document *doc)
+{
+    const embi_docstate *ds = embi_style_ds_find(e, doc);
+    return ds != nullptr ? ds->depth_walks : 0u;
 }
 
 /* ------------------------------------------------------------------ retained sheets */
