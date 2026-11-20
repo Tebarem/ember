@@ -279,6 +279,7 @@ static void skip_abspos(embi_lctx *c, embi_box *root, embi_box *k, embi_box *sbo
             const embi_box *cb = embi_lay_abspos_cb(c, d);
             if (cb == nullptr || !inside(cb, root)) {
                 embi_lay_abspos_at(c, d, sbox, sx, sy, nullptr);
+                c->ld->lc_oof_skip = true; /* (recorded on its own: embi_lay_rebuild_oof) */
             }
             continue;
         }

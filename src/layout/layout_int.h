@@ -208,6 +208,8 @@ typedef struct embi_lay_ssum {
     bool xf;                         /* embi_lay_has_transform(style) */
     bool edges_vary;                 /* a margin or padding is a percentage, calc() or a container unit (inline.c) */
     bool calc_size;                  /* W3q: one of width, min-width, max-width, height, min-height, max-height is calc-size() */
+    bool h_vary;                     /* height, min-height or max-height is other than a length, auto or none: it can read the
+                                      * containing block's height (a percentage, calc(), stretch, a content keyword) */
     bool mc;                         /* column-count or column-width is not auto (a multi-column container when it is a block container) */
     bool clamp;                      /* continue: collapse or discard: a line-clamp container when it is a block container (linecl.c) */
     bool incr_dep;                   /* W6b: the box's size can depend on its content or on more than the containing block's size
@@ -359,7 +361,8 @@ typedef struct embi_lay_doc {
     embi_hashmap lcf;    /* embi_frag * -> index + 1 in lcv of the entry whose layout made the fragment */
     EMBI_VEC(struct embi_lc_ent) lcv;
     EMBI_VEC(struct embi_excl_rect) lcr; /* the exclusion rectangles of the keys */
-    EMBI_VEC(struct embi_lc_bs) lcs;     /* the fragment pointers of the boxes below each entry */
+    EMBI_VEC(struct embi_lc_bs) lcs;     /* the fragment pointers of the boxes below each entry that no entry it references gives */
+    bool lc_marked;                      /* the boxes of the tree have their EMBI_TF_LCGUT marks for this run */
     EMBI_VEC(struct embi_lc_gs) lcg;     /* the gutter flags of the scroll containers below each entry */
     EMBI_VEC(struct embi_lc_ref) lcref;  /* the fragments of other entries inside each entry's fragment tree */
     EMBI_VEC(uint16_t) lct;              /* the gutter flags of the scroll containers below the layouts in progress, as they started */
@@ -371,12 +374,18 @@ typedef struct embi_lay_doc {
     uint32_t lc_rvisit;                  /* ... the references their write-backs visited (a count for the tests) */
     uint32_t lc_compacts;                /* the times the entries' arrays were compacted (a count for the tests) */
     uint32_t lc_evicted;                 /* the entries removed by the compactions for their age (a count for the tests) */
+    uint32_t lc_compact_drops;           /* the compactions that dropped the whole cache (a count for the tests) */
+    uint32_t lc_compact_unordered;       /* the compactions whose ranges could not move in the entries' order (for the tests) */
     uint32_t lc_freed;                   /* the fragments of ended entries put on the free lists (a count for the tests) */
     uint32_t lc_graves_kept;             /* the trees of ended entries left in the arena (a count for the tests) */
     uint32_t lc_live_states, lc_live_refs, lc_live_ents; /* lcs.len, lcref.len and lcv.len after the last compaction */
     uint32_t lc_age[8];                  /* lc_serial when each of the last runs started (by run number, lcache.c) */
     EMBI_VEC(struct embi_lc_grave) lcgrave; /* the trees of the entries that ended since the last run started */
     bool lc_keep;        /* the entries outlive the run: the next layout of the kept tree may reuse them (lcache.c) */
+    /* A run whose entries are kept recorded out-of-flow boxes that a line clamp left out on their own (linecl.c), which may
+     * be children of a host of out-of-flow boxes: no host keeps its box while those entries may be reused (cleared with
+     * them, embi_lay_lc_drop). */
+    bool lc_oof_skip;
     uint32_t lc_run;     /* the number of the run (an entry made in an earlier one needs EMBI_LC_XRUN to be reused) */
     size_t lc_fa_base;   /* bytes of the fragment arena after the last run that started it empty */
     EMBI_VEC(struct embi_lc_seg) lcseg;  /* the out-of-flow records of the last runs, oldest first (lcache.c) */
@@ -446,6 +455,7 @@ typedef struct embi_lctx {
     bool no_pseudo;  /* the document has no generated (pseudo-element) styles: the box build skips the lookups */
     uint32_t bdepth; /* element nesting depth while the box tree is built */
     uint32_t max_depth; /* the depth past which elements get no box (EMBI_LAY_MAX_DEPTH) */
+    uint32_t abs_mute;  /* > 0: the out-of-flow boxes met are not recorded (a host's content: embi_lay_oof_host) */
     embi_hashmap tmodels; /* table embi_box * -> the table model built for it in this layout (table.c) */
     EMBI_VEC(void *) tmods; /* the models of tmodels, freed when the layout ends */
     struct embi_pos *pos; /* the out-of-flow records of this layout (position.c, W3d), or nullptr */
@@ -1047,6 +1057,16 @@ void embi_lay_abspos_grid(embi_lctx *c, embi_box *k, embi_box *sbox, const float
 /* Records the static positions of the out-of-flow children of the inline content of block b, at
  * the inline start sx and the block start sy (relative to b's border box). */
 void embi_lay_abspos_ifc(embi_lctx *c, embi_box *b, float sx, float sy);
+/* A host of out-of-flow boxes: a block container (an inline formatting context, without multicol or line clamp) whose
+ * children are all out-of-flow boxes that were block-level before they were blockified, the principal boxes of child
+ * elements. Its content lays out no line, and each child gets the same static position, the content start (CSS 2.1
+ * section 10.3.7 and 10.6.4): its layout does not depend on which children it has. It records them with one record of
+ * its own (embi_lay_abspos_host), which embi_lay_position_finish expands into the children it has then, so the layouts
+ * the layout cache keeps of it and of the boxes above it stay valid when only its children change (embi_lay_rebuild_oof).
+ * Its layout marks it EMBI_TF_OOFHOST when it is one. */
+bool embi_lay_oof_host(const embi_box *b);
+/* Records the children of the host b (embi_lay_oof_host) with the static position sx, sy (as embi_lay_abspos_at). */
+void embi_lay_abspos_host(embi_lctx *c, embi_box *b, float sx, float sy);
 /* Places the recorded out-of-flow boxes, applies the relative offsets, stores the sticky data and
  * sets the stacking flags of the fragment tree rooted at icb (the final pass of a layout). */
 void embi_lay_position_finish(embi_lctx *c, embi_frag *icb);
@@ -1056,6 +1076,15 @@ const embi_box *embi_lay_abspos_cb(const embi_lctx *c, const embi_box *k);
 /* ---- W6b: box-tree surgery and incremental update (box.c, incr.c) ---- */
 enum { EMBI_LP_AUTO = 0, EMBI_LP_FULL, EMBI_LP_KEEP };
 bool embi_lay_rebuild_element(embi_lctx *c, embi_element *el, embi_box *old);
+/* The box old of el holds only out-of-flow children (embi_lay_oof_host) and el's children changed: builds el's boxes again
+ * and, when the new box is the same host with other children, keeps old with the new children (the entries the layout
+ * cache holds of old and of the boxes above it stay; those of the children that went end). Only the host's own layout
+ * records its children, with one record (embi_lay_abspos_host), except where a line clamp leaves them out (linecl.c),
+ * which records them one by one: after that (ld->lc_oof_skip) no host is kept. EMBI_OOF_NONE: old is not such a host (or
+ * may not be kept), nothing was done; EMBI_OOF_FAILED: as embi_lay_rebuild_element failing; EMBI_OOF_REBUILT: el has the new
+ * box (as embi_lay_rebuild_element succeeding); EMBI_OOF_KEPT: old stays with the new children. */
+enum { EMBI_OOF_NONE = 0, EMBI_OOF_FAILED, EMBI_OOF_REBUILT, EMBI_OOF_KEPT };
+int embi_lay_rebuild_oof(embi_lctx *c, embi_element *el, embi_box *old);
 /* Plans the next layout of ld from the style engine's delta: sets ld->plan and does the surgery. Returns the kind of
  * update: EMBI_LU_NONE or EMBI_LU_PAINT (the fragments stay as they are: no layout run), EMBI_LU_SURGERY (the tree was
  * patched: run the layout on it), EMBI_LU_FULL (rebuild). */
@@ -1127,6 +1156,8 @@ bool embi_lay_lc_keepable(const embi_lay_doc *ld, size_t fa_used);
  * subtree, those of the boxes below b too (b's subtree is about to be built again). */
 void embi_lay_lc_dirty(embi_lay_doc *ld, const embi_box *b);
 void embi_lay_lc_dirty_subtree(embi_lay_doc *ld, const embi_box *b);
+/* The entries of the boxes of b's subtree end (b leaves the tree; the boxes above it keep theirs). */
+void embi_lay_lc_kill_subtree(embi_lay_doc *ld, const embi_box *b);
 /* The memory the layout cache of a document holds (lcache.c), in bytes: its arrays and maps as allocated, the out-of-flow
  * records it keeps and the undo log of the last final pass. The fragments its entries hold are in the fragment arena. */
 typedef struct embi_lc_mem {
@@ -1147,6 +1178,11 @@ bool embi_lay_cache_enabled(void);
 void embi_lay_lc_set_seg_budget(size_t bytes);
 /* Test switch: the box states past twice the live ones at which the entries are compacted (0: the default, LC_COMPACT_MIN). */
 void embi_lay_lc_set_compact_min(uint32_t states);
+/* For the tests: whether the ranges of every entry the cache holds are its own (its box states and scroll containers are
+ * boxes of its subtree, its references have it as their owner). */
+bool embi_lay_lc_consistent(const embi_lay_doc *ld);
+/* Test switch: whether the key of a box laid out at a set width may leave out the sizes it does not read (on by default). */
+void embi_lay_lc_set_size_free(bool on);
 /* position.c: the out-of-flow records [from, to) of this layout are made again (a cached layout of this layout that made
  * them); records [from, to) of an earlier layout, kept by embi_lay_lc_keep_pos, are made again in this one. */
 void embi_lay_pos_replay(embi_lctx *c, uint32_t from, uint32_t to);

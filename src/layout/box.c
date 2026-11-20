@@ -3328,3 +3328,56 @@ bool embi_lay_rebuild_element(embi_lctx *c, embi_element *el, embi_box *old)
     }
     return true;
 }
+
+int embi_lay_rebuild_oof(embi_lctx *c, embi_element *el, embi_box *old)
+{
+    /* old was a host when it was last laid out: the entries that hold it (made since its children last changed) have its
+     * record, not its children's */
+    if (old->el != el || old->pe != 0 || (old->flags & EMBI_BF_ANON) != 0 || (old->tflags & EMBI_TF_OOFHOST) == 0 ||
+        c->ld->lc_oof_skip) {
+        return EMBI_OOF_NONE; /* (lc_oof_skip: an entry may hold records of its children, linecl.c) */
+    }
+    embi_box *par = old->parent;
+    if (!embi_lay_rebuild_element(c, el, old)) {
+        return EMBI_OOF_FAILED;
+    }
+    embi_box *nb = (embi_box *)el->box;
+    /* the flags the build sets (the others are what layouts found out about the box and its content) */
+    const uint16_t f2 = EMBI_BF2_CONTROL | EMBI_BF2_BUTTON | EMBI_BF2_NOSTART | EMBI_BF2_NOEND | EMBI_BF2_CTR | EMBI_BF2_CHROME |
+                        EMBI_BF2_LSTRIM | EMBI_BF2_NOSIZE | EMBI_BF2_SVGFO | EMBI_BF2_CALCSIZE;
+    const uint8_t tf = EMBI_TF_CLAMP | EMBI_TF_MC | EMBI_TF_CTLBASE;
+    if (nb == nullptr || nb == old || nb->parent != par || !embi_lay_oof_host(nb) || nb->style != old->style ||
+        nb->kind != old->kind || nb->tr != old->tr || ((nb->flags ^ old->flags) & (uint16_t)~EMBI_BF_INTR) != 0 ||
+        ((nb->flags2 ^ old->flags2) & f2) != 0 || ((nb->tflags ^ old->tflags) & tf) != 0) {
+        return EMBI_OOF_REBUILT;
+    }
+    /* The same host: old takes the new children, and its place and its element back. The layouts of old and of the boxes
+     * above it read nothing of its children (they are placed after, from the host's record), so only the entries of the
+     * children that went end. */
+    for (embi_box *k = old->first; k != nullptr; k = k->next) {
+        embi_lay_lc_kill_subtree(c->ld, k);
+    }
+    old->first = nb->first;
+    for (embi_box *k = old->first; k != nullptr; k = k->next) {
+        k->parent = old;
+    }
+    nb->first = nullptr;
+    old->next = nb->next;
+    if (par->first == nb) {
+        par->first = old;
+    } else {
+        embi_box *k = par->first;
+        while (k != nullptr && k->next != nb) {
+            k = k->next;
+        }
+        if (k == nullptr) {
+            return EMBI_OOF_FAILED; /* (cannot happen: the rebuild put nb there) */
+        }
+        k->next = old;
+    }
+    el->box = old;
+    for (embi_node *p = el->base.parent; p != nullptr && embi_is_element(p) && embi_as_element(p)->box == nb; p = p->parent) {
+        embi_as_element(p)->box = old;
+    }
+    return EMBI_OOF_KEPT;
+}

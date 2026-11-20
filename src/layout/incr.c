@@ -284,8 +284,16 @@ static bool rebuild_for(sg *s, embi_element *a, uint32_t *boxes)
             embi_hashmap_get(&s->ld->prmap, (uint64_t)(uintptr_t)B, &ro.rec)) {
             ro.frag = B->frag;
         }
+        /* a host of out-of-flow boxes whose children alone changed keeps its box, and the cache keeps the layouts above it */
+        int oof = embi_lay_rebuild_oof(&s->c, el, B);
+        if (oof == EMBI_OOF_KEPT) {
+            s->removed += old_n - 1u; /* the children that went, and those that came (B stays) */
+            *boxes += count_box_tree(B) - 1u;
+            embi_hashmap_put(&s->done, (uint64_t)(uintptr_t)el, 1);
+            return true;
+        }
         embi_lay_lc_dirty_subtree(s->ld, B); /* the boxes are built again (or the rebuild goes up to an ancestor) */
-        if (!embi_lay_rebuild_element(&s->c, el, B)) {
+        if (oof == EMBI_OOF_FAILED || (oof == EMBI_OOF_NONE && !embi_lay_rebuild_element(&s->c, el, B))) {
             continue;
         }
         s->removed += old_n;

@@ -115,6 +115,13 @@ enum {
 /* tflags of a form control (never a table box): the control has a text baseline of its own, the one of its text centred in
  * the content box (a text field, a drop-down select), where the other controls align on their bottom margin edge. */
 #define EMBI_TF_CTLBASE 0x10u
+/* The layout cache's marks (lcache.c). LCGUT: the box or a box below it is a scroll container whose layout reads and writes
+ * its gutter flags (set over the whole tree when a run starts, so the walks for those flags skip the other subtrees).
+ * LCSKIP: only while an entry is stored, the top box of a subtree whose box states another entry gives back. */
+#define EMBI_TF_LCGUT 0x20u
+#define EMBI_TF_LCSKIP 0x40u
+/* The box's last layout recorded its children as a host of out-of-flow boxes (embi_lay_oof_host). */
+#define EMBI_TF_OOFHOST 0x80u
 
 /* The box record is 72 bytes, and a text box 64 (W3p). The fields of a text run (text, lt, text_len, in
  * TEXT and MARKER boxes) share the bytes of the fields of the other boxes (first, frag, min_c, max_c), which
