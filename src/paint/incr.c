@@ -209,6 +209,10 @@ struct embi_paint_cache {
     embi_prec_vec oprec;          /* keep_build: the records of the list before */
     embi_dl kold;                 /* keep_build: the list before (the master it builds over) */
     u32_vec sidx;                 /* keep_build: open-addressed index of osegs by fragment and phase (1 + index, 0: empty) */
+    /* the box of each scroll container of the master (parallel to master.scrolls, set by a build), and of the list before:
+     * a container laid out again has a new fragment, which keep_build takes for the old one's (embi_pkeep_scroll) */
+    EMBI_VEC(const struct embi_box *) sbox, osbox;
+    u32_vec kidx; /* part_copy: where each part it copies goes */
     bool segs_ok;
     uint64_t segs_gen;
     uint64_t chg_serial;          /* the serial of the layout's change record when the cache cleared it last */
@@ -243,6 +247,9 @@ void embi_paint_cache_free(embi_paint_cache *c)
     embi_vec_free(&c->oulog);
     embi_vec_free(&c->oprec);
     embi_vec_free(&c->sidx);
+    embi_vec_free(&c->sbox);
+    embi_vec_free(&c->osbox);
+    embi_vec_free(&c->kidx);
     embi_thash_free(&c->thash);
     embi_vec_free(&c->rec);
     embi_vec_free(&c->prec);
@@ -784,8 +791,21 @@ struct embi_pkeep {
     const embi_dl *o;              /* the list before */
     const embi_layout_changes *ch; /* what the layouts changed since it was built */
     uint32_t mask;                 /* of c->sidx */
-    uint32_t parts, items, missed, reshaped;
+    uint32_t parts, items, missed, reshaped, rescrolled, empties;
+    /* embi_layout_change_of of the boxes asked last (a box is asked once in each phase of its walk), by box address */
+    const struct embi_box *cb[64];
+    uint8_t cv[64];
 };
+
+static uint32_t keep_change_of(embi_pkeep *k, const struct embi_box *b)
+{
+    const uint32_t i = (uint32_t)(((uint64_t)(uintptr_t)b * 0x9E3779B97F4A7C15ull) >> 58);
+    if (k->cb[i] != b) {
+        k->cb[i] = b;
+        k->cv[i] = (uint8_t)embi_layout_change_of(k->ch, b);
+    }
+    return k->cv[i];
+}
 
 static uint32_t seg_hash(const embi_frag *f, int ph)
 {
@@ -882,6 +902,14 @@ static bool clip_eq(const embi_dl *a, uint32_t ca, const embi_dl *b, uint32_t cb
         cb = y->parent;
     }
     return false;
+}
+
+/* Whether part g (at index j of its list) holds nothing: no item, record, table entry, write to unrec or nested part, and it
+ * leaves the scroll container as it found it. */
+static bool seg_empty(const embi_pseg *g, uint32_t j)
+{
+    return g->i0 == g->i1 && g->r0 == g->r1 && g->c0 == g->c1 && g->x0 == g->x1 && g->s0 == g->s1 && g->u0 == g->u1 &&
+           g->end == j + 1u && g->scroll_out == g->cur_scroll;
 }
 
 /* Where the entries a part of the list before names go in the list being built: its own entries after the tables, at bc, bx
@@ -1153,9 +1181,21 @@ static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si)
         *v = (*v & ~(uint64_t)x.clr) | x.set;
         embi_vec_push(p->ulog, x);
     }
-    /* the part and the parts it nests, for the next build */
+    /* The part and the parts it nests, for the next build. A nested part that holds nothing is left out: it is there to spare a
+     * walk of its subtree when its parent is walked, and a part copied whole is walked again only after its box was laid out,
+     * when its children note their empty parts again. */
     const uint32_t ns0 = p->segs->len;
+    embi_vec_reserve(&c->kidx, s->end - si + 1u);
+    uint32_t nk = 0;
     for (uint32_t j = si; j < s->end; j++) {
+        c->kidx.data[j - si] = nk;
+        nk += j == si || !seg_empty(&c->osegs.data[j], j) ? 1u : 0u;
+    }
+    c->kidx.data[s->end - si] = nk;
+    for (uint32_t j = si; j < s->end; j++) {
+        if (j != si && seg_empty(&c->osegs.data[j], j)) {
+            continue;
+        }
         embi_pseg g = c->osegs.data[j];
         g.i0 = g.i0 - s->i0 + ni0;
         g.i1 = g.i1 - s->i0 + ni0;
@@ -1169,7 +1209,7 @@ static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si)
         g.s1 = g.s1 - s->s0 + m->bs;
         g.u0 = g.u0 - s->u0 + nu0;
         g.u1 = g.u1 - s->u0 + nu0;
-        g.end = g.end - si + ns0;
+        g.end = c->kidx.data[g.end - si] + ns0;
         if (j == si) {
             g.xf = m->xf;
             g.clip = m->clip;
@@ -1186,14 +1226,64 @@ static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si)
     if (map_tag(m, s->scroll_out, &out)) {
         n->cur_scroll = out;
     }
-    k->parts++;
+    if (seg_empty(s, si)) {
+        k->empties++;
+    } else {
+        k->parts++;
+    }
     k->items += s->i1 - s->i0;
+}
+
+/* Whether a part of the list before called with clip a may be copied under clip b of the list being built. The walk of a flow
+ * part reads nothing of the clip it is given: its items and the clips it makes name it (map_clip), so another clip chain
+ * there (a parent that clips to a new size) gives the items a fresh walk makes, with that clip. Both or neither must be a
+ * clip: an item that names none under a part called without one is not told from one that names the clip it was given. A
+ * step 6 unit may take the clip of a box above it (abs_clip), which can be the clip the unit was given: there the chains must
+ * be the same. */
+static bool clip_fits(const embi_dl *a, uint32_t ca, const embi_dl *b, uint32_t cb, int ph)
+{
+    if (ph == EMBI_SEG_UNIT) {
+        return clip_eq(a, ca, b, cb);
+    }
+    return (ca == 0) == (cb == 0);
+}
+
+void embi_pkeep_scroll(embi_pst *p, const embi_frag *k)
+{
+    embi_pkeep *kp = p->keep;
+    embi_paint_cache *c = kp->c;
+    if (k->box == nullptr || c->osbox.len != kp->o->scrolls.len) {
+        return;
+    }
+    /* The list before is the cache's own copy (kold): its key of the container becomes k, so that the parts below it compare
+     * and map their scroll tags with the container as it is now. Only addresses are compared: the old fragment may be gone.
+     * A box that had more than one scroll container (its fragments in columns) is left alone. */
+    embi_dl *o = (embi_dl *)(uintptr_t)kp->o;
+    const uint64_t nk = (uint64_t)(uintptr_t)k;
+    uint32_t at = UINT32_MAX;
+    for (uint32_t i = 0; i < o->scrolls.len; i++) {
+        if (!o->scrolls.data[i].root && c->osbox.data[i] == k->box) {
+            if (at != UINT32_MAX) {
+                return;
+            }
+            at = i;
+        }
+    }
+    if (at != UINT32_MAX && o->scrolls.data[at].key != nk) {
+        o->scrolls.data[at].key = nk;
+        kp->rescrolled++;
+    }
+}
+
+bool embi_pkeep_kept(embi_pst *p, const struct embi_box *b)
+{
+    return p->keep != nullptr && b != nullptr && (keep_change_of(p->keep, b) & (EMBI_LCH_SELF | EMBI_LCH_BELOW)) == 0;
 }
 
 bool embi_pkeep_copy(embi_pst *p, const embi_frag *f, int ph, float kx, float ky, uint32_t xf, uint32_t clip)
 {
     embi_pkeep *k = p->keep;
-    if ((embi_layout_change_of(k->ch, f->box) & (EMBI_LCH_SELF | EMBI_LCH_BELOW)) != 0) {
+    if (!embi_pkeep_kept(p, f->box)) {
         return false;
     }
     const uint32_t h = seg_find(k, f, ph);
@@ -1217,7 +1307,7 @@ bool embi_pkeep_copy(embi_pst *p, const embi_frag *f, int ph, float kx, float ky
     kmap m = {o, p, s, xf, clip, n->clips.len, n->xforms.len, n->scrolls.len};
     uint32_t cs = 0;
     if (s->ok == 0 || s->box != f->box || s->kx != kx || s->ky != ky || !embi_pseg_plain(p) || !xf_same(o, s->xf, n, xf) ||
-        !clip_eq(o, s->clip, n, clip) || !map_tag(&m, s->cur_scroll, &cs) || cs != n->cur_scroll ||
+        !clip_fits(o, s->clip, n, clip, ph) || !map_tag(&m, s->cur_scroll, &cs) || cs != n->cur_scroll ||
         !part_mappable(&m, &k->c->oprec)) {
         k->missed++;
         return false;
@@ -1267,6 +1357,9 @@ static bool keep_build(embi_paint_cache *c, embi_layout_engine *e, const embi_do
     embi_punrec_vec tu = c->oulog;
     c->oulog = c->ulog;
     c->ulog = tu;
+    typeof(c->sbox) tb = c->osbox;
+    c->osbox = c->sbox;
+    c->sbox = tb;
     /* every layout run makes a new root fragment: the viewport's scroll container of the list before is the new one */
     const uint64_t nroot = (uint64_t)(uintptr_t)root;
     for (uint32_t i = 0; i < c->kold.scrolls.len && c->k_root != nroot; i++) {
@@ -1285,6 +1378,8 @@ static bool keep_build(embi_paint_cache *c, embi_layout_engine *e, const embi_do
     c->kst.items = k.items;
     c->kst.missed = k.missed;
     c->kst.reshaped = k.reshaped;
+    c->kst.rescrolled = k.rescrolled;
+    c->kst.empties = k.empties;
     c->kst.painted = c->master.items.len - k.items;
     c->w_copied = k.items;
     c->w_painted = c->master.items.len - k.items;
@@ -1344,6 +1439,15 @@ static bool full_build_ex(embi_paint_cache *c, const embi_layout_engine *e, cons
     c->n_built++;
     c->w_painted += m->items.len;
     c->segs_ok = !popup && c->keep_want;
+    c->sbox.len = 0;
+    if (c->keep_want) {
+        /* every key is a fragment of this layout here */
+        embi_vec_reserve(&c->sbox, m->scrolls.len);
+        for (uint32_t i = 0; i < m->scrolls.len; i++) {
+            c->sbox.data[i] = ((const embi_frag *)(uintptr_t)m->scrolls.data[i].key)->box;
+        }
+        c->sbox.len = m->scrolls.len;
+    }
     c->k_rem = embi_lay_root_font_px(root);
     c->k_root = (uint64_t)(uintptr_t)root;
     c->k_vw = root->w;

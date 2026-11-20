@@ -158,12 +158,6 @@ static uint64_t mix_dstr(uint64_t h, const embi_dstr *s)
     return mix(h, embi_hash_bytes(s->ptr, n, (uint64_t)s->len << 1 | (s->wide ? 1u : 0u)));
 }
 
-static bool named(const embi_element *el, const char *name, uint32_t len)
-{
-    embi_str n = embi_atom_str(el->base.name);
-    return n.len == len && memcmp(n.ptr, name, len) == 0;
-}
-
 /* The elements whose painting reads nothing but the subtree's nodes and styles (what they refer to is found through
  * svg_ref_element, which the walk counts). */
 static bool tag_ok(const embi_element *el)
@@ -192,8 +186,9 @@ static bool tag_ok(const embi_element *el)
         break;
     }
     /* title, desc, metadata and stop are read only as the children of what refers to them */
-    return el->base.extra == EMBI_NS_SVG && (named(el, "title", 5) || named(el, "desc", 4) || named(el, "stop", 4) ||
-                                             named(el, "metadata", 8));
+    const embi_atom n = el->base.name; /* static atoms: one id per text */
+    return el->base.extra == EMBI_NS_SVG &&
+           (n == EMBI_ATOM_title || n == EMBI_ATOM_desc || n == EMBI_ATOM_stop || n == EMBI_ATOM_metadata);
 }
 
 /* The content key of the subtree of svg: false when the subtree cannot be kept. The styles of its elements are left in

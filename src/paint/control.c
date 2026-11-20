@@ -718,8 +718,8 @@ static void cl_build(cl_layout *L, embi_ctlc *cc, embi_text *t, const embi_style
 }
 
 /* The layout of the text txt of slot `slot` of control el, from the control text cache when it has it for this text, font,
- * width and wrapping, else built (and kept). L then borrows the cache's pieces: their ri are reset for this list. Without a
- * cache (the list owns what it shapes) it is cl_build. */
+ * wrapping and (when it wraps) width, else built (and kept). L then borrows the cache's pieces: their ri are reset for this
+ * list. Without a cache (the list owns what it shapes) it is cl_build. */
 static void cl_get(embi_pst *p, const embi_element *el, uint32_t slot, const embi_style *s, const char *txt, uint32_t len,
                    float width, bool wrap, bool single, cl_layout *L)
 {
@@ -735,7 +735,8 @@ static void cl_get(embi_pst *p, const embi_element *el, uint32_t slot, const emb
     uint64_t key = embi_hash64(((uint64_t)(uintptr_t)el) ^ ((uint64_t)slot << 56) ^ ((uint64_t)slot * 0x9E3779B97F4A7C15ull));
     uint64_t v = 0;
     ctl_ent *e = embi_hashmap_get(&cc->map, key, &v) ? (ctl_ent *)(uintptr_t)v : nullptr;
-    if (e != nullptr && !(e->el == el && e->slot == slot && e->tshash == th && e->tlen == len && e->width == width &&
+    /* the width only breaks lines that wrap (cl_build): a field that does not wrap keeps its lines when it is resized */
+    if (e != nullptr && !(e->el == el && e->slot == slot && e->tshash == th && e->tlen == len && (!wrap || e->width == width) &&
                           e->wrap == wrap && (len == 0 || memcmp(e->text, txt, len) == 0))) {
         (void)embi_hashmap_remove(&cc->map, key);
         embi_vec_push(&cc->pend, e); /* the lists name its runs until this build is committed; it is freed at the next build */

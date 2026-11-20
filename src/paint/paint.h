@@ -167,6 +167,8 @@ typedef struct embi_paint_keep_stats {
     uint32_t missed;  /* ... the parts of kept boxes that the list before has and that could not be copied */
     uint32_t reshaped; /* ... and those not copied because the layout set their root fragment again in place (its size,
                         * margins or flags: a stretched flex or grid item) */
+    uint32_t rescrolled; /* ... the scroll containers laid out again (a new fragment) whose parts it could compare */
+    uint32_t empties;    /* ... the parts that hold nothing it found again, without walking them */
 } embi_paint_keep_stats;
 void embi_paint_cache_keep_stats(const embi_paint_cache *c, embi_paint_keep_stats *out);
 

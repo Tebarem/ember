@@ -155,6 +155,9 @@ uint32_t embi_pb_scroll_enter(embi_pst *p, const embi_frag *k, float kx, float k
     if (!(mx > 0.0f || my > 0.0f || sx != 0.0f || sy != 0.0f)) {
         return xf;
     }
+    if (p->keep != nullptr && !root) {
+        embi_pkeep_scroll(p, k);
+    }
     uint64_t v = 0;
     if (embi_hashmap_get(&p->scr, (uint64_t)(uintptr_t)k, &v) && (uint32_t)(v >> 32) == xf) {
         return (uint32_t)v;

@@ -2195,14 +2195,22 @@ static bool is_sheet_element(const embi_node *n)
     if (n->name == EMBI_ATOM_style || n->name == EMBI_ATOM_link) {
         return true;
     }
+    if (n->name < EMBI_ATOM_STATIC_COUNT) {
+        return false; /* no other static atom spells style or link in any case (test_embed_doc_hooks checks the table) */
+    }
     /* the name's text once (the atom table locks for each look-up): every attribute change of the page comes here */
     const embi_str s = embi_atom_str(n->name);
     return embi_str_ieq(s, EMBI_STR("style")) || embi_str_ieq(s, EMBI_STR("link"));
 }
 
-/* Marks the sheets stale when the run of siblings a..b (or something below it) holds a <style> or a <link>. */
-static void note_sheet_nodes(embi_doc *d, embi_node *a, embi_node *b)
+/* Marks the sheets stale when the run of siblings a..b (or something below it) holds a <style> or a <link>. The sheets are
+ * collected from the document only: a run that is not in it (a fragment, a subtree built before it is inserted) is looked at
+ * when it is inserted into the document, and one taken out of a subtree that is not in it took no sheet with it. */
+static void note_sheet_nodes(embi_doc *d, const embi_node *parent, embi_node *a, embi_node *b)
 {
+    if ((parent->flags & EMBI_NF_CONNECTED) == 0) {
+        return;
+    }
     for (embi_node *n = a; n != nullptr && !d->sheets_stale; n = n == b ? nullptr : n->next) {
         for (embi_node *x = n; x != nullptr; x = embi_next_in_tree(n, x)) {
             if (is_sheet_element(x)) {
@@ -2223,8 +2231,8 @@ static void obs_children(void *ctx, embi_node *parent, embi_node *fa, embi_node 
         if (is_sheet_element(parent)) {
             d->sheets_stale = true;
         } else {
-            note_sheet_nodes(d, fa, la);
-            note_sheet_nodes(d, fr, lr);
+            note_sheet_nodes(d, parent, fa, la);
+            note_sheet_nodes(d, parent, fr, lr);
         }
     }
     d->layout_dirty = true;

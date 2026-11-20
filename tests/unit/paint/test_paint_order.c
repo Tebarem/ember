@@ -247,6 +247,31 @@ EMB_TEST(flex_items_paint_in_order_property_order)
     ph_free(&h);
 }
 
+/* Paint follows the order-modified document order whatever the fragments' order: reversed and wrapped flex lines, and grid
+ * items placed against their order. */
+EMB_TEST(items_paint_in_order_property_order_in_any_layout)
+{
+    static const char *const box[] = {"display:flex;flex-direction:row-reverse", "display:flex;flex-direction:column-reverse",
+                                      "display:flex;flex-wrap:wrap-reverse;width:6px", "display:grid;grid-auto-flow:dense",
+                                      "display:grid;grid-template-columns:5px 5px"};
+    static const char *const item[] = {"", "", "", "", "grid-column:2;grid-row:1"};
+    for (size_t i = 0; i < sizeof box / sizeof box[0]; i++) {
+        char page[512];
+        snprintf(page, sizeof page,
+                 "<div style=\"%s\"><div style=\"order:2;background:#f00;width:5px;height:5px;%s\"></div>"
+                 "<div style=\"order:1;background:#00f;width:5px;height:5px\"></div><div style=\"order:1;background:#0f0;"
+                 "width:5px;height:5px\"></div></div>",
+                 box[i], item[i]);
+        ph h = ph_make(page, "");
+        int r = need_fill(&h.dl, PH_RED), b = need_fill(&h.dl, PH_BLUE), g = need_fill(&h.dl, 0xFF00FF00u);
+        if (!(b < g && g < r)) {
+            SDL_Log("  %s: blue %d green %d red %d", box[i], b, g, r);
+        }
+        EMB_CHECK(b < g && g < r);
+        ph_free(&h);
+    }
+}
+
 EMB_TEST(flex_items_with_equal_order_keep_tree_order)
 {
     ph h = ph_make("<div style=\"display:flex\"><div style=\"order:1;background:#f00;width:5px;height:5px\"></div>"
