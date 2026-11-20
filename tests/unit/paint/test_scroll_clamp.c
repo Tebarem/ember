@@ -102,10 +102,16 @@ EMB_TEST(scroll_moves_content_and_damages_only_the_container)
     embi_damage_compute(&dmg, &before, &after, 1.0f, 800, 600, false);
     EMB_CHECK(dmg.any);
     EMB_CHECK(!dmg.full);
-    /* The moved child is clipped to the container's 100 x 50 padding box, both before and after. */
-    EMB_REQUIRE(dmg.rects.len == 1);
-    EMB_CHECK(dmg.rects.data[0].x0 == 0 && dmg.rects.data[0].y0 == 0);
-    EMB_CHECK(dmg.rects.data[0].x1 == 100 && dmg.rects.data[0].y1 == 50);
+    /* The moved child is clipped to the container's 100 x 50 padding box, both before and after. It is one color, so only its
+     * edge at the container's top (its own before, the clip's after) can change pixels. */
+    EMB_REQUIRE(dmg.rects.len >= 1);
+    for (uint32_t i = 0; i < dmg.rects.len; i++) {
+        const embi_drect *r = &dmg.rects.data[i];
+        EMB_CHECK(r->x0 >= 0 && r->y0 >= 0 && r->x1 <= 100 && r->y1 <= 50);
+    }
+    const embi_drect top = {0, 0, 100, 1};
+    EMB_CHECK(embi_drect_covered(&top, dmg.rects.data, dmg.rects.len));
+    EMB_CHECK(dmg.area < 100 * 50);
 
     embi_damage_free(&dmg);
     embi_dl_free(&before);

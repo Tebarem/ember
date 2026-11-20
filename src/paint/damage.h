@@ -5,17 +5,24 @@
  * subsequence), so inserting or removing a context does not shift the pairing of the rest; contexts that differ
  * between two identical ones are paired by position. The items of a context pair are aligned by their hash the same
  * way (layer.h embi_layer_item_hash: kind, rect, transform, clip chain, colors, references), so inserting or removing
- * one item damages only that item. Items without a counterpart (changed, appeared, disappeared) contribute their
- * bounds as device px damage rects; a layer marker among them contributes the bounds of every drawable item between the
- * marker and its partner, since an opacity group paints its content as one. Past a size limit (about one million table
- * cells) the unaligned middle of a very large group is damaged whole instead of aligned.
+ * one item damages only that item. An item's hash takes its clip chain only as far as a clip cuts the item (its bounds,
+ * grown as below, are not inside the clip), so a clip that moves around content it does not cut changes nothing. Items
+ * without a counterpart (changed, appeared, disappeared) contribute their bounds as device px damage rects; a border
+ * whose sides and corners leave its middle undrawn contributes the four strips of its ring only; a layer marker among
+ * them contributes the bounds of every drawable item between the marker and its partner, since an opacity group paints
+ * its content as one. Two fills, one without a counterpart on each side between the same matched items, that differ in
+ * where they are only (the same color and corners, axis-aligned with axis-aligned clips with the same corners) and keep
+ * their order among the other such pairs contribute only strips along the edges that moved, of the fill or of one of its
+ * clips, as deep as the corners' radius. Past a size limit (about
+ * one million table cells) the unaligned middle of a very large group is damaged whole instead of aligned.
  *
  * Every item's bounds are grown by 1 device px (the antialiased fringe of a rounded or transformed item), and a text
  * item's by a quarter of its height as well (glyph overhang), before the clip chain is applied.
  *
- * The rects are merged: overlapping ones are joined; when the rects cover more than half the view they are replaced
- * by their bounding box; when the damage then exceeds 60% of the view the frame is a full redraw. A frame with
- * nothing changed has no rects and no full redraw, and records no GPU work.
+ * The rects are merged: rects that touch are joined when the join adds no area, then the pairs whose join adds the
+ * least area are joined until at most 16 are left (past 64, rects with close centres are joined first). When those
+ * cover three quarters of their bounding box or more they are replaced by it; when the damage then exceeds 60% of the
+ * view the frame is a full redraw. A frame with nothing changed has no rects and no full redraw, and records no GPU work.
  *
  * Nothing here touches the GPU. The renderer replays the list clipped to each rect (W4b's partial redraw).
  */
@@ -43,6 +50,7 @@ typedef struct embi_damage {
      * old one. Valid only until anything but a compare of lists sets the damage (a patch, a full redraw), which drops them. */
     embi_hashvec item_hash;
     bool hash_valid;
+    struct embi_damage_scratch *scratch; /* the work arrays of a compute, kept for the next one (embi_damage_free frees them) */
 } embi_damage;
 
 void embi_damage_init(embi_damage *d);

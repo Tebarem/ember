@@ -1,7 +1,8 @@
 /*
  * Damage rects of W4d (damage.c): single and several item changes, merging, the half-view bounding box, the 60%
  * full redraw, scale, forced and first frames, changes that are clipped away, and a real page where one box changes. The exact
- * damage (the rects of the changed items as they are, for a check that another damage covers them).
+ * damage (the rects of the changed items as they are, for a check that another damage covers them). Fills that move or
+ * change size (strips along the edges that moved), a clip that moves without cutting what it holds, and a border's ring.
  */
 #include "paint_harness.h"
 
@@ -524,8 +525,8 @@ EMB_TEST(previous_list_hashes_survive_the_text_cache_sweep)
     ph_free(&h);
 }
 
-/* The exact damage keeps the rect of each changed item: more rects than are merged one by one stay apart (the merged damage
- * makes them one bounding box, which holds the pixels between them that did not change), and a large area is no full redraw. */
+/* The exact damage keeps the rect of each changed item: more rects than the merged damage keeps stay apart (the merged damage
+ * joins them into a few boxes, which hold pixels between them that did not change), and a large area is no full redraw. */
 EMB_TEST(exact_damage_keeps_each_changed_item_apart)
 {
     fillspec f[70], g[70];
@@ -543,7 +544,10 @@ EMB_TEST(exact_damage_keeps_each_changed_item_apart)
     embi_damage_compute(&merged, &a, &b, 1.0f, 400, 400, false);
     embi_damage_compute_exact(&exact, &a, &b, 1.0f, 400, 400);
     const embi_drect gap = {6, 0, 8, 4}; /* between the first two items */
-    EMB_CHECK(!merged.full && merged.rects.len == 1 && embi_drect_covered(&gap, merged.rects.data, merged.rects.len));
+    EMB_CHECK(!merged.full && merged.rects.len >= 1 && merged.rects.len <= 16);
+    for (uint32_t i = 0; i < exact.rects.len; i++) {
+        EMB_CHECK(embi_drect_covered(&exact.rects.data[i], merged.rects.data, merged.rects.len));
+    }
     EMB_CHECK(exact.any && !exact.full);
     EMB_CHECK_EQ_INT((int)exact.rects.len, 140); /* each item as it was and as it is */
     EMB_CHECK(rect_is(&exact.rects.data[0], 0, 0, 5, 5));
@@ -881,6 +885,231 @@ EMB_TEST(a_reversed_long_list_is_matched_in_bounded_time)
     embi_dl_free(&b);
     SDL_free(fa);
     SDL_free(fb);
+}
+
+/* ------------------------------------------------------------------ fills that move, borders, clips */
+
+/* An item of kind k at (x, y, w, h) with the same radius at each corner, in transform xf under clip. */
+static embi_ditem item_at(uint8_t k, float x, float y, float w, float h, float rad, uint32_t rgba, uint32_t xf, uint32_t clip)
+{
+    embi_ditem it;
+    memset(&it, 0, sizeof it);
+    it.kind = k;
+    it.rect[0] = x;
+    it.rect[1] = y;
+    it.rect[2] = w;
+    it.rect[3] = h;
+    for (int q = 0; q < 4; q++) {
+        it.radii[q] = rad;
+        it.colors[q] = rgba;
+    }
+    it.xform = xf;
+    it.clip = clip;
+    return it;
+}
+
+static uint32_t clip_at(embi_dl *d, float x, float y, float w, float h, float rad, uint32_t parent)
+{
+    embi_dclip k = {{x, y, w, h}, {rad, rad, rad, rad}, 0, parent};
+    embi_vec_push(&d->clips, k);
+    return d->clips.len - 1;
+}
+
+/* Whether the damage covers every whole px inside one of the rects (x0, y0, x1, y1) and outside the other: those px change. */
+static bool covers_moved_px(const embi_damage *dmg, const float a[4], const float b[4], int32_t vw, int32_t vh)
+{
+    if (dmg->full) {
+        return true;
+    }
+    for (int32_t y = 0; y < vh; y++) {
+        for (int32_t x = 0; x < vw; x++) {
+            const float cx = (float)x + 0.5f, cy = (float)y + 0.5f;
+            const bool in_a = cx > a[0] && cx < a[2] && cy > a[1] && cy < a[3];
+            const bool in_b = cx > b[0] && cx < b[2] && cy > b[1] && cy < b[3];
+            const embi_drect px = {x, y, x + 1, y + 1};
+            if (in_a != in_b && !embi_drect_covered(&px, dmg->rects.data, dmg->rects.len)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* A rounded fill that moves by a few px keeps its pairing with itself: what it damages is strips along its edges, which cover
+ * every px it left or came to, and far less than its two boxes. */
+EMB_TEST(a_moved_fill_damages_strips_along_the_edges_that_moved)
+{
+    embi_dl a, b;
+    embi_dl_init(&a);
+    embi_dl_init(&b);
+    embi_vec_push(&a.items, item_at(EMBI_DI_FILL, 0, 0, 400, 300, 0, PH_WHITE, 0, 0));
+    embi_vec_push(&b.items, item_at(EMBI_DI_FILL, 0, 0, 400, 300, 0, PH_WHITE, 0, 0));
+    embi_vec_push(&a.items, item_at(EMBI_DI_FILL, 40, 30, 200, 150, 6, PH_RED, 0, 0));
+    embi_vec_push(&b.items, item_at(EMBI_DI_FILL, 43, 30, 200, 150, 6, PH_RED, 0, 0));
+    embi_damage dmg, ex;
+    embi_damage_init(&dmg);
+    embi_damage_init(&ex);
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 400, 300, false);
+    embi_damage_compute_exact(&ex, &a, &b, 1.0f, 400, 300);
+    const float ra[4] = {40, 30, 240, 180}, rb[4] = {43, 30, 243, 180};
+    EMB_CHECK(dmg.any && !dmg.full && dmg.rects.len == 2);
+    EMB_CHECK(covers_moved_px(&dmg, ra, rb, 400, 300) && covers_exact(&dmg, &ex));
+    /* two strips of (3 px moved + 6 px corner + 1 px fringe each side) x (150 + 2) px */
+    EMB_CHECK(dmg.area <= 2u * 11u * 152u && dmg.area < 203u * 150u / 4u);
+    SDL_Log("a fill moved by 3 px: %llu px damaged of the %u px of its boxes' bounds", (unsigned long long)dmg.area, 203u * 150u);
+    /* other corners: no pairing, both boxes */
+    b.items.data[1].radii[0] = 7;
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 400, 300, false);
+    EMB_CHECK(dmg.rects.len == 1 && rect_is(&dmg.rects.data[0], 39, 29, 244, 181));
+    embi_damage_free(&dmg);
+    embi_damage_free(&ex);
+    embi_dl_free(&a);
+    embi_dl_free(&b);
+}
+
+/* A fill that grows under a rounded clip, and a fill whose clip moves: the strips cover the px that changed, and stay inside the
+ * clips. */
+EMB_TEST(a_fill_resized_or_reclipped_damages_what_changed_inside_its_clips)
+{
+    embi_dl a, b;
+    embi_dl_init(&a);
+    embi_dl_init(&b);
+    const uint32_t ka = clip_at(&a, 100, 50, 200, 100, 12, 0), kb = clip_at(&b, 100, 50, 200, 100, 12, 0);
+    embi_vec_push(&a.items, item_at(EMBI_DI_FILL, 90, 40, 120, 120, 0, PH_BLUE, 0, ka));
+    embi_vec_push(&b.items, item_at(EMBI_DI_FILL, 90, 40, 170, 120, 0, PH_BLUE, 0, kb));
+    embi_damage dmg;
+    embi_damage_init(&dmg);
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 400, 300, false);
+    const float ea[4] = {100, 50, 210, 150}, eb[4] = {100, 50, 260, 150}; /* what the clip leaves of each */
+    EMB_CHECK(dmg.any && !dmg.full && covers_moved_px(&dmg, ea, eb, 400, 300));
+    for (uint32_t i = 0; i < dmg.rects.len; i++) {
+        const embi_drect *q = &dmg.rects.data[i];
+        EMB_CHECK(q->x0 >= 99 && q->y0 >= 49 && q->x1 <= 301 && q->y1 <= 151);
+    }
+    EMB_CHECK(dmg.area < 60u * 102u);
+    SDL_Log("a fill grown by 50 px under a rounded clip: %llu px damaged", (unsigned long long)dmg.area);
+    /* the clip moves in on the left and the top, the fill stays */
+    embi_dl c, d;
+    embi_dl_init(&c);
+    embi_dl_init(&d);
+    const uint32_t kc = clip_at(&c, 100, 50, 200, 100, 0, 0), kd = clip_at(&d, 106, 54, 194, 96, 0, 0);
+    embi_vec_push(&c.items, item_at(EMBI_DI_FILL, 90, 40, 300, 200, 0, PH_BLUE, 0, kc));
+    embi_vec_push(&d.items, item_at(EMBI_DI_FILL, 90, 40, 300, 200, 0, PH_BLUE, 0, kd));
+    embi_damage_compute(&dmg, &c, &d, 1.0f, 400, 300, false);
+    const float ec[4] = {100, 50, 300, 150}, ed[4] = {106, 54, 300, 150};
+    EMB_CHECK(dmg.any && !dmg.full && covers_moved_px(&dmg, ec, ed, 400, 300));
+    EMB_CHECK(dmg.area < 2u * 12u * 102u);
+    /* the clip keeps its place and its corners grow round: the corner px (104, 54) is drawn before (radius 12) and not
+     * after (radius 20), so the fills are not paired by their moved edges (there are none) */
+    d.clips.data[kd] = c.clips.data[kc];
+    for (int q = 0; q < 4; q++) {
+        c.clips.data[kc].radii[q] = 12;
+        d.clips.data[kd].radii[q] = 20;
+    }
+    embi_damage_compute(&dmg, &c, &d, 1.0f, 400, 300, false);
+    const embi_drect corner = {104, 54, 105, 55};
+    EMB_CHECK(dmg.any && !dmg.full && embi_drect_covered(&corner, dmg.rects.data, dmg.rects.len));
+    /* one corner of the clip changes and the edges' largest radii do not (10, 5, 5, 0 to 10, 0, 5, 0) while the fill moves:
+     * the corner px (299, 50) is cut before and drawn after */
+    const float r1[4] = {10, 5, 5, 0}, r2[4] = {10, 0, 5, 0};
+    memcpy(c.clips.data[kc].radii, r1, sizeof r1);
+    memcpy(d.clips.data[kd].radii, r2, sizeof r2);
+    d.items.data[0].rect[0] = 93;
+    embi_damage_compute(&dmg, &c, &d, 1.0f, 400, 300, false);
+    const embi_drect tr = {299, 50, 300, 51};
+    EMB_CHECK(dmg.any && !dmg.full && embi_drect_covered(&tr, dmg.rects.data, dmg.rects.len));
+    embi_damage_free(&dmg);
+    embi_dl_free(&a);
+    embi_dl_free(&b);
+    embi_dl_free(&c);
+    embi_dl_free(&d);
+}
+
+/* A clip that moves around content it does not cut changes no pixel of it: nothing is damaged. */
+EMB_TEST(a_clip_that_cuts_nothing_moves_without_damage)
+{
+    embi_dl a, b;
+    embi_dl_init(&a);
+    embi_dl_init(&b);
+    const uint32_t ka = clip_at(&a, 0, 0, 300, 200, 0, 0), kb = clip_at(&b, 0, 0, 340, 210, 0, 0);
+    embi_vec_push(&a.items, item_at(EMBI_DI_FILL, 20, 20, 50, 50, 4, PH_RED, 0, ka));
+    embi_vec_push(&b.items, item_at(EMBI_DI_FILL, 20, 20, 50, 50, 4, PH_RED, 0, kb));
+    embi_damage dmg;
+    embi_damage_init(&dmg);
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 400, 300, false);
+    EMB_CHECK(!dmg.any && dmg.rects.len == 0);
+    /* once it cuts the fill, the fill is damaged */
+    b.clips.data[kb].rect[2] = 50;
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 400, 300, false);
+    EMB_CHECK(dmg.any && !dmg.full);
+    const float ra[4] = {20, 20, 70, 70}, rb[4] = {20, 20, 50, 70};
+    EMB_CHECK(covers_moved_px(&dmg, ra, rb, 400, 300));
+    embi_damage_free(&dmg);
+    embi_dl_free(&a);
+    embi_dl_free(&b);
+}
+
+/* A border that changes color damages the ring it draws in (its sides, as deep as the corners), not its box; a border whose
+ * ring fills most of its box damages the box. */
+EMB_TEST(a_changed_border_damages_its_ring)
+{
+    embi_dl a, b;
+    embi_dl_init(&a);
+    embi_dl_init(&b);
+    embi_ditem ba = item_at(EMBI_DI_BORDER, 20, 20, 200, 100, 10, PH_RED, 0, 0);
+    embi_ditem bb = item_at(EMBI_DI_BORDER, 20, 20, 200, 100, 10, PH_BLUE, 0, 0);
+    for (int q = 0; q < 4; q++) {
+        ba.widths[q] = 2;
+        bb.widths[q] = 2;
+    }
+    embi_vec_push(&a.items, ba);
+    embi_vec_push(&b.items, bb);
+    embi_damage dmg;
+    embi_damage_init(&dmg);
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 400, 300, false);
+    EMB_CHECK(dmg.any && !dmg.full && dmg.rects.len == 4);
+    /* the ring of depth 10 (the corner radius) with the 1 px fringe around each strip: (202 x 12) x 2 + (12 x 82) x 2 */
+    EMB_CHECK_EQ_INT((int)dmg.area, 202 * 12 * 2 + 12 * 82 * 2);
+    const embi_drect inner = {31, 31, 209, 109};
+    for (uint32_t i = 0; i < dmg.rects.len; i++) {
+        const embi_drect *q = &dmg.rects.data[i];
+        EMB_CHECK(!(q->x0 < inner.x1 && inner.x0 < q->x1 && q->y0 < inner.y1 && inner.y0 < q->y1));
+    }
+    /* thick sides: the box */
+    a.items.data[0].widths[0] = 45;
+    b.items.data[0].widths[0] = 45;
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 400, 300, false);
+    EMB_CHECK(dmg.rects.len == 1 && rect_is(&dmg.rects.data[0], 19, 19, 221, 121));
+    embi_damage_free(&dmg);
+    embi_dl_free(&a);
+    embi_dl_free(&b);
+}
+
+/* Two overlapping fills that move a little and swap their order: the overlap changes color, so it is damaged, not just the
+ * edges that moved. */
+EMB_TEST(fills_that_swap_order_damage_their_overlap)
+{
+    embi_dl a, b;
+    embi_dl_init(&a);
+    embi_dl_init(&b);
+    embi_vec_push(&a.items, item_at(EMBI_DI_FILL, 20, 20, 80, 80, 0, PH_RED, 0, 0));
+    embi_vec_push(&a.items, item_at(EMBI_DI_FILL, 60, 60, 80, 80, 0, PH_BLUE, 0, 0));
+    embi_vec_push(&b.items, item_at(EMBI_DI_FILL, 62, 60, 80, 80, 0, PH_BLUE, 0, 0));
+    embi_vec_push(&b.items, item_at(EMBI_DI_FILL, 22, 20, 80, 80, 0, PH_RED, 0, 0));
+    embi_damage dmg;
+    embi_damage_init(&dmg);
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 400, 300, false);
+    const embi_drect overlap = {64, 62, 100, 100};
+    EMB_CHECK(dmg.any && embi_drect_covered(&overlap, dmg.rects.data, dmg.rects.len));
+    /* the same move in the same order: only strips */
+    embi_dl_reset(&b);
+    embi_vec_push(&b.items, item_at(EMBI_DI_FILL, 22, 20, 80, 80, 0, PH_RED, 0, 0));
+    embi_vec_push(&b.items, item_at(EMBI_DI_FILL, 62, 60, 80, 80, 0, PH_BLUE, 0, 0));
+    embi_damage_compute(&dmg, &a, &b, 1.0f, 400, 300, false);
+    EMB_CHECK(dmg.any && !dmg.full && dmg.area < 4u * 5u * 84u);
+    embi_damage_free(&dmg);
+    embi_dl_free(&a);
+    embi_dl_free(&b);
 }
 
 EMB_TEST_MAIN()

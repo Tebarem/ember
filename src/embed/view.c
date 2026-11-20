@@ -1447,6 +1447,19 @@ bool embi_view_update(emb_view *v)
         }
     } else {
         embi_damage_compute_kept(&v->damage, v->prev_diff ? &v->dl[v->cur] : nullptr, out, v->scale, v->dev_w, v->dev_h, full);
+        if (embi_incr_verify_mode() != 0 && v->prev_diff && !full && !v->damage.full) {
+            /* the merged rects cover the rects of the items that changed, as they are */
+            embi_damage ex;
+            embi_damage_init(&ex);
+            embi_damage_compute_exact(&ex, &v->dl[v->cur], out, v->scale, v->dev_w, v->dev_h);
+            for (uint32_t i = 0; i < ex.rects.len && !ex.full; i++) {
+                if (!embi_drect_covered(&ex.rects.data[i], v->damage.rects.data, v->damage.rects.len)) {
+                    embi_incr_verify_fail("view: the damage of a compare does not cover the exact damage of the lists");
+                    break;
+                }
+            }
+            embi_damage_free(&ex);
+        }
     }
     v->st.damage_ms = ticks_to_ms(SDL_GetPerformanceCounter() - td0);
     if (v->gfx != nullptr) {

@@ -252,6 +252,11 @@ void svg_emit_path(svg_ctx *c, embi_path *path, int rule, const svg_paint *p, co
                    uint32_t clip);
 
 uint32_t svg_em_xform(svg_ctx *c, const float m[6]);
+/* icache.c: the walk resolved a reference into the document (what it names may lie outside the subtree): the item cache
+ * does not keep what it painted. */
+void svg_icache_note_ref(void);
+/* icache.c: svg_em_xform was asked for the matrix m of the walk's own space and gave entry res. */
+void svg_icache_note_xform(const float m[6], uint32_t res);
 float svg_stroke_width_of(const svg_ctx *c, const embi_style *st);
 /* The color of a paint after the mask mode of the context (luminance masks turn colors into alphas). */
 uint32_t svg_luma_color(const svg_ctx *c, uint32_t rgba);

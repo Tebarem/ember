@@ -2533,6 +2533,9 @@ bool embi_paint_begin(embi_pst *pp, embi_dl *d, const embi_layout_engine *e, con
     p.ctlc = pp->ctlc;
     p.sc = pp->sc;
     p.thash = pp->thash;
+    p.svgc = pp->svgc;
+    p.ctl_phase = pp->ctl_phase;
+    p.ctl_phase_replay = pp->ctl_phase_replay;
     if (p.sc != nullptr) {
         /* the vectors and maps of the walk are the caller's, kept from build to build (embi_paint_end gives them back) */
         p.pend = p.sc->pend;

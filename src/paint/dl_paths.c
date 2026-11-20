@@ -78,6 +78,25 @@ void embi_dl_take_paths(embi_dl *dst, const embi_dl *src)
     }
 }
 
+void embi_dpath_retain(const embi_dpath *p)
+{
+    if (p->ref != nullptr) {
+        atomic_fetch_add_explicit(&p->ref->refs, 1, memory_order_relaxed);
+    }
+}
+
+void embi_dpath_release(embi_dpath *p)
+{
+    release(p);
+}
+
+uint32_t embi_dl_add_path_ref(embi_dl *d, const embi_dpath *p)
+{
+    embi_dpath_retain(p);
+    embi_vec_push(&d->paths, *p);
+    return d->paths.len - 1;
+}
+
 void embi_dl_trim_paths(embi_dl *d, uint32_t n)
 {
     while (d->paths.len > n) {
