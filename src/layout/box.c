@@ -150,6 +150,19 @@ static embi_box *new_box(embi_lctx *c, uint8_t kind)
     /* A text run is allocated without the last 8 bytes (rw, rh, cq_w, cq_h), which it never reads; sanitizer
      * builds allocate them and poison them (embi_lay_unpoison_arena frees the poison with the tree). */
     bool text = kind == EMBI_BK_TEXT || kind == EMBI_BK_MARKER;
+    embi_box **fl = text ? &c->ld->free_tbox : &c->ld->free_box;
+    if (*fl != nullptr) {
+        embi_box *r = *fl;
+        const size_t rsz = text ? EMBI_BSZ_TEXT : sizeof(embi_box);
+#ifdef EMBI_LAY_ASAN
+        ASAN_UNPOISON_MEMORY_REGION(r, rsz);
+#endif
+        memcpy(fl, r, sizeof(void *)); /* (the link is the box's first word) */
+        memset(r, 0, rsz);
+        c->ld->boxes_reused++;
+        r->kind = kind;
+        return r;
+    }
 #ifdef EMBI_LAY_ASAN
     embi_box *b = EMBI_LAY_NEW(c, embi_box);
     memset(b, 0, sizeof *b);
@@ -163,6 +176,21 @@ static embi_box *new_box(embi_lctx *c, uint8_t kind)
 #endif
     b->kind = kind;
     return b;
+}
+
+void embi_lay_box_recycle(embi_lay_doc *ld, embi_box *b)
+{
+    /* (a box built as a text run never becomes another kind, and one built full size may become any but a text run) */
+    const bool text = b->kind == EMBI_BK_TEXT || b->kind == EMBI_BK_MARKER;
+    embi_box **fl = text ? &ld->free_tbox : &ld->free_box;
+    memcpy(b, fl, sizeof(void *));
+    *fl = b;
+    ld->boxes_recycled++;
+#ifdef EMBI_LAY_ASAN
+    /* a box still read after it was given back is a use after free */
+    const size_t sz = text ? EMBI_BSZ_TEXT : sizeof(embi_box);
+    ASAN_POISON_MEMORY_REGION((char *)b + sizeof(embi_box *), sz - sizeof(embi_box *));
+#endif
 }
 
 static uint16_t display_kw(const embi_style *s)
@@ -3376,5 +3404,6 @@ int embi_lay_rebuild_oof(embi_lctx *c, embi_element *el, embi_box *old)
     for (embi_node *p = el->base.parent; p != nullptr && embi_is_element(p) && embi_as_element(p)->box == nb; p = p->parent) {
         embi_as_element(p)->box = old;
     }
+    embi_lay_box_recycle(c->ld, nb); /* (built by this call, unlinked again: nothing saw it) */
     return c->ld->adopt_same ? EMBI_OOF_SAME : EMBI_OOF_KEPT;
 }

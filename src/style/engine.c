@@ -466,6 +466,7 @@ void embi_style_forget_document(embi_style_engine *e, embi_document *doc)
     }
     embi_hashmap_free(&ds->pseudo);
     embi_hashmap_free(&ds->pmatch);
+    embi_hashmap_free(&ds->pmask);
     embi_hashmap_free(&ds->csens);
     embi_inval_ds_free(e, ds);
     embi_free(ds, sizeof *ds);
@@ -549,6 +550,7 @@ void embi_style_engine_destroy(embi_style_engine *e)
         embi_free(docs, sizeof(embi_document *) * ndocs);
     }
     embi_style_cache_clear(e);
+    embi_style_partial_free(e);
     embi_hashmap_free(&e->docs);
     embi_style_unref(e, e->init);
     e->init = nullptr;

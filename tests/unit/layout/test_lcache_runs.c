@@ -1279,7 +1279,9 @@ EMB_TEST(an_inline_level_positioned_box_keeps_the_static_position_of_its_line)
  * slots back with new ranges at the ends of the arrays, before the ranges of entries with higher indices that stayed, so
  * an order of the entries could not move them; a compaction moves them in the order of their offsets and keeps the cache,
  * each entry keeps its own ranges (its box states, the gutter flags of its scroll containers, its references), and what the
- * cache gives back is what an uncached layout makes. */
+ * cache gives back is what an uncached layout makes. How often the random changes give that order depends on the widths of
+ * the texts, so on the system's fonts (once in 160 changes with one set, three times with another); a column of boxes without
+ * text, changed in place, gives it on every system. */
 static const char *k_mix =
     "<style>:root{--lw:200px} html,body{margin:0} body{font-size:13px} #root{width:700px;height:500px;position:relative}"
     ".b{display:block} .fx{display:flex;gap:3px} .fc{display:flex;flex-direction:column} "
@@ -1355,14 +1357,41 @@ EMB_TEST(compactions_keep_the_cache_whatever_the_order_of_the_ranges)
         EMB_CHECK(embi_lay_lc_consistent(ld));
         gut = ld->lcg.len > gut ? ld->lcg.len : gut;
     }
+    const uint32_t cn = ld->lc_compacts - c0, un = ld->lc_compact_unordered - u0, dn = ld->lc_compact_drops - d0;
+    done(&h);
+    /* The same order of the ranges made on purpose, with no text (so no font plays a part): the items of a column change their
+     * height in place one after the other, so each keeps its box and its slots, and the slots of the first ones, which are the
+     * oldest entries, get new ranges after those of the items that stayed. */
+    static const char *k_col = "<style>html,body{margin:0} #col{display:flex;flex-direction:column;width:400px}"
+                               ".it{display:flex;gap:2px;height:12px} .it>div{width:30px} .sc{overflow:auto;height:10px}"
+                               ".sc>div{height:40px}</style><div id=col></div>";
+    lh c = make(k_col, 12.0f);
+    embi_element *col = by_id(&c, "col"), *items[24];
+    for (uint32_t i = 0; i < 24; i++) {
+        items[i] = add_child(&c, col, "div", "it", nullptr, nullptr);
+        (void)add_child(&c, items[i], "div", nullptr, nullptr, nullptr);
+        embi_element *sc = add_child(&c, items[i], "div", "sc", nullptr, nullptr);
+        (void)add_child(&c, sc, "div", nullptr, nullptr, nullptr);
+    }
+    (void)relayout(&c, k_col, "the column");
+    const embi_lay_doc *cd = state(&c);
+    const uint32_t cu0 = cd->lc_compact_unordered, cc0 = cd->lc_compacts, cd0 = cd->lc_compact_drops;
+    for (uint32_t step = 0; step < 200; step++) {
+        char st[32];
+        SDL_snprintf(st, sizeof st, "height:%upx", 14u + step % 5u);
+        set_attr(&c, items[step % 6u], "style", st);
+        set_attr(&c, items[(step + 3u) % 6u], "style", st);
+        (void)relayout(&c, k_col, "an item's height");
+        EMB_CHECK(embi_lay_lc_consistent(cd));
+    }
     embi_lay_lc_set_compact_min(0u);
     printf("  %u compactions, %u of them over ranges the order of the entries could not move, %u drops; gutter states up "
-           "to %u\n",
-           ld->lc_compacts - c0, ld->lc_compact_unordered - u0, ld->lc_compact_drops - d0, gut);
-    EMB_CHECK(ld->lc_compact_unordered - u0 >= 3u);
-    EMB_CHECK(ld->lc_compact_drops == d0);
+           "to %u; in a column changed in place: %u compactions, %u of them\n",
+           cn, un, dn, gut, cd->lc_compacts - cc0, cd->lc_compact_unordered - cu0);
+    EMB_CHECK(cd->lc_compact_unordered - cu0 >= 3u);
+    EMB_CHECK(cd->lc_compact_drops == cd0 && dn == 0u);
     EMB_CHECK(gut > 0u);
-    done(&h);
+    done(&c);
 }
 
 EMB_TEST_MAIN()

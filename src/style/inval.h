@@ -86,6 +86,8 @@ void embi_style_note_change(embi_docstate *ds, embi_element *el, const embi_styl
 void embi_style_note_pseudo(embi_docstate *ds, embi_element *el, uint8_t cls);
 /* The partial restyle of the marked paths. Leaves ds->full set when it needs the full procedure instead. */
 void embi_style_partial_pass(embi_style_engine *e, embi_docstate *ds, embi_document *doc);
+/* Frees the frame stack the partial walk keeps in the engine (engine teardown). */
+void embi_style_partial_free(embi_style_engine *e);
 /* A full restyle after a partial one, compared with it (EMBER_VERIFY_INCREMENTAL). */
 void embi_style_verify_pass(embi_style_engine *e, embi_docstate *ds, embi_document *doc);
 

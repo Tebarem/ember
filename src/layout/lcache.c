@@ -240,6 +240,13 @@ void embi_lay_lc_set_size_free(bool on)
     g_size_free = on;
 }
 
+static bool g_cbh_free = true;
+
+void embi_lay_lc_set_cbh_free(bool on)
+{
+    g_cbh_free = on;
+}
+
 bool embi_lay_cache_enabled(void)
 {
     if (g_lc_off < 0) {
@@ -1168,6 +1175,25 @@ static bool size_free(const embi_lctx *c, const embi_box *b)
     return !sm->edges_vary && !sm->h_vary && !sm->calc_size;
 }
 
+/* Whether the layout of b with cs reads nothing of the containing block's height, so that the key leaves it out (a block of
+ * a set height, or of an auto one, laid out under a containing block whose height changes: the measuring and final layouts of
+ * a column of flex items give it several). The block layout reads it for: its height, min-height and max-height when they
+ * are not lengths, auto or none (h_vary), and calc-size() (calc_size); the percentage basis of its intrinsic sizes, which it
+ * asks for only when it is sized to fit (EMBI_FIT_SHRINK), is a table or a button, or has an intrinsic keyword in a size
+ * property or an aspect-ratio (incr_dep); and nothing else: its children's containing block height is its own height or
+ * none, and its out-of-flow descendants are laid out in their own containing blocks. Flex, grid, table and replaced boxes
+ * read it in other ways, and are left out. (The fit is in the key, and b's style is the same for every entry of b, so all
+ * the entries of b under one fit leave the height out, or none does.) */
+static bool cbh_free(const embi_lctx *c, const embi_box *b, const embi_cs *cs)
+{
+    if (!g_cbh_free || b->kind != EMBI_BK_BLOCK || cs->fit != EMBI_FIT_FILL || embi_lay_is_table(b) ||
+        (b->flags & EMBI_BF_REPLACED) != 0 || (b->flags2 & (EMBI_BF2_BUTTON | EMBI_BF2_CONTROL)) != 0) {
+        return false;
+    }
+    const embi_lay_ssum *sm = embi_lay_ssum_of(c, (b->flags & EMBI_BF_ANON) != 0 || b->style == nullptr ? c->initial : b->style);
+    return !sm->h_vary && !sm->calc_size && !sm->incr_dep;
+}
+
 /* The key of the layout of b with cs in the context c, in k (the rectangles are compared from cs). */
 static void key_make(const embi_lctx *c, const embi_box *b, const embi_cs *cs, embi_lc_ent *k)
 {
@@ -1175,6 +1201,10 @@ static void key_make(const embi_lctx *c, const embi_box *b, const embi_cs *cs, e
     k->cs.avail_w = cs->avail_w;
     k->cs.cb_w = cs->cb_w;
     k->cs.cb_h = cs->cb_h;
+    if (cbh_free(c, b, cs)) {
+        k->cs.cb_h = 0.0f; /* not read: see cbh_free */
+        c->ld->lc_cbh_keys++;
+    }
     k->cs.fit = cs->fit;
     k->has_excl = cs->excl != nullptr;
     if (k->has_excl) {
@@ -1374,7 +1404,7 @@ bool embi_lay_lc_get(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *ou
                 }
             }
             /* the gutters the scroll containers below start from must be the ones the cached layout started from */
-            const embi_lc_gs *g = &ld->lcg.data[e->goff];
+            const embi_lc_gs *g = e->gn > 0 ? &ld->lcg.data[e->goff] : nullptr; /* (none kept: the store may be empty) */
             bool same = true;
             for (uint32_t i = 0; i < e->gn && same; i++) {
                 same = (g[i].box->flags2 & LC_GUT) == g[i].g0;

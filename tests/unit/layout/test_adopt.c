@@ -149,12 +149,15 @@ static const char *k_page =
     "<main><section class=dock><div class=tabs><span>Tree</span><span class=sp></span><span>+</span></div>"
     "<div id=tree><div id=spacer></div></div></section><section class=dock>right</section></main>";
 
+static const char *g_page; /* the page relayout compares (k_page unless a test says otherwise) */
+
 /* (a row's table: its first cell spans span columns) */
 
 typedef struct row_spec {
     uint32_t name, svgw;
     bool hi, scroll, ctr;
     uint32_t span; /* 0: no table */
+    uint32_t pad;  /* a padding in the row's inline style (0: none) */
 } row_spec;
 
 static embi_element *g_rows[32];
@@ -169,8 +172,12 @@ static void build(lh *h, const row_spec *rows, uint32_t n, const uint32_t *order
     for (uint32_t k = 0; k < n; k++) {
         uint32_t i = order != nullptr ? order[k] : k;
         const row_spec *r = &rows[i];
-        char st[32], nm[32], w[16];
-        SDL_snprintf(st, sizeof st, "top:%upx", i * 20u);
+        char st[64], nm[32], w[16];
+        if (r->pad != 0) {
+            SDL_snprintf(st, sizeof st, "top:%upx;padding-left:%upx", i * 20u, r->pad);
+        } else {
+            SDL_snprintf(st, sizeof st, "top:%upx", i * 20u);
+        }
         const char *cls = r->ctr ? (r->hi ? "row hi ctr" : "row ctr") : (r->hi ? "row hi" : "row");
         embi_element *row = add_child(h, &sp->base, "div", cls, st, nullptr);
         SDL_snprintf(nm, sizeof nm, "Row %u", r->name);
@@ -206,7 +213,7 @@ static void build(lh *h, const row_spec *rows, uint32_t n, const uint32_t *order
 static uint32_t relayout(lh *h, const char *what)
 {
     (void)embi_layout_document(h->eng, h->doc);
-    EMB_CHECK(matches_uncached(h, k_page, what));
+    EMB_CHECK(matches_uncached(h, g_page, what));
     return state(h)->adopted;
 }
 
@@ -220,12 +227,13 @@ static void drag(lh *h, int lw)
 static void init_rows(row_spec *rows, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++) {
-        rows[i] = (row_spec){i, 12, false, false, false, 0};
+        rows[i] = (row_spec){i, 12, false, false, false, 0, 0};
     }
 }
 
 EMB_TEST(rows_built_again_equal_take_the_old_rows_and_the_update_keeps_the_fragments)
 {
+    g_page = k_page;
     lh h = make(k_page);
     row_spec rows[12];
     init_rows(rows, 12);
@@ -255,6 +263,7 @@ EMB_TEST(rows_built_again_equal_take_the_old_rows_and_the_update_keeps_the_fragm
  * the host is built again for its own attribute. */
 EMB_TEST(rows_under_a_lang_that_changed_are_not_taken)
 {
+    g_page = k_page;
     lh h = make(k_page);
     row_spec rows[12];
     init_rows(rows, 12);
@@ -301,6 +310,7 @@ EMB_TEST(rows_under_a_lang_that_changed_are_not_taken)
 
 EMB_TEST(a_row_that_changed_is_built_and_laid_out_the_others_are_taken)
 {
+    g_page = k_page;
     lh h = make(k_page);
     row_spec rows[12];
     init_rows(rows, 12);
@@ -321,6 +331,10 @@ EMB_TEST(a_row_that_changed_is_built_and_laid_out_the_others_are_taken)
     rows[4].hi = true; /* a class */
     build(&h, rows, 12, nullptr);
     EMB_CHECK_EQ_INT(relayout(&h, "a class changed"), 11);
+
+    rows[7].pad = 3; /* an inline style */
+    build(&h, rows, 12, nullptr);
+    EMB_CHECK_EQ_INT(relayout(&h, "an inline style changed"), 11);
 
     rows[5].svgw = 20; /* the natural size of a replaced box */
     build(&h, rows, 12, nullptr);
@@ -397,6 +411,7 @@ EMB_TEST(a_row_that_changed_is_built_and_laid_out_the_others_are_taken)
 
 EMB_TEST(rows_in_another_order_or_fewer_rows_are_taken_and_laid_out_again)
 {
+    g_page = k_page;
     lh h = make(k_page);
     row_spec rows[12];
     init_rows(rows, 12);
@@ -465,6 +480,7 @@ static uint32_t rnd(uint32_t n)
 
 static uint64_t random_frames(uint32_t seed)
 {
+    g_page = k_page;
     lh h = make(k_page);
     g_rng = seed;
     row_spec rows[24];
@@ -543,6 +559,84 @@ EMB_TEST(random_frames_of_rows_built_again_equal_full_layouts)
     embi_lay_set_adopt_enabled(false);
     EMB_CHECK_EQ_INT((long long)random_frames(7u), 0);
     embi_lay_set_adopt_enabled(true);
+}
+
+/* The rows of a list without counters whose names have generated content, in a tree whose width the drag sets. */
+static const char *k_list =
+    "<style>:root{--lw:220px} html,body{margin:0} body{font-size:13px} "
+    "main{display:flex} #tree{position:relative;overflow:auto;width:var(--lw);flex:none;height:300px} "
+    "#spacer{position:relative;height:600px} "
+    ".row{position:absolute;left:0;right:0;height:20px;display:flex;gap:3px;align-items:center} .row.hi{height:26px} "
+    ".row .n{flex:1;min-width:0} .row .n::after{content:'>'} .row .pc{width:30%;flex:none} "
+    ".sc{overflow:auto;height:14px;width:30px;flex:none} .sc i{display:block;height:40px}</style>"
+    "<main><div id=tree><div id=spacer></div></div><div>right</div></main>";
+
+static size_t arena_used(const embi_arena *a)
+{
+    size_t n = 0;
+    for (const embi_arena_block *b = a->first; b != nullptr; b = b->next) {
+        n += b->used;
+    }
+    return n;
+}
+
+/* The list made again on every frame of a drag, for many frames: each frame moves the splitter (a layout of the rows at the
+ * new width) and builds the rows again (they take the old rows back). The new rows' boxes go back to the box arena
+ * (embi_lay_box_recycle) and the next build takes its boxes from them, so the arena grows by the copies of the generated
+ * texts alone; the grave keeps one entry per style a box still holds (the rows' generated content) and is walked every few
+ * frames; nothing builds the tree again. Each layout equals an uncached one. */
+EMB_TEST(a_list_built_again_on_every_frame_reuses_its_boxes_and_never_builds_the_tree_again)
+{
+    g_page = k_list;
+    lh h = make(k_list);
+    row_spec rows[16];
+    init_rows(rows, 16);
+    rows[3].hi = true;
+    rows[5].scroll = true;
+    build(&h, rows, 16, nullptr);
+    (void)relayout(&h, "the first rows");
+    build(&h, rows, 16, nullptr);
+    (void)relayout(&h, "the rows built again");
+    const embi_lay_doc *ld = state(&h);
+    const uint64_t full0 = ld->n_full, rec0 = ld->boxes_recycled, reu0 = ld->boxes_reused, walks0 = ld->grave_walks,
+                   skips0 = ld->grave_skips, place0 = ld->adopt_in_place;
+    size_t ba0 = 0;
+    uint32_t grave_max = 0;
+    char what[64];
+    const int frames = 300;
+    for (int f = 0; f < frames; f++) {
+        drag(&h, 200 + f % 37);
+        SDL_snprintf(what, sizeof what, "the move of frame %d", f);
+        (void)relayout(&h, what);
+        build(&h, rows, 16, nullptr);
+        SDL_snprintf(what, sizeof what, "the rows of frame %d", f);
+        EMB_CHECK_EQ_INT(relayout(&h, what), 16);
+        ld = state(&h);
+        if (f == 10) {
+            ba0 = arena_used(&ld->ba);
+        }
+        uint32_t g = embi_style_grave_count(h.style, h.doc);
+        grave_max = g > grave_max ? g : grave_max;
+    }
+    ld = state(&h);
+    const size_t ba1 = arena_used(&ld->ba);
+    printf("  %d frames: %llu boxes given back, %llu built from them; box arena %zu bytes at frame 10, %zu at the end; "
+           "grave up to %u entries, %llu walks and %llu skipped; %llu rows taken at their place\n",
+           frames, (unsigned long long)(ld->boxes_recycled - rec0), (unsigned long long)(ld->boxes_reused - reu0), ba0, ba1,
+           grave_max, (unsigned long long)(ld->grave_walks - walks0), (unsigned long long)(ld->grave_skips - skips0),
+           (unsigned long long)(ld->adopt_in_place - place0));
+    EMB_CHECK(ld->n_full == full0);
+    EMB_CHECK(ld->boxes_recycled - rec0 >= (uint64_t)frames * 16u * 4u); /* (a row has at least four boxes) */
+    /* (the boxes of the last frame's new rows are still on the free lists) */
+    EMB_CHECK(ld->boxes_reused - reu0 <= ld->boxes_recycled - rec0 &&
+              ld->boxes_recycled - rec0 - (ld->boxes_reused - reu0) <= 16u * 16u);
+    /* (the one thing a build leaves in the arena is the copy of a generated text, here a byte per row per frame: the arena
+     * grows by that alone) */
+    EMB_CHECK(ba1 <= ba0 + (size_t)(frames - 10) * 16u);
+    EMB_CHECK_EQ_INT((long long)(ld->adopt_in_place - place0), (long long)frames * 16);
+    EMB_CHECK(ld->grave_walks - walks0 > 0u && ld->grave_skips - skips0 > ld->grave_walks - walks0);
+    EMB_CHECK(grave_max < 2048u);
+    done(&h);
 }
 
 EMB_TEST_MAIN()
