@@ -260,6 +260,14 @@ typedef struct embi_lay_doc {
     embi_ifc_slot ifc_pool[EMBI_IFC_POOL_DEPTH][EMBI_IFC_SLOTS];
     uint32_t ifc_depth;
     embi_arena ba;   /* boxes and the strings of the box tree */
+    /* Boxes of the box arena given back (embi_lay_box_recycle): the full-size ones and the text runs (EMBI_BSZ_TEXT), each
+     * list linked through the first word of its boxes. They go with the arena when it is reset. */
+    embi_box *free_box, *free_tbox;
+    uint64_t boxes_recycled, boxes_reused; /* boxes given back, and boxes built from them, since the state was made */
+    /* The size of the style grave the last walk of release_grave_unused (layout.c) left, and the walks made and skipped
+     * because the grave had not grown by GRAVE_SLACK entries since */
+    uint32_t grave_left;
+    uint64_t grave_walks, grave_skips;
     embi_arena fa;   /* fragments */
     embi_frag *free_frag;  /* recycled fragments (block.c): an intrusive list through `next` */
     embi_frag *free_inl, *free_line, *free_text; /* ... of the smaller tiers (the layout cache recycles them) */
@@ -370,6 +378,7 @@ typedef struct embi_lay_doc {
     EMBI_VEC(uint32_t) lcstk;            /* the entries left to visit in a walk up the references */
     uint32_t lc_serial;                  /* the last serial given to an entry */
     uint32_t lc_hits, lc_misses;         /* in the last layout run */
+    uint64_t lc_cbh_keys;                /* keys made without the containing block's height (lcache.c cbh_free), ever */
     uint32_t lc_xhits;                   /* ... of which gave back a layout of an earlier run */
     uint32_t lc_rput;                    /* ... the fragment records the hits wrote back in it */
     uint32_t lc_rvisit;                  /* ... the references their write-backs visited (a count for the tests) */
@@ -401,6 +410,7 @@ typedef struct embi_lay_doc {
     embi_hashmap adopt_fa, adopt_fb;     /* box -> the two halves of the digest of its element subtree */
     uint32_t adopted;                    /* children the last update took back (embi_lay_oof_adopt) */
     uint64_t adopt_total, adopted_boxes; /* ... since the state was made, and their boxes */
+    uint64_t adopt_in_place; /* ... of them the old child at the new one's place (no index of the digests was made for it) */
     bool adopt_same;                     /* every child of that update took the old child at its place */
     struct embi_lay_chg *chg; /* what the runs changed since the paint module last looked (lchange.c) */
 } embi_lay_doc;
@@ -1105,6 +1115,10 @@ bool embi_lay_rebuild_element(embi_lctx *c, embi_element *el, embi_box *old);
  * but for the elements of its boxes. */
 enum { EMBI_OOF_NONE = 0, EMBI_OOF_FAILED, EMBI_OOF_REBUILT, EMBI_OOF_KEPT, EMBI_OOF_SAME };
 int embi_lay_rebuild_oof(embi_lctx *c, embi_element *el, embi_box *old);
+/* box.c. Gives box b back to the box arena: the next box built takes its memory. Only for a box nothing can have seen: one a
+ * build of this plan made and dropped before any layout, paint, cache or record knew of it (the new host of
+ * embi_lay_rebuild_oof, the new children adopt.c dropped for old ones). Its children are not given back with it. */
+void embi_lay_box_recycle(embi_lay_doc *ld, embi_box *b);
 /* adopt.c. The kept host's children change from the list olds to the newly built list news: returns the list the host
  * takes, in which each new child whose element subtree and boxes equal an old child's is that old child (its boxes take the
  * new elements, and the layout cache keeps their entries), and ends the entries of the old children nothing took. Records
@@ -1222,6 +1236,9 @@ void embi_lay_lc_set_compact_min(uint32_t states);
 bool embi_lay_lc_consistent(const embi_lay_doc *ld);
 /* Test switch: whether the key of a box laid out at a set width may leave out the sizes it does not read (on by default). */
 void embi_lay_lc_set_size_free(bool on);
+/* Test switch: the keys of the blocks whose layout reads nothing of the containing block's height leave it out (lcache.c
+ * cbh_free; on by default). */
+void embi_lay_lc_set_cbh_free(bool on);
 /* position.c: the out-of-flow records [from, to) of this layout are made again (a cached layout of this layout that made
  * them); records [from, to) of an earlier layout, kept by embi_lay_lc_keep_pos, are made again in this one. */
 void embi_lay_pos_replay(embi_lctx *c, uint32_t from, uint32_t to);

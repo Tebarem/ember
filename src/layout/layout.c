@@ -239,6 +239,7 @@ static void doc_drop_tree(embi_lay_doc *ld)
     embi_arena_reset(&ld->pa);
     lay_unpoison_arena(&ld->ba);
     embi_arena_reset(&ld->ba);
+    ld->free_box = ld->free_tbox = nullptr; /* (they were in it) */
 }
 
 /* Resets the fragment arena (every layout). The box arena stays while the tree is kept (W3p), and so do
@@ -584,12 +585,26 @@ static uint32_t grave_slot(const grave_set *g, const embi_style *s)
     return i;
 }
 
+/* One entry of the grave per style some box holds stays: one reference keeps it alive, and the others go. (A list whose rows
+ * are made again on every frame puts the styles of the rows' generated boxes in the grave again on every frame: kept each
+ * time, they filled the grave to its bound and the tree was built again.) */
 static bool grave_style_held(void *user, const embi_style *s)
 {
-    const grave_set *g = user;
+    grave_set *g = user;
     uint32_t i = grave_slot(g, s);
-    return g->key[i] == s && g->held[i];
+    if (g->key[i] != s || !g->held[i]) {
+        return false;
+    }
+    g->held[i] = false;
+    return true;
 }
+
+/* The entries the grave may gain after a walk before the next update walks again. A list made again on every frame adds the
+ * styles of its old rows on every frame, and each walk is a pass over the whole box tree: the walk runs every few frames
+ * instead, and the styles no box holds live that much longer. A grave past this many entries beyond the boxes is walked
+ * whatever it was after the last walk: the bound that builds the tree again (incr.c EMBI_INCR_GRAVE_MAX entries past the
+ * boxes) is twice that. */
+#define GRAVE_SLACK 1024u
 
 /* Releases the styles of the grave that no box holds any more; the ones some box still holds stay until a later update (or
  * the next full build) lets them go. The walk costs one pass over the box tree, which is what the full build it replaces
@@ -598,8 +613,14 @@ static void release_grave_unused(embi_layout_engine *e, embi_lay_doc *ld, embi_d
 {
     uint32_t n = embi_style_grave_count(e->style, doc);
     if (n == 0) {
+        ld->grave_left = 0;
         return;
     }
+    if (n >= ld->grave_left && n - ld->grave_left < GRAVE_SLACK && n < GRAVE_SLACK + ld->nb_base) {
+        ld->grave_skips++;
+        return;
+    }
+    ld->grave_walks++;
     uint32_t cap = 16;
     while (cap < 2u * n) {
         cap *= 2u;
@@ -637,6 +658,7 @@ static void release_grave_unused(embi_layout_engine *e, embi_lay_doc *ld, embi_d
     (void)embi_style_release_grave_unreferenced(e->style, doc, grave_style_held, &g);
     embi_free(g.key, (size_t)cap * sizeof *g.key);
     embi_free(g.held, (size_t)cap * sizeof *g.held);
+    ld->grave_left = embi_style_grave_count(e->style, doc);
 }
 
 static bool layout_run(embi_layout_engine *e, embi_document *doc, uint32_t max_depth)

@@ -777,7 +777,6 @@ void embi_style_partial_pass(embi_style_engine *e, embi_docstate *ds, embi_docum
     pwalk w;
     w.e = e;
     w.ds = ds;
-    w.cap = 64u;
     w.n = 0;
     w.nlit = 0;
     w.ncover = 0;
@@ -785,7 +784,15 @@ void embi_style_partial_pass(embi_style_engine *e, embi_docstate *ds, embi_docum
     w.nmarked = w.capmarked = 0;
     w.under = nullptr;
     w.nunder = w.capunder = 0;
-    w.st = embi_alloc(sizeof(pframe) * w.cap);
+    /* the stack of the last pass, else a new one (a pass that runs while another holds it makes its own) */
+    if (e->pw_st != nullptr) {
+        w.st = e->pw_st;
+        w.cap = e->pw_cap;
+        e->pw_st = nullptr;
+    } else {
+        w.cap = 64u;
+        w.st = embi_alloc(sizeof(pframe) * w.cap);
+    }
     e->bloom_fill = light_up_cb;
     e->bloom_fill_user = &w;
     /* the marked elements are looked at (their ancestors are marked too: EMBI_IVD_SUB) */
@@ -810,13 +817,27 @@ void embi_style_partial_pass(embi_style_engine *e, embi_docstate *ds, embi_docum
     if (w.under != nullptr) {
         embi_free(w.under, sizeof(embi_node *) * w.capunder);
     }
-    embi_free(w.st, sizeof(pframe) * w.cap);
+    if (e->pw_st == nullptr) {
+        e->pw_st = w.st;
+        e->pw_cap = w.cap;
+    } else {
+        embi_free(w.st, sizeof(pframe) * w.cap);
+    }
     embi_sel_ctx_free(&e->selctx);
     /* rem is the root's computed font size: when it moved, every length that uses it must be recomputed. */
     double rpx = embi_style_root_font_px(doc);
     double want = rpx > 0 && rpx != 16.0 ? rpx : 16.0;
     if (want != ds->root_px) {
         ds->full = true;
+    }
+}
+
+void embi_style_partial_free(embi_style_engine *e)
+{
+    if (e->pw_st != nullptr) {
+        embi_free(e->pw_st, sizeof(pframe) * e->pw_cap);
+        e->pw_st = nullptr;
+        e->pw_cap = 0;
     }
 }
 

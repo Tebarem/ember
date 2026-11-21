@@ -416,4 +416,64 @@ EMB_TEST(the_depth_limit_crossed_by_insertions_and_removals_picks_the_thread)
     done(&h);
 }
 
+/* Blocks laid out under containing blocks of several heights in one run (a column of flex items and a grid, which measure
+ * their items before they lay them out at their final heights, and whose heights the drag sets). A block of a set height or
+ * of an auto one reads nothing of that height, so its key leaves it out and the entry of the measure is given back to the
+ * final layout; next to them, blocks that read it (a percentage height, minimum or maximum height, stretch, calc-size(), a
+ * table, a float sized to fit, an aspect-ratio, a positioned box against them) and their children; and boxes of the kinds
+ * the key keeps the height for (sized to fit, of an intrinsic or calc-size() width, flex, grid, table, button) over children
+ * that read it. */
+#define K_CBH_KIDS                                                                                                        \
+    "<div class=set>set<div class=pc>pc</div><div class=fl>float words</div></div>"                                    \
+    "<div>auto words that wrap in the column<div class=pc>pc</div><div class=mn>mn</div></div>"                       \
+    "<div class=pc>pc<div class=set>set</div><div class=pc>pc in pc</div></div><div class=mn>mn</div>"                 \
+    "<div class=mx>mx words that wrap and wrap again in the column</div><div class=st>st</div>"                         \
+    "<div class=cs>cs</div><div class=tb><div>cell</div></div><div class=ar>ar</div>"                                  \
+    "<div class=pos>pos<div class=ab>ab</div></div><button>b</button>"                                                 \
+    "<div class=fl><div class=pa>p</div></div><span class=ib><div class=pa>p</div></span>"                            \
+    "<div class=mc><div class=pa>p</div></div><div class=cw><div class=pa>p</div></div>"                              \
+    "<div class=fx><div class=pc>pc</div><div class=pa>p</div></div><div class=gx><div class=pc>pc</div></div>"       \
+    "<div class=ta><div class=pc>pc</div></div><button><div class=pc>pc</div></button>"
+static const char *k_cbh =
+    "<style>:root{--lw:300px} html,body{margin:0} body{font-size:13px} p{margin:0} "
+    "#col{display:flex;flex-direction:column;height:var(--lw);width:240px} #col>div{flex:auto} "
+    "#g{display:grid;height:var(--lw);width:240px;grid-template-rows:auto 1fr} "
+    "#sc{overflow:auto} .set{height:30px} .pc{height:20%} .mn{min-height:15%} .mx{max-height:10%;overflow:hidden} "
+    ".st{height:stretch} .cs{height:calc-size(auto, size + 4px)} .tb{display:table;height:12%} .fl{float:left} "
+    ".ar{width:40px;aspect-ratio:2/1} .pos{position:relative;height:25px} .ab{position:absolute;top:10%;bottom:20%} "
+    ".pa{height:30%;aspect-ratio:1} .ib{display:inline-block} .mc{width:min-content} .cw{width:calc-size(auto, size)} "
+    ".fx{display:flex} .gx{display:grid} .ta{display:table}</style>"
+    "<div id=col><div id=sc>" K_CBH_KIDS "</div><div>" K_CBH_KIDS "</div><div class=set>" K_CBH_KIDS "</div></div>"
+    "<div id=g><div>" K_CBH_KIDS "</div><div>" K_CBH_KIDS "</div></div>";
+
+EMB_TEST(blocks_that_do_not_read_the_containing_block_height_are_given_back_at_another_one)
+{
+    /* the same drag of two copies of the page, the second with keys that hold the containing block's height */
+    lh h = make(k_cbh, 0.0f);
+    lh g = make(k_cbh, 0.0f);
+    static const int heights[] = {300, 360, 240, 300, 420, 360, 200, 300};
+    uint32_t fewer = UINT32_MAX;
+    const uint64_t k0 = state(&h)->lc_cbh_keys;
+    for (uint32_t i = 0; i < sizeof heights / sizeof heights[0]; i++) {
+        char what[48];
+        SDL_snprintf(what, sizeof what, "the column at %dpx", heights[i]);
+        drag(&h, heights[i]);
+        relayout(&h, k_cbh, what);
+        drag(&g, heights[i]);
+        embi_lay_lc_set_cbh_free(false);
+        relayout(&g, k_cbh, what);
+        embi_lay_lc_set_cbh_free(true);
+        uint32_t mh = state(&h)->lc_misses, mg = state(&g)->lc_misses;
+        if (i > 0) {
+            fewer = mg >= mh && mg - mh < fewer ? mg - mh : mg < mh ? 0u : fewer;
+        }
+    }
+    printf("  a height change misses at least %u boxes fewer than with keys holding the height (%llu keys without it)\n",
+           fewer, (unsigned long long)(state(&h)->lc_cbh_keys - k0));
+    EMB_CHECK(state(&h)->lc_cbh_keys > k0);
+    EMB_CHECK(fewer != UINT32_MAX && fewer >= 3u);
+    done(&g);
+    done(&h);
+}
+
 EMB_TEST_MAIN()

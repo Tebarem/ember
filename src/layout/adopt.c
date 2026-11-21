@@ -57,18 +57,46 @@ typedef struct adopt_fp {
     uint64_t a, b;
 } adopt_fp;
 
-static void fp_mix(adopt_fp *h, uint64_t v)
+/* The two halves of the digest are two independent streams of the words fed in order, with their own constants and their
+ * own way of taking a word in. Neither step can be brought back to a fixed state by a word: the first is a bijection of the
+ * state for each word (a rotation, the word, an odd multiplier), and the second keeps the old state beside the multiply-fold
+ * (as embi_hash_bytes) it adds, so a word that zeroes the fold's operand leaves the state rotated, not reset. The page
+ * chooses the words (texts, attribute values), and the digest alone answers for the elements being equal. Inline: a digest
+ * is taken of every new child on every rebuild of a list, word by word. */
+static inline uint64_t fp_fold(uint64_t a, uint64_t b)
 {
-    h->a = embi_hash64(h->a ^ v);
-    h->b = embi_hash64(h->b + v * 0x9e3779b97f4a7c15ull + 0x632be59bd9b4e019ull);
+#if defined(__SIZEOF_INT128__)
+    unsigned __int128 p = (unsigned __int128)a * b;
+    return (uint64_t)p ^ (uint64_t)(p >> 64);
+#else
+    uint64_t ha = a >> 32, la = (uint32_t)a, hb = b >> 32, lb = (uint32_t)b;
+    uint64_t rh = ha * hb, rm0 = ha * lb, rm1 = hb * la, rl = la * lb;
+    uint64_t t = rl + (rm0 << 32), c = t < rl;
+    uint64_t lo = t + (rm1 << 32);
+    c += lo < t;
+    return lo ^ (rh + (rm0 >> 32) + (rm1 >> 32) + c);
+#endif
+}
+
+static inline void fp_mix(adopt_fp *h, uint64_t v)
+{
+    h->a = (((h->a << 27) | (h->a >> 37)) ^ v) * 0x8ebc6af09c88c6e3ull + 0x2d358dccaa6c78a5ull;
+    h->b = fp_fold(h->b + (v ^ 0x589965cc75374cc3ull), 0xe7037ed1a0b428dbull) ^ ((h->b << 23) | (h->b >> 41));
 }
 
 static void fp_bytes(adopt_fp *h, const void *p, size_t n, bool wide)
 {
     fp_mix(h, ((uint64_t)n << 1) | (wide ? 1u : 0u));
+    const unsigned char *s = p;
+    for (; n >= 8u; s += 8, n -= 8u) {
+        uint64_t w;
+        memcpy(&w, s, 8);
+        fp_mix(h, w);
+    }
     if (n != 0) {
-        h->a = embi_hash64(h->a ^ embi_hash_bytes(p, n, 0x51ed270b2f6c4c1dull));
-        h->b = embi_hash64(h->b + embi_hash_bytes(p, n, 0x8ebc6af09c88c6e3ull));
+        uint64_t w = 0;
+        memcpy(&w, s, n);
+        fp_mix(h, w); /* (the length is in: the zero bytes after the tail are not ambiguous) */
     }
 }
 
@@ -343,28 +371,44 @@ static void pairs_free(adopt_pairs *p)
     embi_vec_free(&p->ne);
 }
 
+/* Whether the old child o (not taken yet, digest f) is what the new child n builds: then o takes n's place. */
+static bool try_take(embi_lay_doc *ld, adopt_pairs *p, embi_box *o, embi_box *n, adopt_fp f)
+{
+    adopt_fp of;
+    if (!fp_get(ld, o, &of) || of.a != f.a || of.b != f.b) {
+        return false;
+    }
+    pairs_clear(p);
+    if (!boxes_equal(o, n, p) || !slots_own(n->el)) {
+        return false;
+    }
+    take(p);
+    /* nothing saw the new boxes (this plan built them, and no layout, cache or record knows them): they go back to the box
+     * arena, so a list built again on every frame does not grow it */
+    for (uint32_t k = 0; k < p->nb.len; k++) {
+        embi_lay_box_recycle(ld, p->nb.data[k]);
+    }
+    ld->adopted++;
+    ld->adopted_boxes += p->ob.len;
+    return true;
+}
+
 embi_box *embi_lay_oof_adopt(embi_lay_doc *ld, embi_box *olds, embi_box *news)
 {
     ld->adopted = 0;
-    /* the old children (the new list relinks those it takes), and those with a digest by its first half (equal children
-     * chain through onext) */
+    /* the old children (the new list relinks those it takes) */
     EMBI_VEC(embi_box *) all = {0};
-    EMBI_VEC(uint32_t) onext = {0};
     EMBI_VEC(uint8_t) used = {0};
-    embi_hashmap byfp;
-    embi_hashmap_init(&byfp);
     for (embi_box *k = olds; k != nullptr; k = k->next) {
-        uint32_t at = all.len + 1u;
         embi_vec_push(&all, k);
         embi_vec_push(&used, (uint8_t)0);
-        uint64_t head = 0;
-        adopt_fp f;
-        bool has = g_adopt_on && fp_get(ld, k, &f);
-        embi_vec_push(&onext, has && embi_hashmap_get(&byfp, f.a, &head) ? (uint32_t)head : 0u);
-        if (has) {
-            (void)embi_hashmap_put(&byfp, f.a, at);
-        }
     }
+    /* The old children with a digest by its first half (equal children chain through onext), made at the first new child
+     * the old child at its place does not match: a list made again as it was never needs it. */
+    EMBI_VEC(uint32_t) onext = {0};
+    embi_hashmap byfp;
+    embi_hashmap_init(&byfp);
+    bool indexed = false;
     adopt_pairs p;
     memset(&p, 0, sizeof p);
     embi_box *head = nullptr, *tail = nullptr;
@@ -386,30 +430,38 @@ embi_box *embi_lay_oof_adopt(embi_lay_doc *ld, embi_box *olds, embi_box *news)
             if (lang != nullptr) {
                 fp_dstr(&f, lang->value);
             }
-            uint64_t v = 0;
-            bool any = embi_hashmap_len(&byfp) != 0 && embi_hashmap_get(&byfp, f.a, &v);
-            for (uint32_t i = any ? (uint32_t)v : 0u; i != 0; i = onext.data[i - 1u]) {
-                embi_box *o = all.data[i - 1u];
-                adopt_fp of;
-                if (used.data[i - 1u] != 0 || !fp_get(ld, o, &of) || of.b != f.b) {
-                    continue;
+            if (nnew < all.len && used.data[nnew] == 0 && try_take(ld, &p, all.data[nnew], n, f)) {
+                used.data[nnew] = 1;
+                put = all.data[nnew];
+                ld->adopt_in_place++;
+            } else {
+                if (!indexed) {
+                    indexed = true;
+                    for (uint32_t i = 0; i < all.len; i++) {
+                        uint64_t chain = 0;
+                        adopt_fp of;
+                        bool has = fp_get(ld, all.data[i], &of);
+                        embi_vec_push(&onext, has && embi_hashmap_get(&byfp, of.a, &chain) ? (uint32_t)chain : 0u);
+                        if (has) {
+                            (void)embi_hashmap_put(&byfp, of.a, i + 1u);
+                        }
+                    }
                 }
-                pairs_clear(&p);
-                if (boxes_equal(o, n, &p) && slots_own(n->el)) {
-                    take(&p);
-                    used.data[i - 1u] = 1;
-                    same = same && i - 1u == nnew;
-                    put = o;
-                    ld->adopted++;
-                    ld->adopted_boxes += p.ob.len;
-                    break;
+                uint64_t v = 0;
+                bool any = embi_hashmap_len(&byfp) != 0 && embi_hashmap_get(&byfp, f.a, &v);
+                for (uint32_t i = any ? (uint32_t)v : 0u; i != 0; i = onext.data[i - 1u]) {
+                    if (used.data[i - 1u] == 0 && i - 1u != nnew && try_take(ld, &p, all.data[i - 1u], n, f)) {
+                        used.data[i - 1u] = 1;
+                        put = all.data[i - 1u];
+                        break;
+                    }
                 }
             }
             if (put == n) {
                 fp_put(ld, n, f);
             }
         }
-        same = same && put != n;
+        same = same && put != n && put == (nnew < all.len ? all.data[nnew] : nullptr);
         if (tail == nullptr) {
             head = put;
         } else {

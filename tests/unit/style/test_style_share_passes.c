@@ -5,7 +5,9 @@
  * engine's verification (counting mode), over generated lists: classes, attributes, inline styles, :nth-child and sibling
  * combinators, :hover on an ancestor and on the elements, custom properties read by var() and passed through, inherited
  * values and generated content, with the lists built again equal, or changed in one of those, between the passes. The
- * counter of the shortcut (embi_style_stats.share_xhits) says it was taken.
+ * counter of the shortcut (embi_style_stats.share_xhits) says it was taken. After each pass the per-element mask of the stored
+ * pseudo-element styles (embi_docstate.pmask, which restyles and releases look up instead of each kind) names exactly the
+ * styles stored, all of elements in the document.
  */
 #include "emb_test.h"
 
@@ -14,7 +16,9 @@
 #include "css/props.h"
 #include "dom/dom.h"
 #include "html/parser.h"
+#include "style/inval.h"
 #include "style/style.h"
+#include "style/style_int.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -188,7 +192,41 @@ static const char *k_css =
     "[data-k='3'] .ico{display:list-item} .row:hover + .row .eye{margin-top:1px} .row .arrow{padding-left:var(--z, 0px)}"
     " .row:hover{color:blue} #pane:hover .row .n{color:navy}"
     ".row .eye{margin-left:calc(var(--d, 0) * 3px)} .row:first-child .ico{padding-top:1px} .row:last-child{height:21px}"
-    ".row:empty{display:none} .row:not(.sel) .arrow i{font-style:italic}";
+    ".row:empty{display:none} .row:not(.sel) .arrow i{font-style:italic} .row::selection{color:teal}";
+
+/* Whether ds->pmask names exactly the pseudo-element styles ds->pseudo holds, and those only of elements in the document; *n
+ * gets the number of styles. */
+static bool pmask_exact(fx *f, uint32_t *n)
+{
+    embi_docstate *ds = embi_style_ds_find(f->eng, f->doc);
+    if (ds == nullptr) {
+        return false;
+    }
+    embi_hashmap live;
+    embi_hashmap_init(&live);
+    embi_node *root = &f->doc->base;
+    for (embi_node *x = root; x != nullptr; x = embi_next_in_tree(root, x)) {
+        if (x->type == EMBI_NODE_ELEMENT) {
+            (void)embi_hashmap_put(&live, (uint64_t)(uintptr_t)x, 1);
+        }
+    }
+    bool ok = true;
+    uint64_t k = 0, v = 0, m = 0;
+    *n = 0;
+    for (embi_hashmap_iter it = embi_hashmap_iter_begin(&ds->pseudo); embi_hashmap_iter_next(&it, &k, &v);) {
+        const uint64_t el = k >> 4;
+        ok = ok && embi_hashmap_get(&ds->pmask, el, &m) && (m & (1u << (k & 15u))) != 0 && embi_hashmap_get(&live, el, &v);
+        (*n)++;
+    }
+    for (embi_hashmap_iter it = embi_hashmap_iter_begin(&ds->pmask); embi_hashmap_iter_next(&it, &k, &m);) {
+        ok = ok && m != 0;
+        for (uint64_t b = m; b != 0; b &= b - 1) {
+            ok = ok && embi_hashmap_get(&ds->pseudo, k << 4 | (uint64_t)__builtin_ctzll(b), &v);
+        }
+    }
+    embi_hashmap_free(&live);
+    return ok;
+}
 
 /* The same list built again on every pass (equal elements), with a change of one kind between some passes. */
 static void run(uint32_t seed, bool hover, bool *took)
@@ -217,6 +255,7 @@ static void run(uint32_t seed, bool hover, bool *took)
     embi_style_resolve_document(f.eng, f.doc);
     embi_style_stats s0;
     embi_style_engine_stats(f.eng, &s0);
+    uint32_t npseudo = 0, nmax = 0;
     for (int it = 0; it < 120; it++) {
         uint32_t i = rnd(n);
         switch (rnd(12)) {
@@ -282,10 +321,29 @@ static void run(uint32_t seed, bool hover, bool *took)
             flip_hover(&f, list->base.first_child != nullptr ? embi_as_element(list->base.first_child) : nullptr);
         }
         embi_style_resolve_document(f.eng, f.doc);
+        if (rnd(4) == 0 && list->base.first_child != nullptr) {
+            /* a pseudo-element no restyle generates, computed when asked (a stored style the mask names too); it stays
+             * through a restyle of the row in place (which replaces the generated kinds only), and goes when the row is
+             * given a style without a cascade */
+            embi_element *r0 = embi_as_element(list->base.first_child);
+            (void)embi_style_get(f.eng, r0, EMBI_PE_SELECTION);
+            EMB_CHECK(pmask_exact(&f, &npseudo));
+            set_attr(&f, r0, "data-k", rnd(2) == 0 ? "2" : "3");
+            embi_style_resolve_document(f.eng, f.doc);
+            EMB_CHECK(pmask_exact(&f, &npseudo));
+            nmax = npseudo > nmax ? npseudo : nmax;
+            if (rnd(2) == 0 && r0->style != nullptr) {
+                embi_style_ref(r0->style);
+                embi_style_install(f.eng, r0, r0->style);
+            }
+        }
+        EMB_CHECK(pmask_exact(&f, &npseudo));
+        nmax = npseudo > nmax ? npseudo : nmax;
         embi_style_delta d;
         embi_style_take_delta(f.eng, f.doc, &d);
         embi_style_release_grave(f.eng, f.doc);
     }
+    EMB_CHECK(nmax > 0u);
     embi_style_stats s1;
     embi_style_engine_stats(f.eng, &s1);
     printf("  seed %u%s: %llu elements from slots of earlier passes, %llu from this pass, %llu cascades\n", seed,
@@ -361,9 +419,11 @@ EMB_TEST(an_equal_list_built_again_costs_no_cascade)
         EMB_CHECK_EQ_INT((long long)rebuild_misses(&f, list, rows, 16, &x), (long long)within);
         EMB_CHECK(x >= 40u);
     }
-    /* --w is read by the eyes after a selected row: with a selected row and a new --w in the same pass as the new rows, those
-     * are cascaded again (the slots hold the old map) */
-    rows[3].cls = 1;
+    /* --w is read by the eyes after a selected row: with a new --w in the same pass as the new rows, those are cascaded again
+     * (their slots hold the old map). The first row is the selected one, so that every later eye reads --w and keeps its slot
+     * from pass to pass: an eye before the selected row would share the slot of the eyes after it (the same key, the other
+     * outcome of the sibling rule), and both would be cascaded on every pass whatever --w is. */
+    rows[0].cls = 1;
     (void)rebuild_misses(&f, list, rows, 16, &x);
     const uint64_t sel = rebuild_misses(&f, list, rows, 16, &x);
     set_attr(&f, root, "style", "--c:red;--w:12px");

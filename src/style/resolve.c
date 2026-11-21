@@ -180,6 +180,26 @@ static void pseudo_store(embi_style_engine *e, embi_docstate *ds, embi_element *
     embi_hashmap_put(&ds->pseudo, key, (uint64_t)(uintptr_t)owned);
 }
 
+/* The pseudo-elements ds->pseudo holds an entry of for el (ds->pmask). */
+static uint32_t pmask_of(const embi_docstate *ds, const embi_element *el)
+{
+    uint64_t m = 0;
+    return embi_hashmap_len(&ds->pmask) > 0 && embi_hashmap_get(&ds->pmask, (uint64_t)(uintptr_t)el, &m) ? (uint32_t)m : 0u;
+}
+
+/* Sets el's entry of ds->pmask to m (was: the one it had). */
+static void pmask_set(embi_docstate *ds, const embi_element *el, uint32_t was, uint32_t m)
+{
+    if (m == was) {
+        return;
+    }
+    if (m != 0) {
+        (void)embi_hashmap_put(&ds->pmask, (uint64_t)(uintptr_t)el, m);
+    } else {
+        (void)embi_hashmap_remove(&ds->pmask, (uint64_t)(uintptr_t)el);
+    }
+}
+
 static bool cand_same(const embi_cand *a, const embi_cand *b)
 {
     return a->d == b->d && a->oset == b->oset && a->important == b->important && a->origin == b->origin && a->layer == b->layer &&
@@ -633,10 +653,11 @@ static void share_pseudos_drop(embi_style_engine *e, embi_share_slot *z)
  * Sharing. from: the sharing-cache slot el's style came from, whose element (from->pel, styled earlier in this pass) had the
  * same identity, ancestors and inputs. When that element's final style is el's (from->pfinal) and its pseudo-elements depended
  * on nothing else (from->pok), el's are the same styles. own: the slot el's style was stored in, which learns el's
- * pseudo-elements for the elements after it. */
+ * pseudo-elements for the elements after it. fresh: el had no style before this restyle (so no pseudo-element style is
+ * stored for it). */
 static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_element *el, const embi_style *style,
                              const embi_custom_map *el_map, bool custom_only, uint64_t changed, const embi_share_slot *from,
-                             embi_share_slot *own)
+                             embi_share_slot *own, bool fresh)
 {
     uint64_t was = 0;
     if (custom_only && ((el->base.flags & EMBI_NF_PSEUDO_LIVE) == 0 ||
@@ -658,14 +679,15 @@ static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_eleme
                                                EMBI_PE_SCROLLBAR_TRACK, EMBI_PE_SCROLLBAR_CORNER};
     embi_style_ua_ensure(e);
     uint32_t any = e->ua.pe_mask | e->user.pe_mask | ds->author.pe_mask;
-    /* With no pseudo-element style stored in this pass, there is no old entry to replace; and only the pseudo-elements some style
-     * was ever computed for (ds->pe_seen) can have one. */
-    bool stored = embi_hashmap_len(&ds->pseudo) > 0;
+    /* The old entries to replace: those ds->pmask names (none for an element styled for the first time). */
+    const uint32_t pm = fresh || embi_hashmap_len(&ds->pseudo) == 0 ? 0u : pmask_of(ds, el);
+    uint32_t listed = 0; /* (the kinds of gen_list) */
     for (uint32_t i = 0; i < sizeof gen_list / sizeof gen_list[0]; i++) {
         embi_sel_pseudo pe = gen_list[i];
+        listed |= 1u << pe;
         uint64_t key = ((uint64_t)(uintptr_t)el << 4) | pe;
         uint64_t old = 0;
-        bool had = stored && (ds->pe_seen & (1u << pe)) != 0 && embi_hashmap_get(&ds->pseudo, key, &old);
+        bool had = (pm & (1u << pe)) != 0 && embi_hashmap_get(&ds->pseudo, key, &old);
         const embi_style *ps = nullptr;
         if (from != nullptr) {
             for (uint32_t k = 0; k < from->npst && (from->pgen & (1u << pe)) != 0; k++) {
@@ -744,6 +766,7 @@ static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_eleme
             pseudo_store(e, ds, el, pe, ps);
         }
     }
+    pmask_set(ds, el, pm, (pm & ~listed) | gen_mask); /* (the entries of gen_list's kinds are now those of gen_mask) */
     if (from != nullptr) {
         live = from->plive;
         e->pseudo_shared++;
@@ -1014,11 +1037,12 @@ static const embi_style *enter_tail(embi_style_engine *e, embi_docstate *ds, emb
         embi_style_unref(e, style);
         style = t;
     }
+    const bool fresh = el->style == nullptr;
     embi_style_note_change(ds, el, (const embi_style *)el->style, style);
     el_set_style(e, el, style);
     ds->pseudo_changed = false;
     ds->pseudo_cls = 0;
-    generate_pseudos(e, ds, el, style, embi_style_map_of(style, pmap), custom_only, changed, from, own);
+    generate_pseudos(e, ds, el, style, embi_style_map_of(style, pmap), custom_only, changed, from, own, fresh);
     if (ds->pseudo_changed) {
         embi_style_note_pseudo(ds, el, ds->pseudo_cls);
     }
@@ -1061,6 +1085,7 @@ static void clear_pseudos(embi_style_engine *e, embi_docstate *ds)
         embi_style_unref(e, (const embi_style *)(uintptr_t)v);
     }
     embi_hashmap_clear(&ds->pseudo);
+    embi_hashmap_clear(&ds->pmask);
 }
 
 typedef struct resolve_frame {
@@ -1225,11 +1250,14 @@ void embi_style_install(embi_style_engine *e, embi_element *el, const embi_style
     /* The pseudo-element styles embi_style_get computed on demand (the ones no restyle generates) took the old style as their
      * parent: they are computed again on the next ask. */
     static const embi_sel_pseudo lazy[] = {EMBI_PE_PLACEHOLDER, EMBI_PE_SELECTION, EMBI_PE_BACKDROP, EMBI_PE_FILE_SELECTOR_BUTTON};
-    if (embi_hashmap_len(&ds->pseudo) > 0) {
+    const uint32_t pm = embi_hashmap_len(&ds->pseudo) > 0 ? pmask_of(ds, el) : 0u;
+    if (pm != 0) {
+        uint32_t gone = 0;
         for (uint32_t i = 0; i < sizeof lazy / sizeof lazy[0]; i++) {
             const uint64_t key = ((uint64_t)(uintptr_t)el << 4) | lazy[i];
             uint64_t v = 0;
-            if (embi_hashmap_get(&ds->pseudo, key, &v)) {
+            if ((pm & (1u << lazy[i])) != 0 && embi_hashmap_get(&ds->pseudo, key, &v)) {
+                gone |= 1u << lazy[i];
                 embi_hashmap_remove(&ds->pseudo, key);
                 if (ds->track) {
                     embi_vec_push(&ds->grave, (const embi_style *)(uintptr_t)v); /* layout caches may be keyed by its address */
@@ -1238,6 +1266,7 @@ void embi_style_install(embi_style_engine *e, embi_element *el, const embi_style
                 }
             }
         }
+        pmask_set(ds, el, pm, pm & ~gone);
     }
 }
 
@@ -1408,6 +1437,8 @@ const embi_style *embi_style_get(embi_style_engine *e, embi_element *el, embi_se
     if (ps != nullptr) {
         embi_hashmap_put(&ds->pseudo, key, (uint64_t)(uintptr_t)ps);
         ds->pe_seen |= 1u << pe;
+        const uint32_t pm = pmask_of(ds, el);
+        pmask_set(ds, el, pm, pm | 1u << pe);
     }
     return ps;
 }
@@ -1479,7 +1510,11 @@ static void release_gone(embi_style_engine *e, embi_docstate *ds, const embi_sty
 static bool release_element(embi_style_engine *e, embi_docstate *ds, embi_element *el)
 {
     embi_style_purge_element(ds, el);
-    (void)embi_hashmap_remove(&ds->pmatch, (uint64_t)(uintptr_t)el);
+    if ((el->base.flags & EMBI_NF_PSEUDO_LIVE) != 0) {
+        (void)embi_hashmap_remove(&ds->pmatch, (uint64_t)(uintptr_t)el); /* (an entry is there exactly with the flag) */
+    }
+    /* (an element without a style has no pseudo-element style stored) */
+    const uint32_t pm = el->style != nullptr && embi_hashmap_len(&ds->pseudo) > 0 ? pmask_of(ds, el) : 0u;
     if (e->anim.gone != nullptr) {
         e->anim.gone(e->anim.user, el);
     }
@@ -1490,12 +1525,14 @@ static bool release_element(embi_style_engine *e, embi_docstate *ds, embi_elemen
         release_gone(e, ds, (const embi_style *)el->style);
         el->style = nullptr;
     }
-    /* only the pseudo-elements some style was ever computed for can have one stored (generate_pseudos) */
     if ((el->base.flags & EMBI_NF_CUSTOM_SENS) != 0) {
         (void)embi_hashmap_remove(&ds->csens, (uint64_t)(uintptr_t)el);
     }
     el->base.flags &= (uint8_t)~(EMBI_NF_PSEUDO_LIVE | EMBI_NF_CUSTOM_SENS);
-    for (uint32_t m = embi_hashmap_len(&ds->pseudo) > 0 ? ds->pe_seen & 0xFFFEu : 0u; m != 0; m &= m - 1) {
+    if (pm != 0) {
+        (void)embi_hashmap_remove(&ds->pmask, (uint64_t)(uintptr_t)el);
+    }
+    for (uint32_t m = pm; m != 0; m &= m - 1) {
         uint32_t pe = (uint32_t)__builtin_ctz(m);
         uint64_t key = ((uint64_t)(uintptr_t)el << 4) | pe;
         uint64_t v = 0;

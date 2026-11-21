@@ -362,6 +362,9 @@ typedef struct embi_docstate {
     embi_hashmap pmatch;  /* element -> its pseudo-elements (1 << pe) that a custom property change alone could change, as
                             of its last cascade: the generated ones, and those whose values read var() (none: absent) */
     uint32_t pe_seen;     /* the pseudo-elements (1 << pe) a style was ever computed for: the only ones pseudo can hold */
+    /* element -> the pseudo-elements (1 << pe) pseudo holds an entry of, for the elements with one: a restyle or a release
+     * looks up the element once instead of each kind in pe_seen (an element without a style has none). */
+    embi_hashmap pmask;
     /* element -> a bloom (embi_style_vbit) of the custom property names of its parent a change of which it does not follow
      * without a restyle (embi_style_custom_follows; all ones: any name), for the elements with a style where it is not 0
      * (EMBI_NF_CUSTOM_SENS). The partial restyle of a change of custom properties alone looks at these elements and their
@@ -544,6 +547,9 @@ struct embi_style_engine {
     uint64_t pass_no;             /* counts the resolve passes */
     uint8_t own_change;           /* EMBI_OWN_*: why the element being styled is restyled */
     uint32_t debug_poison_reads;  /* WPTASAN test hook (embi_style_debug_poison_reads) */
+    /* The frame stack of the partial walk (inval_walk.c), kept from pass to pass (nullptr while a pass holds it) */
+    void *pw_st;
+    uint32_t pw_cap;
 };
 
 /* ------------------------------------------------------------------ intern.c */
