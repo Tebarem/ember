@@ -2024,6 +2024,22 @@ embi_js_object *embi_js_object_new_class(embi_js_runtime *rt, embi_js_value prot
     return alloc_object(rt, proto, klass);
 }
 
+embi_js_object *embi_js_object_new_class_inline(embi_js_runtime *rt, embi_js_value proto, const embi_js_class *klass,
+                                                size_t internal_bytes)
+{
+    EMBI_ASSERT(internal_bytes != 0 && internal_bytes % sizeof(embi_js_value) == 0);
+    embi_js_object *o =
+        (embi_js_object *)embi_js_alloc_cell(rt, sizeof(embi_js_object) + internal_bytes, EMBI_JS_CELL_OBJECT);
+    o->hdr.flags = EMBI_JS_OBJ_EXTENSIBLE;
+    o->klass = klass;
+    /* internal is set once the shape is: a collection that root_shape starts traces the object with nothing in it */
+    embi_js_shape *s = root_shape(rt, proto);
+    EMBI_JS_WB(o, embi_js_from_cell(s));
+    o->shape = s;
+    o->internal = o + 1;
+    return o;
+}
+
 embi_js_object *embi_js_object_new_plain(embi_js_runtime *rt)
 {
     return alloc_object(rt, intrinsic_proto(rt, EMBI_JS_PROTO_OBJECT), &embi_js_class_object);

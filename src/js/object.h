@@ -377,6 +377,11 @@ void embi_js_obj_ic_add(embi_js_runtime *rt, embi_js_object *o, embi_js_shape *n
 [[nodiscard]] embi_js_object *embi_js_object_new(embi_js_runtime *rt, embi_js_value proto);
 [[nodiscard]] embi_js_object *embi_js_object_new_class(embi_js_runtime *rt, embi_js_value proto,
                                                        const embi_js_class *klass);
+/* As embi_js_object_new_class, with internal pointing at internal_bytes (a multiple of 8) of zeroed memory in the
+ * object's own cell, after the struct. The memory lives and dies with the cell: the class's finalizer must not free it,
+ * and nothing may refer to it once the cell is swept. */
+[[nodiscard]] embi_js_object *embi_js_object_new_class_inline(embi_js_runtime *rt, embi_js_value proto,
+                                                              const embi_js_class *klass, size_t internal_bytes);
 /* Ordinary object whose prototype is the intrinsic Object.prototype. */
 [[nodiscard]] embi_js_object *embi_js_object_new_plain(embi_js_runtime *rt);
 /* ArrayCreate(len, proto). Throws RangeError and returns nullptr when len > 2^32 - 1. */

@@ -7,7 +7,7 @@
  * result and parse that again, bit 5 = parse errors go to a counting hook, bit 6 = run only the
  * standalone tokenizer instead (byte 1 bits 0..2 = start state, bits 3..4 = last start tag for the
  * appropriate-end-tag rule, bit 5 = pause on every 5th token, bit 6 = atoms, bit 7 = CDATA allowed). */
-#define FUZZ_RESET_HOOKS() embi_html_name_cache_reset();
+#define FUZZ_RESET_HOOKS() embi_html_name_cache_reset(); embi_dom_atom_cache_reset();
 #include "dom/dom.h"
 #include "html/input.h"
 #include "html/names.h"

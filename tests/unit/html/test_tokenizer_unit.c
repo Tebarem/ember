@@ -1,5 +1,6 @@
 #include "emb_test.h"
 
+#include "dom/dom.h"
 #include "html/names.h"
 #include "html/tokenizer.h"
 
@@ -558,6 +559,7 @@ EMB_TEST(name_cache_reset_after_atom_shutdown)
     EMB_CHECK(embi_html_name_atom(n1, 11, false) == a1);
     embi_atom_shutdown();
     embi_html_name_cache_reset();
+    embi_dom_atom_cache_reset();
     /* Re-intern in the opposite order so the dynamic ids differ from before. */
     embi_atom b2 = embi_html_name_atom(n2, 11, true);
     embi_atom b1 = embi_html_name_atom(n1, 11, true);

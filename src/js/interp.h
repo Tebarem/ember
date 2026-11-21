@@ -56,6 +56,8 @@ void embi_js_opstats_reset(void);
 void embi_js_opstats_dump(embi_sb *out);
 #endif
 
+#define EMBI_JS_IR_POOL_MAX 16u
+
 typedef struct embi_js_vm {
     embi_js_realm *realm;
     EMBI_VEC(embi_js_stack_chunk) chunks;
@@ -82,7 +84,16 @@ typedef struct embi_js_vm {
     bool iter_keys;
     /* One-unit strings below 256, interned on first use (see embi_js_unit_string). */
     embi_js_string *unit_str[256];
+    /* Fast iterator records (interp.c, IR_POOL) that the loop or pattern which made them has closed, for the next
+     * ITER_INIT. Nothing else refers to them, so the collector does not mark them: every collection empties the pool
+     * (embi_js_ir_pool_clear) and they die there like any record. */
+    struct embi_js_varray *ir_pool[EMBI_JS_IR_POOL_MAX];
+    uint32_t nir_pool;
+    uint64_t ir_reused; /* records the pool gave back (tests) */
 } embi_js_vm;
+
+/* Empties the record pool of rt's interpreter (the collector calls it at the end of every collection). */
+void embi_js_ir_pool_clear(embi_js_runtime *rt);
 
 /* A closure: the callee's CODE and its boxes (upvalues). */
 typedef struct embi_js_closure {

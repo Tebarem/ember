@@ -27,6 +27,7 @@
  */
 #include "js/heap.h"
 #include "js/ic.h"
+#include "js/interp.h"
 #include "js/jobs.h"
 #include "js/runtime.h"
 #include "js/string.h"
@@ -1102,6 +1103,8 @@ static void end_collection(embi_js_runtime *rt, embi_js_tracer *t, bool major)
     clear_ephemerons(t);
     clear_weak(rt);
     clear_remembered(h);
+    /* The interpreter's pooled iterator records are not roots: they die with the other unmarked cells. */
+    embi_js_ir_pool_clear(rt);
     /* Every atom is marked now, and stays marked until a major collection marks them all again. */
     rt->atoms.fresh.len = 0;
     h->roots_full = false;

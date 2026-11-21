@@ -6,6 +6,7 @@
 #include "emb_test.h"
 
 #include "bindings/bind.h"
+#include "bindings/gen/types.h"
 #include "js/heap.h"
 #include "js/js.h"
 #include "js/string.h"
@@ -657,7 +658,8 @@ EMB_TEST(bind_dead_unswept_wrapper_is_replaced)
     embi_js_value v = embi_bind_node_value(e.c, n);
     EMB_CHECK(e.c->dead_relinks == relinks + 1u);
     EMB_CHECK(!embi_js_cell_dead(e.rt, embi_js_as_cell(v)));
-    EMB_CHECK(n->wrapper != old);
+    /* The node's record is the new wrapper's (it lives in the wrapper's cell, which may be the old one's, swept). */
+    EMB_CHECK(n->wrapper == embi_bind_obj_of(v) && ((embi_bind_obj *)n->wrapper)->ptr == n);
     uint32_t id = embi_js_persistent_new(e.rt, v);
     /* The old wrappers are finalized; the tree stays, owned by the new wrapper, which has no expando. */
     embi_js_gc(e.rt);
@@ -847,7 +849,7 @@ EMB_TEST(bind_query_results_kept_until_a_change)
 static const char stress_src[] =
     "var host = document.body.appendChild(document.createElement('section')); var out = [];"
     "function cells(...xs) { return xs.map(function (x) { var d = document.createElement('div'); d.className = 'c ' + x;"
-    "  d.dataset.k = x; d.innerHTML = '<span class=\"v\">' + x + '</span><b></b>'; return d; }); }"
+    "  d.dataset.k = x; d.style.top = x.length + 'px'; d.style.setProperty('color', 'red'); d.innerHTML = '<span class=\"v\">' + x + '</span><b></b>'; return d; }); }"
     "for (var i = 0; i < 6; i++) { host.replaceChildren(...cells('a' + i, 'b' + i, 'c' + i));"
     "  var [first, second] = host.querySelectorAll('div.c'); var all = document.querySelectorAll('section .v');"
     "  var again = document.querySelectorAll('section .v');"
@@ -856,13 +858,21 @@ static const char stress_src[] =
     "    document.querySelector('.on > .v').textContent, window.document === document); }"
     "out.join('|')";
 
-static void stress_run(uint32_t every, char *res, size_t cap)
+/* every: a collection at every that many allocations; incremental: generational, with an incremental step at every
+ * that many allocations instead */
+static void stress_run(uint32_t every, bool incremental, char *res, size_t cap)
 {
     env e;
     env_init(&e, false);
-    embi_js_gc_set_stress(e.rt, every);
+    if (incremental) {
+        embi_js_gc_set_generational(e.rt, true);
+        embi_js_gc_set_stress_incremental(e.rt, every);
+    } else {
+        embi_js_gc_set_stress(e.rt, every);
+    }
     embi_js_value v = embi_js_eval(embi_bind_realm(e.c), stress_src, sizeof stress_src - 1, "s.js", 0);
     embi_js_gc_set_stress(e.rt, 0);
+    embi_js_gc_set_stress_incremental(e.rt, 0);
     res[0] = '\0';
     if (v == EMBI_JS_EXCEPTION || !embi_js_is_string(v)) {
         embi_js_exception_clear(e.rt);
@@ -937,12 +947,14 @@ EMB_TEST(bind_clones_style_text_and_many_observers)
 
 EMB_TEST(bind_page_work_under_gc_stress)
 {
-    static char plain[2048], stressed[2048];
-    stress_run(0, plain, sizeof plain);
-    stress_run(1, stressed, sizeof stressed);
+    static char plain[2048], stressed[2048], incremental[2048];
+    stress_run(0, false, plain, sizeof plain);
+    stress_run(1, false, stressed, sizeof stressed);
+    stress_run(1, true, incremental, sizeof incremental);
     EMB_CHECK_EQ_STR(plain, "w:a0:n:3:s:b0|c0|true|a0|true|w:a1:n:3:s:b1|c1|true|a1|true|w:a2:n:3:s:b2|c2|true|a2|true|"
                             "w:a3:n:3:s:b3|c3|true|a3|true|w:a4:n:3:s:b4|c4|true|a4|true|w:a5:n:3:s:b5|c5|true|a5|true");
     EMB_CHECK_EQ_STR(stressed, plain);
+    EMB_CHECK_EQ_STR(incremental, plain);
 }
 
 EMB_TEST(bind_style_writes_and_scratch_memory)
@@ -1162,6 +1174,168 @@ EMB_TEST(bind_history_errors_and_navigation_hooks)
     EMB_CHECK(e.navs == 4 && e.nav_replace);
     EMB_CHECK(js_true(&e, "location.hash = '#frag'; location.hash === '#frag' && history.length === 2"));
     EMB_CHECK(e.navs == 4);
+    env_done(&e);
+}
+
+/* ------------------------------------------------------------------ hot paths of a page's script */
+
+static embi_bind_obj *record_of(env *e, const char *src)
+{
+    embi_js_value v = embi_js_eval(embi_bind_realm(e->c), src, strlen(src), "r.js", 0);
+    if (v == EMBI_JS_EXCEPTION) {
+        embi_js_exception_clear(e->rt);
+        return nullptr;
+    }
+    return embi_bind_obj_of(v);
+}
+
+/* The records of node wrappers and of their views live in the wrapper's cell, right after the object; identity and
+ * expandos hold across minor and major collections, and dead wrappers' trees are freed as before. */
+EMB_TEST(bind_node_and_view_records_live_in_their_cells)
+{
+    env e;
+    env_init(&e, false);
+    embi_js_gc_set_generational(e.rt, true);
+    EMB_CHECK(js_true(&e, "var d = document.createElement('div'); d.x = 1; var st = d.style; st.y = 2; var cl = d.classList;"
+                          "document.body.appendChild(d); var t = document.createTextNode('t'); t.z = 3; true"));
+    embi_bind_obj *bo = record_of(&e, "d");
+    EMB_REQUIRE(bo != nullptr);
+    EMB_CHECK(bo->in_cell && bo->is_node && (void *)bo == (void *)(bo->obj + 1));
+    EMB_CHECK(((embi_node *)bo->ptr)->wrapper == bo);
+    embi_bind_obj *sv = record_of(&e, "st");
+    EMB_REQUIRE(sv != nullptr);
+    EMB_CHECK(sv->in_cell && !sv->is_node && sv->owner == bo && (void *)sv == (void *)(sv->obj + 1));
+    embi_bind_obj *tx = record_of(&e, "t");
+    EMB_REQUIRE(tx != nullptr);
+    EMB_CHECK(tx->in_cell && (void *)tx == (void *)(tx->obj + 1));
+    /* the window's record is kept apart */
+    embi_bind_obj *win = record_of(&e, "window");
+    EMB_CHECK(win == nullptr || !win->in_cell);
+    for (int i = 0; i < 4; i++) {
+        if (i % 2 == 0) {
+            embi_js_gc_minor(e.rt);
+        } else {
+            embi_js_gc(e.rt);
+        }
+        EMB_CHECK(js_true(&e, "document.body.lastChild === d && d.x === 1 && d.style === st && st.y === 2 && d.classList === cl"
+                              " && t.z === 3 && t.data === 't'"));
+        EMB_CHECK(record_of(&e, "d") == bo && record_of(&e, "d.style") == sv);
+    }
+    /* connected wrappers keep their expandos with no script reference */
+    EMB_CHECK(js_true(&e, "d = st = cl = null; t = null; true"));
+    embi_js_gc(e.rt);
+    embi_js_gc(e.rt);
+    EMB_CHECK(js_true(&e, "var d2 = document.body.lastChild; d2.x === 1 && d2.style.y === 2"));
+    /* many detached wrappers: their trees are freed and the memory comes back (after a first run, which gives the
+     * heap its pages and the lists their room) */
+    static const char churn[] = "for (var i = 0; i < 400; i++) { var r = document.createElement('p');"
+                                " r.appendChild(document.createElement('i')); r.style.top = i + 'px'; r.classList.add('k');"
+                                " r.q = i; } r = null; true";
+    EMB_CHECK(js_true(&e, churn));
+    embi_js_gc(e.rt);
+    embi_js_gc(e.rt);
+    size_t base = embi_mem_live();
+    for (int i = 0; i < 3; i++) {
+        EMB_CHECK(js_true(&e, churn));
+        embi_js_gc(e.rt);
+        embi_js_gc(e.rt);
+    }
+    EMB_CHECK(embi_mem_live() <= base + 4096);
+    env_done(&e);
+}
+
+/* A detached tree all of whose wrappers are young (made since the last collection), held by one of them: a minor
+ * collection keeps the others and their expandos, also when older wrappers exist elsewhere. */
+EMB_TEST(bind_young_tree_held_by_a_young_wrapper_survives_a_minor)
+{
+    env e;
+    env_init(&e, false);
+    embi_js_gc_set_generational(e.rt, true);
+    embi_js_gc_set_incremental(e.rt, 0, 1.0);
+    EMB_CHECK(js_true(&e, "var old = []; for (var i = 0; i < 20; i++) { var o = document.createElement('p'); o.appendChild(document.createElement('b')).y = i; old.push(o); } true"));
+    embi_js_gc(e.rt);
+    EMB_CHECK(js_true(&e, "var keep = []; for (var i = 0; i < 30; i++) { var r = document.createElement('div');"
+                          " var k = r.appendChild(document.createElement('i')); k.x = 'k' + i; r.appendChild(document.createElement('u')).z = i;"
+                          " keep.push(r); } r = k = null; true"));
+    scrub_stack();
+    size_t minors = e.rt->heap.minor_count;
+    one_minor(&e);
+    EMB_CHECK(e.rt->heap.minor_count == minors + 1u);
+    EMB_CHECK(js_true(&e, "var ok = true; for (var i = 0; i < 30; i++) ok = ok && keep[i].firstChild.x === 'k' + i && keep[i].lastChild.z === i;"
+                          " for (var i = 0; i < 20; i++) ok = ok && old[i].firstChild.y === i; ok"));
+    env_done(&e);
+}
+
+/* The cache of element interfaces gives the table's interface for every name and namespace, also for the same local
+ * name in two namespaces in turn, and a name looked up again right away does not miss it. */
+EMB_TEST(bind_tag_interface_cache_matches_the_table)
+{
+    static const char *const tags[] = {"div", "span", "a", "svg", "g", "rect", "path", "title", "style", "script",
+                                       "input", "zunknown", "math", "mi", "td", "tr", "image", "foreignObject", "p", "b"};
+    static const uint8_t nss[] = {EMBI_NS_HTML, EMBI_NS_SVG, EMBI_NS_MATHML, EMBI_NS_NULL, EMBI_NS_OTHER};
+    for (int round = 0; round < 3; round++) {
+        for (size_t t = 0; t < sizeof tags / sizeof tags[0]; t++) {
+            embi_atom a = embi_atom_intern(tags[t], (uint32_t)strlen(tags[t]));
+            for (size_t k = 0; k < sizeof nss / sizeof nss[0]; k++) {
+                uint16_t want = embi_bind_iface_for_tag(nss[k], a);
+                EMB_CHECK_EQ_INT(embi_bind_iface_for_tag_cached(nss[k], a), want);
+                uint64_t m = embi_bind_tag_iface_misses();
+                EMB_CHECK_EQ_INT(embi_bind_iface_for_tag_cached(nss[k], a), want);
+                EMB_CHECK(embi_bind_tag_iface_misses() == m);
+            }
+        }
+    }
+    EMB_CHECK_EQ_INT(embi_bind_iface_for_tag_cached(EMBI_NS_HTML, EMBI_ATOM_div), EMBI_IF_HTMLDivElement);
+    EMB_CHECK_EQ_INT(embi_bind_iface_for_tag_cached(EMBI_NS_SVG, EMBI_ATOM_svg), EMBI_IF_SVGSVGElement);
+    EMB_CHECK_EQ_INT(embi_bind_iface_for_tag_cached(EMBI_NS_SVG, EMBI_ATOM_div), EMBI_IF_SVGElement);
+    EMB_CHECK_EQ_INT(embi_bind_iface_for_tag_cached(EMBI_NS_HTML, EMBI_ATOM_div), EMBI_IF_HTMLDivElement);
+    /* through the bindings */
+    env e;
+    env_init(&e, false);
+    EMB_CHECK(js_true(&e, "var ok = true; for (var i = 0; i < 3; i++) {"
+                          " ok = ok && document.createElement('div') instanceof HTMLDivElement"
+                          " && document.createElementNS('http://www.w3.org/2000/svg', 'div') instanceof SVGElement"
+                          " && !(document.createElementNS('http://www.w3.org/2000/svg', 'div') instanceof HTMLElement)"
+                          " && document.createElementNS('http://www.w3.org/2000/svg', 'svg') instanceof SVGSVGElement"
+                          " && document.createElementNS(null, 'div').constructor === Element"
+                          " && document.createElement('zunknown') instanceof HTMLUnknownElement; } ok"));
+    env_done(&e);
+}
+
+/* setProperty and the style properties take the validity of a declaration from a cache of recent ones: every answer is
+ * the one a declaration list parsed from text gives, with the priority or without, for values that fit an entry and
+ * longer ones, when the entries have been replaced by others and when the same declaration comes again. */
+EMB_TEST(bind_style_validity_cache_matches_the_grammar)
+{
+    env e;
+    env_init(&e, false);
+    uint64_t h0 = embi_impl_style_valid_hits();
+    EMB_CHECK(js_true(&e,
+                      "var props = ['width', 'color', 'top', 'margin', 'display', 'opacity', 'z-index', 'background-color',"
+                      " 'transform', 'grid-template-columns'];"
+                      "var vals = ['1px', '-3px', 'red', 'bogus', '12', 'calc(1px + 2%)', 'auto', 'inherit', '1px 2px', '#fff',"
+                      " '#ffff1', '10%', 'none', 'block', '0.5', 'translate(1px, 2px)', 'repeat(3, 1fr)',"
+                      " 'rgb(1 2 3 / 50%)', 'calc(100% - ' + '1px - '.repeat(12) + '1px)', '2', 'flex', '1e3px', '+1px'];"
+                      "function viaText(p, v, prio) { var f = document.createElement('div');"
+                      "  f.style.cssText = p + ': ' + v + (prio ? ' !important' : '');"
+                      "  return f.style.getPropertyValue(p) + '|' + f.style.getPropertyPriority(p); }"
+                      "function viaSet(p, v, prio) { var f = document.createElement('div'); f.style.setProperty(p, v, prio ? 'important' : '');"
+                      "  return f.style.getPropertyValue(p) + '|' + f.style.getPropertyPriority(p); }"
+                      "var bad = []; for (var round = 0; round < 3; round++) for (var p of props) for (var v of vals)"
+                      " for (var prio of [false, true]) {"
+                      "  var a = viaSet(p, v, prio), a2 = viaSet(p, v, prio), b = viaText(p, v, prio);"
+                      "  if (a !== b || a2 !== b) bad.push(p + ':' + v + ':' + prio + ' ' + a + ' / ' + a2 + ' / ' + b);"
+                      "  if (round == 1) for (var k = 0; k < 3; k++) viaSet('top', (k * 1000 + vals.indexOf(v)) + 'px', prio); }"
+                      "if (bad.length) console.log(bad.slice(0, 5).join('; ')); bad.length === 0"));
+    EMB_CHECK(embi_impl_style_valid_hits() - h0 >= 400u);
+    /* the property assignments too, and the same name and value with a different priority */
+    EMB_CHECK(js_true(&e, "var d = document.createElement('div'); d.style.top = '3px'; d.style.top = 'bogus';"
+                          "var ok1 = d.style.top === '3px'; d.style.setProperty('top', '4px', 'important');"
+                          "d.style.setProperty('top', '5px'); var ok2 = d.style.top === '5px' && d.style.getPropertyPriority('top') === '';"
+                          "d.style.setProperty('top', '6px', 'important'); ok1 && ok2 && d.style.getPropertyPriority('top') === 'important'"));
+    if (e.nlog > 0) {
+        SDL_Log("    %s", e.log);
+    }
     env_done(&e);
 }
 
