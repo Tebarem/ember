@@ -56,7 +56,7 @@ embi_dstr embi_impl_Node_get_nodeName(embi_bind_ctx *c, embi_node *self)
     case EMBI_NODE_FRAGMENT:
         return embi_impl_lit("#document-fragment");
     case EMBI_NODE_PI:
-        return embi_bind_tmp_utf8(c, embi_atom_str(self->name));
+        return embi_bind_tmp_utf8(c, embi_dom_atom_str(self->name));
     case EMBI_NODE_DOCTYPE:
         return ((embi_doctype *)self)->name;
     case EMBI_NODE_ATTR:
@@ -263,7 +263,7 @@ static bool locate_ns(embi_bind_ctx *c, embi_element *el, bool has_prefix, embi_
         embi_str ens = embi_el_namespace_uri(e);
         if (ens.len && ((e->prefix == 0 && !has_prefix) ||
                         (e->prefix != 0 && has_prefix &&
-                         embi_str_eq(embi_atom_str(e->prefix), prefix)))) {
+                         embi_str_eq(embi_dom_atom_str(e->prefix), prefix)))) {
             *uri = ens;
             return true;
         }
@@ -273,7 +273,7 @@ static bool locate_ns(embi_bind_ctx *c, embi_element *el, bool has_prefix, embi_
             if (a->ns != EMBI_NS_XMLNS) {
                 continue;
             }
-            embi_str local = embi_atom_str(a->name);
+            embi_str local = embi_dom_atom_str(a->name);
             bool match = has_prefix ? (a->prefix != 0 && embi_str_eq(local, prefix))
                                     : (a->prefix == 0 && embi_str_eq(local, EMBI_STR("xmlns")));
             if (match) {
@@ -316,7 +316,7 @@ embi_js_value embi_impl_Node_lookupPrefix(embi_bind_ctx *c, embi_node *self, emb
     for (embi_node *n = start ? &start->base : nullptr; n && n->type == EMBI_NODE_ELEMENT; n = n->parent) {
         embi_element *e = (embi_element *)n;
         if (e->prefix != 0 && embi_str_eq(embi_el_namespace_uri(e), want)) {
-            return embi_bind_utf8_value(c, embi_atom_str(e->prefix));
+            return embi_bind_utf8_value(c, embi_dom_atom_str(e->prefix));
         }
     }
     return EMBI_JS_NULL;
@@ -906,7 +906,7 @@ embi_dstr embi_impl_Text_get_wholeText(embi_bind_ctx *c, embi_node *self)
 
 embi_dstr embi_impl_ProcessingInstruction_get_target(embi_bind_ctx *c, embi_node *self)
 {
-    return embi_bind_tmp_utf8(c, embi_atom_str(self->name));
+    return embi_bind_tmp_utf8(c, embi_dom_atom_str(self->name));
 }
 
 embi_dstr embi_impl_DocumentType_get_name(embi_bind_ctx *c, embi_node *self)

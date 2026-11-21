@@ -64,7 +64,7 @@ embi_element *embi_get_element_by_id(embi_document *doc, embi_str id)
         idmap_rebuild(doc);
     }
     /* A string that was never interned cannot be an id of any element. */
-    embi_atom key = embi_atom_find(id.ptr, id.len);
+    embi_atom key = embi_dom_atom_find(id.ptr, id.len);
     if (key == 0) {
         return nullptr;
     }

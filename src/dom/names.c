@@ -15,7 +15,7 @@ static const char *const g_ns_uris[EMBI_NS_XMLNS + 1] = {
 embi_str embi_dom_ns_uri(uint8_t ns, embi_atom ns_uri)
 {
     if (ns == EMBI_NS_OTHER) {
-        return embi_atom_str(ns_uri);
+        return embi_dom_atom_str(ns_uri);
     }
     if (ns > EMBI_NS_XMLNS) {
         return EMBI_STR("");
@@ -46,7 +46,7 @@ uint8_t embi_dom_ns_arg(bool has_ns, embi_str uri, embi_atom *uri_atom)
     }
     uint8_t ns = embi_dom_ns_from_uri(uri);
     if (ns == EMBI_NS_OTHER) {
-        *uri_atom = embi_atom_intern(uri.ptr, uri.len);
+        *uri_atom = embi_dom_atom_intern(uri.ptr, uri.len);
     }
     return ns;
 }
@@ -60,7 +60,7 @@ bool embi_dom_ns_arg_find(bool has_ns, embi_str uri, uint8_t *ns, embi_atom *uri
     }
     *ns = embi_dom_ns_from_uri(uri);
     if (*ns == EMBI_NS_OTHER) {
-        *uri_atom = embi_atom_find(uri.ptr, uri.len);
+        *uri_atom = embi_dom_atom_find(uri.ptr, uri.len);
         return *uri_atom != 0;
     }
     return true;
@@ -276,7 +276,7 @@ embi_dom_err embi_dom_create_element(embi_document *doc, embi_str local_name, em
         }
         buf[i] = c;
     }
-    embi_atom local = embi_atom_intern(buf, local_name.len);
+    embi_atom local = embi_dom_atom_intern(buf, local_name.len);
     if (buf != few) {
         embi_free(buf, local_name.len);
     }
@@ -299,8 +299,8 @@ embi_dom_err embi_dom_create_element_ns(embi_document *doc, bool has_ns, embi_st
     if (err != EMBI_DOM_OK) {
         return err;
     }
-    embi_atom prefix_atom = prefix.len ? embi_atom_intern(prefix.ptr, prefix.len) : 0;
-    embi_atom local_atom = embi_atom_intern(local.ptr, local.len);
+    embi_atom prefix_atom = prefix.len ? embi_dom_atom_intern(prefix.ptr, prefix.len) : 0;
+    embi_atom local_atom = embi_dom_atom_intern(local.ptr, local.len);
     *out = embi_new_element(doc, ns, uri_atom, prefix_atom, local_atom);
     return EMBI_DOM_OK;
 }
@@ -316,7 +316,7 @@ embi_dom_err embi_dom_create_pi(embi_document *doc, embi_str target, embi_dstr d
             return EMBI_DOM_ERR_INVALID_CHAR;
         }
     }
-    embi_atom atom = embi_atom_intern(target.ptr, target.len);
+    embi_atom atom = embi_dom_atom_intern(target.ptr, target.len);
     *out = embi_new_pi(doc, atom, data);
     return EMBI_DOM_OK;
 }
@@ -350,7 +350,7 @@ embi_dom_err embi_dom_create_attr(embi_document *doc, embi_str local_name, embi_
         }
         embi_sb_append_char(&sb, c);
     }
-    embi_atom local = embi_atom_intern(sb.data, sb.len);
+    embi_atom local = embi_dom_atom_intern(sb.data, sb.len);
     embi_sb_free(&sb);
     *out = embi_new_attr_node(doc, EMBI_NS_NULL, 0, 0, local, embi_dstr_empty());
     return EMBI_DOM_OK;
@@ -370,8 +370,8 @@ embi_dom_err embi_dom_create_attr_ns(embi_document *doc, bool has_ns, embi_str n
     if (err != EMBI_DOM_OK) {
         return err;
     }
-    embi_atom prefix_atom = prefix.len ? embi_atom_intern(prefix.ptr, prefix.len) : 0;
-    embi_atom local_atom = embi_atom_intern(local.ptr, local.len);
+    embi_atom prefix_atom = prefix.len ? embi_dom_atom_intern(prefix.ptr, prefix.len) : 0;
+    embi_atom local_atom = embi_dom_atom_intern(local.ptr, local.len);
     *out = embi_new_attr_node(doc, ns, uri_atom, prefix_atom, local_atom, embi_dstr_empty());
     return EMBI_DOM_OK;
 }

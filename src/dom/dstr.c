@@ -1,4 +1,5 @@
 #include "dom/dstr.h"
+#include "dom/dom.h"
 
 /* Builds a canonical string from UTF-16 units. */
 static embi_dstr alloc_string(embi_slab *s, const uint16_t *units, uint32_t n)
@@ -272,12 +273,12 @@ embi_atom embi_dstr_atom(embi_dstr d)
             }
         }
         if (ascii) {
-            return embi_atom_intern(d.len ? (const char *)p : "", d.len);
+            return embi_dom_atom_intern(d.len ? (const char *)p : "", d.len);
         }
     }
     embi_sb sb = {nullptr, 0, 0};
     embi_dstr_append_utf8(&sb, d);
-    embi_atom id = embi_atom_intern(sb.data ? sb.data : "", sb.len);
+    embi_atom id = embi_dom_atom_intern(sb.data ? sb.data : "", sb.len);
     embi_sb_free(&sb);
     return id;
 }

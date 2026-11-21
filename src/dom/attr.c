@@ -10,16 +10,44 @@ bool embi_dom_css_event_attr_seen(void)
     return atomic_load_explicit(&g_css_event_attr, memory_order_relaxed);
 }
 
+/* Atoms below EMBI_DOM_NAME_SEEN_MAX that embi_dom_note_attr_name has looked at, one bit each: a name seen again needs
+ * no look at its text (the text of a name that is not a static atom is read under the atom table's lock), which
+ * cloning and setting attributes would do for every attribute. A bit is only set for a name that is not a CSS event
+ * handler's. */
+#define NAME_SEEN_WORDS (EMBI_DOM_NAME_SEEN_MAX / 64u)
+static _Atomic uint64_t g_name_seen[NAME_SEEN_WORDS];
+static _Atomic uint64_t g_name_text_reads;
+
+uint64_t embi_dom_attr_name_text_reads(void)
+{
+    return atomic_load_explicit(&g_name_text_reads, memory_order_relaxed);
+}
+
+void embi_dom_attr_names_reset(void)
+{
+    for (uint32_t i = 0; i < NAME_SEEN_WORDS; i++) {
+        atomic_store_explicit(&g_name_seen[i], 0, memory_order_relaxed);
+    }
+}
+
 void embi_dom_note_attr_name(embi_atom name)
 {
     if (atomic_load_explicit(&g_css_event_attr, memory_order_relaxed)) {
         return;
     }
-    const embi_str n = embi_atom_str(name);
+    const uint64_t bit = 1ull << (name & 63u);
+    const bool memo = name < EMBI_DOM_NAME_SEEN_MAX;
+    if (memo && (atomic_load_explicit(&g_name_seen[name / 64u], memory_order_relaxed) & bit) != 0) {
+        return;
+    }
+    atomic_fetch_add_explicit(&g_name_text_reads, 1u, memory_order_relaxed);
+    const embi_str n = embi_dom_atom_str(name);
     if (n.len > 12u && n.ptr[0] == 'o' && n.ptr[1] == 'n' &&
         ((n.ptr[2] == 't' && SDL_strncmp(n.ptr + 2, "transition", 10) == 0) ||
          (n.ptr[2] == 'a' && SDL_strncmp(n.ptr + 2, "animation", 9) == 0))) {
         atomic_store_explicit(&g_css_event_attr, true, memory_order_relaxed);
+    } else if (memo) {
+        atomic_fetch_or_explicit(&g_name_seen[name / 64u], bit, memory_order_relaxed);
     }
 }
 
@@ -240,13 +268,25 @@ static bool is_ascii_ws(unsigned char c)
  * has no prefix. Never interns: a name that was never interned cannot match any attribute. A name
  * with no colon can only match an unprefixed attribute. A name with colons matches an attribute
  * whose whole local name contains them (setAttribute) or one split at any colon (setAttributeNS). */
+/* The first attribute without a prefix whose local name is local, or -1. */
+static int find_unprefixed(const embi_element *el, embi_atom local)
+{
+    const embi_attrs *a = el->attrs;
+    for (uint32_t i = 0; a && i < a->len; i++) {
+        if (a->entries[i].prefix == 0 && a->entries[i].name == local) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
 static int find_qname(const embi_element *el, embi_str q)
 {
     const embi_attrs *a = el->attrs;
     if (!a || q.len == 0) {
         return -1;
     }
-    embi_atom whole = embi_atom_find(q.ptr, q.len);
+    embi_atom whole = embi_dom_atom_find(q.ptr, q.len);
     uint32_t colon = q.len;
     for (uint32_t i = 0; i < q.len; i++) {
         if (q.ptr[i] == ':') {
@@ -269,8 +309,8 @@ static int find_qname(const embi_element *el, embi_str q)
     embi_atom prefix = 0;
     embi_atom local = 0;
     if (colon > 0 && colon + 1u < q.len) {
-        prefix = embi_atom_find(q.ptr, colon);
-        local = embi_atom_find(q.ptr + colon + 1u, q.len - colon - 1u);
+        prefix = embi_dom_atom_find(q.ptr, colon);
+        local = embi_dom_atom_find(q.ptr + colon + 1u, q.len - colon - 1u);
     }
     for (uint32_t i = 0; i < a->len; i++) {
         const embi_attr *at = &a->entries[i];
@@ -397,12 +437,24 @@ embi_dom_err embi_el_set_attribute(embi_element *el, embi_str qname, embi_dstr v
     embi_str name = fold_name(el, qname, &sb);
     /* The first attribute whose qualified name matches is updated in place, whatever its namespace
      * (setAttribute on an xlink:href attribute changes that attribute). Otherwise a new null
-     * namespace attribute is added with the whole name as its local name. */
-    int idx = find_qname(el, name);
+     * namespace attribute is added with the whole name as its local name. A name without a colon matches only an
+     * attribute without a prefix whose local name it is, so its atom, which an add needs too, is made once. */
+    uint32_t colon = 0;
+    while (colon < name.len && name.ptr[colon] != ':') {
+        colon++;
+    }
+    embi_atom whole = 0;
+    int idx;
+    if (colon == name.len) {
+        whole = embi_dom_atom_intern(name.ptr, name.len);
+        idx = find_unprefixed(el, whole);
+    } else {
+        idx = find_qname(el, name);
+    }
     if (idx >= 0) {
         set_at(el, idx, value);
     } else {
-        add_at(el, EMBI_NS_NULL, 0, 0, embi_atom_intern(name.ptr, name.len), value);
+        add_at(el, EMBI_NS_NULL, 0, 0, whole != 0 ? whole : embi_dom_atom_intern(name.ptr, name.len), value);
     }
     embi_sb_free(&sb);
     return EMBI_DOM_OK;
@@ -422,8 +474,8 @@ embi_dom_err embi_el_set_attribute_ns(embi_element *el, bool has_ns, embi_str ns
     if (err != EMBI_DOM_OK) {
         return err;
     }
-    embi_atom prefix_atom = prefix.len ? embi_atom_intern(prefix.ptr, prefix.len) : 0;
-    embi_atom local = embi_atom_intern(local_str.ptr, local_str.len);
+    embi_atom prefix_atom = prefix.len ? embi_dom_atom_intern(prefix.ptr, prefix.len) : 0;
+    embi_atom local = embi_dom_atom_intern(local_str.ptr, local_str.len);
     set_core(el, ns, uri_atom, prefix_atom, local, value);
     return EMBI_DOM_OK;
 }
@@ -475,7 +527,7 @@ const embi_attr *embi_el_get_attribute_ns(embi_element *el, bool has_ns, embi_st
 {
     embi_atom uri_atom;
     uint8_t ns;
-    embi_atom local_atom = embi_atom_find(local.ptr, local.len);
+    embi_atom local_atom = embi_dom_atom_find(local.ptr, local.len);
     if (local_atom == 0 || !embi_dom_ns_arg_find(has_ns, ns_uri, &ns, &uri_atom)) {
         return nullptr;
     }
@@ -510,7 +562,7 @@ bool embi_el_remove_attribute_ns(embi_element *el, bool has_ns, embi_str ns_uri,
 {
     embi_atom uri_atom;
     uint8_t ns;
-    embi_atom local_atom = embi_atom_find(local.ptr, local.len);
+    embi_atom local_atom = embi_dom_atom_find(local.ptr, local.len);
     if (local_atom == 0 || !embi_dom_ns_arg_find(has_ns, ns_uri, &ns, &uri_atom)) {
         return false;
     }
@@ -578,7 +630,7 @@ const embi_atom *embi_el_classes(embi_element *el, uint32_t *count)
                     i++;
                 }
                 if (i > start) {
-                    embi_atom t = embi_atom_intern(sb.data + start, i - start);
+                    embi_atom t = embi_dom_atom_intern(sb.data + start, i - start);
                     if (nt < 16) {
                         few[nt] = t;
                     } else {

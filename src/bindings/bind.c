@@ -16,6 +16,7 @@
 #include "style/style.h"
 
 #include <SDL3/SDL_timer.h>
+#include <stdatomic.h>
 #include <stdint.h>
 
 /* ------------------------------------------------------------------ the context of a realm */
@@ -344,20 +345,9 @@ embi_js_object *embi_bind_install_ns(embi_bind_ctx *c, int k)
 
 /* ------------------------------------------------------------------ wrappers */
 
-/* Node wrappers come and go in numbers (a list rebuilt on each frame): the records of the ones that died are kept for
- * the next ones, up to BO_SPARE_MAX. */
-enum { BO_SPARE_MAX = 256 };
-
 static embi_bind_obj *bo_new(embi_bind_ctx *c, uint16_t iface, void *ptr)
 {
-    embi_bind_obj *bo = c->bo_spare;
-    if (bo != nullptr) {
-        c->bo_spare = bo->owner;
-        c->nbo_spare--;
-        *bo = (embi_bind_obj){};
-    } else {
-        bo = embi_calloc(1, sizeof *bo);
-    }
+    embi_bind_obj *bo = embi_calloc(1, sizeof *bo);
     bo->ctx = c;
     bo->iface = iface;
     bo->ptr = ptr;
@@ -365,12 +355,9 @@ static embi_bind_obj *bo_new(embi_bind_ctx *c, uint16_t iface, void *ptr)
     return bo;
 }
 
-static embi_js_value wrap_obj(embi_bind_ctx *c, embi_bind_obj *bo)
+static embi_js_value wrap_done(embi_bind_ctx *c, embi_bind_obj *bo)
 {
-    embi_js_object *o =
-        embi_js_object_new_class(c->rt, c->protos[bo->iface], embi_bind_classes[bo->iface]);
-    o->internal = bo;
-    bo->obj = o;
+    embi_js_object *o = bo->obj;
     EMBI_JS_WB_STRUCT(o);
     if (embi_bind_ifaces[bo->iface] && embi_bind_ifaces[bo->iface]->nunforge) {
         embi_bind_install_members(c, o, nullptr, embi_bind_ifaces[bo->iface]->unforge,
@@ -379,9 +366,77 @@ static embi_js_value wrap_obj(embi_bind_ctx *c, embi_bind_obj *bo)
     return embi_js_from_object(o);
 }
 
+static embi_js_value wrap_obj(embi_bind_ctx *c, embi_bind_obj *bo)
+{
+    embi_js_object *o =
+        embi_js_object_new_class(c->rt, c->protos[bo->iface], embi_bind_classes[bo->iface]);
+    o->internal = bo;
+    bo->obj = o;
+    return wrap_done(c, bo);
+}
+
+/* Node wrappers and views come and go in numbers (a list rebuilt on each frame makes its rows' wrappers and their
+ * style and classList views, and drops the last frame's): their record lives in their object's cell, after the object
+ * (in_cell), so making one allocates nothing more and its death frees nothing. Only the wrapper refers to such a record
+ * once it is dead: the record goes when its cell is swept, after the finalizer. Records that other C structures keep
+ * (events, ports, the global's) stay separate. */
+/* 96 bytes: with the 96 of the object, the cell is one of the 192-byte class */
+static_assert(sizeof(void *) != 8 || sizeof(embi_bind_obj) == 96,
+              "the record grew: check the cell size of node wrappers");
+
+static embi_bind_obj *bo_new_in_cell(embi_bind_ctx *c, uint16_t iface, void *ptr)
+{
+    embi_js_object *o = embi_js_object_new_class_inline(c->rt, c->protos[iface], embi_bind_classes[iface],
+                                                        sizeof(embi_bind_obj));
+    embi_bind_obj *bo = o->internal;
+    bo->obj = o;
+    bo->ctx = c;
+    bo->iface = iface;
+    bo->ptr = ptr;
+    bo->widx = UINT32_MAX;
+    bo->in_cell = true;
+    return bo;
+}
+
 embi_js_value embi_bind_obj_value(const embi_bind_obj *bo)
 {
     return embi_js_from_object(bo->obj);
+}
+
+/* Interfaces of recent element names: entry (ns, local) holds local << 24 | ns << 16 | iface, in the slot of the low
+ * bits of local. embi_bind_iface_for_tag reads the name's text under the atom table's lock; a page that makes the same
+ * few kinds of element again and again finds them here. One atomic word per entry, so threads that wrap nodes at the
+ * same time see either a whole entry or another one. The entries are keyed by atom id, so they are dropped when the
+ * atom table's generation moves (embi_atom_shutdown, which runs while no other thread uses atoms). */
+#define TAG_IFACE_SLOTS 256u
+static _Atomic uint64_t g_tag_iface[TAG_IFACE_SLOTS];
+static _Atomic uint64_t g_tag_iface_misses;
+static _Atomic uint32_t g_tag_iface_gen;
+
+uint16_t embi_bind_iface_for_tag_cached(uint8_t ns, embi_atom local)
+{
+    const uint32_t gen = embi_atom_generation();
+    if (atomic_load_explicit(&g_tag_iface_gen, memory_order_relaxed) != gen) {
+        for (uint32_t i = 0; i < TAG_IFACE_SLOTS; i++) {
+            atomic_store_explicit(&g_tag_iface[i], 0u, memory_order_relaxed);
+        }
+        atomic_store_explicit(&g_tag_iface_gen, gen, memory_order_relaxed);
+    }
+    _Atomic uint64_t *slot = &g_tag_iface[local % TAG_IFACE_SLOTS];
+    const uint64_t key = (uint64_t)local << 24 | (uint64_t)ns << 16;
+    const uint64_t e = atomic_load_explicit(slot, memory_order_relaxed);
+    if (e != 0 && (e & ~(uint64_t)0xffffu) == key) {
+        return (uint16_t)e;
+    }
+    atomic_fetch_add_explicit(&g_tag_iface_misses, 1u, memory_order_relaxed);
+    const uint16_t iface = embi_bind_iface_for_tag(ns, local);
+    atomic_store_explicit(slot, key | iface, memory_order_relaxed);
+    return iface;
+}
+
+uint64_t embi_bind_tag_iface_misses(void)
+{
+    return atomic_load_explicit(&g_tag_iface_misses, memory_order_relaxed);
 }
 
 /* The most derived interface of a node. */
@@ -389,7 +444,7 @@ static uint16_t iface_of_node(const embi_node *n)
 {
     switch (n->type) {
     case EMBI_NODE_ELEMENT:
-        return embi_bind_iface_for_tag((uint8_t)n->extra, n->name);
+        return embi_bind_iface_for_tag_cached((uint8_t)n->extra, n->name);
     case EMBI_NODE_ATTR:
         return EMBI_IF_Attr;
     case EMBI_NODE_TEXT:
@@ -487,9 +542,9 @@ embi_js_value embi_bind_node_value(embi_bind_ctx *c, embi_node *n)
         unlink_dead_wrappers(c->rt, life_root(n));
         c->dead_relinks++;
     }
-    embi_bind_obj *bo = bo_new(c, iface_of_node(n), n);
+    embi_bind_obj *bo = bo_new_in_cell(c, iface_of_node(n), n);
     bo->is_node = true;
-    embi_js_value v = wrap_obj(c, bo);
+    embi_js_value v = wrap_done(c, bo);
     n->wrapper = bo;
     list_wrapped(c, bo);
     return v;
@@ -507,12 +562,12 @@ embi_js_value embi_bind_other_value(embi_bind_ctx *c, uint16_t iface, void *ptr,
 embi_js_value embi_bind_view_new(embi_bind_ctx *c, uint16_t iface, embi_bind_obj *owner,
                                  uint32_t aux, void *owned, uint32_t owned_size)
 {
-    embi_bind_obj *bo = bo_new(c, iface, owner);
+    embi_bind_obj *bo = bo_new_in_cell(c, iface, owner);
     bo->owner = owner;
     bo->aux = aux;
     bo->owned = owned;
     bo->owned_size = owned_size;
-    return wrap_obj(c, bo);
+    return wrap_done(c, bo);
 }
 
 embi_bind_obj *embi_bind_obj_of(embi_js_value v)
@@ -552,7 +607,8 @@ bool embi_bind_this(embi_bind_ctx *c, embi_js_value this_v, int iface, embi_bind
 embi_js_value *embi_bind_same(embi_bind_obj *bo, uint32_t slot)
 {
     if (slot >= bo->nsame) {
-        uint32_t n = slot + 1;
+        /* Room for a few more: an element wrapper often gets its style, classList and dataset one after another. */
+        uint32_t n = (slot + 4u) & ~3u;
         embi_js_value *p = embi_calloc(n, sizeof *p);
         for (uint32_t i = 0; i < bo->nsame; i++) {
             p[i] = bo->same[i];
@@ -632,12 +688,64 @@ struct embi_bind_group_ent {
 };
 typedef struct embi_bind_group_ent group_ent;
 
-static int cmp_group(const void *a, const void *b)
+/* Puts the entries of each root next to each other: tree_mark and root_young_wrapped take a tree as a run of entries.
+ * The runs keep the order in which their roots first come, and each run the order of its entries (a sort by root would
+ * give the same runs in another order). Linear: a table maps each root to its run, a count gives each run its place,
+ * and the entries move there. The tables stay on the context for the next collection. */
+static void group_runs(embi_bind_ctx *c)
 {
-    const group_ent *x = a;
-    const group_ent *y = b;
-    uintptr_t rx = (uintptr_t)x->root, ry = (uintptr_t)y->root; /* unrelated pointers: compare as integers */
-    return (rx > ry) - (rx < ry);
+    const uint32_t n = c->ngroups;
+    if (n < 2) {
+        return;
+    }
+    uint32_t slots = 64;
+    while (slots < 2u * n) {
+        slots *= 2u;
+    }
+    /* keys[slots] | run of slot[slots] | run of entry[n] | start of run[n + 1] | moved entries[n] */
+    const size_t need = (size_t)slots * (sizeof(embi_node *) + sizeof(uint32_t)) + (size_t)n * sizeof(uint32_t) +
+                        ((size_t)n + 1u) * sizeof(uint32_t) + (size_t)n * sizeof(group_ent) + 16u;
+    if (c->group_scratch_bytes < need) {
+        embi_free(c->group_scratch, c->group_scratch_bytes);
+        c->group_scratch_bytes = need + need / 2u;
+        c->group_scratch = embi_alloc(c->group_scratch_bytes);
+    }
+    group_ent *moved = c->group_scratch; /* first: the strictest alignment */
+    embi_node **keys = (embi_node **)(moved + n);
+    uint32_t *slot_run = (uint32_t *)(keys + slots);
+    uint32_t *ent_run = slot_run + slots;
+    uint32_t *start = ent_run + n;
+    SDL_memset(keys, 0, (size_t)slots * sizeof *keys);
+    group_ent *g = c->groups;
+    uint32_t runs = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t h = ((uint64_t)(uintptr_t)g[i].root >> 4) * 0x9E3779B97F4A7C15ull;
+        uint32_t k = (uint32_t)(h >> 32) & (slots - 1u);
+        while (keys[k] != nullptr && keys[k] != g[i].root) {
+            k = (k + 1u) & (slots - 1u);
+        }
+        if (keys[k] == nullptr) {
+            keys[k] = g[i].root;
+            slot_run[k] = runs;
+            start[runs] = 0;
+            runs++;
+        }
+        ent_run[i] = slot_run[k];
+        start[ent_run[i]]++;
+    }
+    if (runs == n) {
+        return; /* every root once: already runs */
+    }
+    uint32_t at = 0;
+    for (uint32_t r = 0; r < runs; r++) {
+        uint32_t len = start[r];
+        start[r] = at;
+        at += len;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        moved[start[ent_run[i]]++] = g[i];
+    }
+    SDL_memcpy(g, moved, (size_t)n * sizeof *g);
 }
 
 static bool obj_marked(const embi_bind_obj *bo)
@@ -650,7 +758,7 @@ static bool obj_marked(const embi_bind_obj *bo)
  *
  * The root pass of the collection (bind_root) lists the wrappers of detached nodes with the root of
  * their tree, once: nothing changes the trees or the wrappers while marking runs. The first call
- * sorts the list by root, so each tree is a run of entries. A tree whose wrappers got marked leaves
+ * groups the list by root (group_runs), so each tree is a run of entries. A tree whose wrappers got marked leaves
  * the list, so later calls of the fixed point look only at the trees nothing has reached yet. */
 static bool tree_mark(embi_js_tracer *t, void *data)
 {
@@ -658,9 +766,7 @@ static bool tree_mark(embi_js_tracer *t, void *data)
     group_ent *g = c->groups;
     uint32_t n = c->ngroups;
     if (!c->groups_sorted) {
-        if (n > 1) {
-            SDL_qsort(g, n, sizeof *g, cmp_group);
-        }
+        group_runs(c);
         c->groups_sorted = true;
         c->group_sorts++;
     }
@@ -782,9 +888,10 @@ static void root_wrapped(embi_js_tracer *t, embi_bind_ctx *c, uint32_t from, uin
 }
 
 /* True when the tree of root r (the nodes whose life_root is r: r's subtree and the template contents inside it) holds a
- * marked wrapper of this context that the root pass would list under r. *budget counts down the nodes visited; at 0 the
- * walk stops with *over set. */
-static bool tree_holds_marked(embi_bind_ctx *c, embi_node *r, uint32_t *budget, bool *over)
+ * marked wrapper of this context, listed before old_end (a survivor of the last collection), that the root pass would
+ * list under r. The young ones are in the run of r, which the caller looks at. *budget counts down the nodes visited;
+ * at 0 the walk stops with *over set. */
+static bool tree_holds_marked(embi_bind_ctx *c, embi_node *r, uint32_t old_end, uint32_t *budget, bool *over)
 {
     for (embi_node *x = r; x; x = embi_next_in_tree(r, x)) {
         if (*budget == 0) {
@@ -793,12 +900,12 @@ static bool tree_holds_marked(embi_bind_ctx *c, embi_node *r, uint32_t *budget, 
         }
         (*budget)--;
         embi_bind_obj *w = x->wrapper;
-        if (w && w->ctx == c && !gc_rooted(x) && obj_marked(w)) {
+        if (w && w->widx < old_end && w->ctx == c && !gc_rooted(x) && obj_marked(w)) {
             return true;
         }
         if (x->type == EMBI_NODE_ELEMENT) {
             embi_element *el = (embi_element *)x;
-            if (el->attrs && el->attrs->content && tree_holds_marked(c, el->attrs->content, budget, over)) {
+            if (el->attrs && el->attrs->content && tree_holds_marked(c, el->attrs->content, old_end, budget, over)) {
                 return true;
             }
             if (*over) {
@@ -813,17 +920,15 @@ static bool tree_holds_marked(embi_bind_ctx *c, embi_node *r, uint32_t *budget, 
  * and marked: a connected one needs nothing, and a detached one matters only to the young wrappers of its tree, which
  * the ephemeron rule keeps when any wrapper of the tree is marked. So only the young records are listed. Each tree they
  * fall in is searched for a marked wrapper (an old one, or one the stack scan reached): when one is found, the tree's
- * young wrappers are marked here and leave the list; the other trees go to tree_mark, already sorted. The result is the
+ * young wrappers are marked here and leave the list; the other trees go to tree_mark, already grouped. The result is the
  * full pass's. When the searches would visit more nodes than the full pass looks at records, the full pass runs instead. */
 static void root_young_wrapped(embi_js_tracer *t, embi_bind_ctx *c)
 {
     uint32_t from = c->young_from;
     root_wrapped(t, c, from, c->nwrapped);
+    group_runs(c);
     group_ent *g = c->groups;
     uint32_t n = c->ngroups;
-    if (n > 1) {
-        SDL_qsort(g, n, sizeof *g, cmp_group);
-    }
     c->groups_sorted = true;
     c->group_sorts++;
     uint32_t budget = c->nwrapped > 256u ? c->nwrapped : 256u;
@@ -832,10 +937,12 @@ static void root_young_wrapped(embi_js_tracer *t, embi_bind_ctx *c)
     uint32_t i = 0;
     while (i < n) {
         uint32_t j = i;
+        bool young_marked = false;
         while (j < n && g[j].root == g[i].root) {
+            young_marked = young_marked || obj_marked(g[j].bo);
             j++;
         }
-        if (from != 0 && tree_holds_marked(c, g[i].root, &budget, &over)) {
+        if (young_marked || (from != 0 && tree_holds_marked(c, g[i].root, from, &budget, &over))) {
             for (uint32_t k = i; k < j; k++) {
                 embi_js_mark_value(t, embi_js_from_object(g[k].bo->obj));
             }
@@ -976,14 +1083,9 @@ void embi_bind_finalize(embi_js_object *o)
     if (bo->same) {
         embi_free(bo->same, bo->nsame * sizeof *bo->same);
     }
-    /* c is the live context of a node wrapper (embi_bind_free clears it); other records may outlive theirs */
-    if (bo->is_node && c != nullptr && c->nbo_spare < BO_SPARE_MAX) {
-        bo->owner = c->bo_spare;
-        c->bo_spare = bo;
-        c->nbo_spare++;
-        return;
+    if (!bo->in_cell) {
+        embi_free(bo, sizeof *bo);
     }
-    embi_free(bo, sizeof *bo);
 }
 
 /* ------------------------------------------------------------------ DOM mutation epoch */
@@ -1223,12 +1325,8 @@ void embi_bind_free(embi_bind_ctx *c)
     embi_free(c->hist, c->cap_hist * sizeof *c->hist);
     embi_arena_free(&c->arena);
     embi_free(c->wrapped, c->cap_wrapped * sizeof *c->wrapped);
-    while (c->bo_spare != nullptr) {
-        embi_bind_obj *bo = c->bo_spare;
-        c->bo_spare = bo->owner;
-        embi_free(bo, sizeof *bo);
-    }
     embi_free(c->groups, c->cap_groups * sizeof *c->groups);
+    embi_free(c->group_scratch, c->group_scratch_bytes);
     embi_free(c->pins, c->cap_pins * sizeof *c->pins);
     embi_free(c->protos, EMBI_IF_COUNT * sizeof *c->protos);
     embi_free(c, sizeof *c);

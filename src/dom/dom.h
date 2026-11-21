@@ -243,6 +243,15 @@ typedef struct embi_document {
  * thread-safe, cheap) and aborts if atoms.inc and base's static_atoms.inc disagree. Called by
  * embi_document_new. */
 void embi_dom_init(void);
+/* Atom lookups without the atom table's lock, with the results of embi_atom_intern, embi_atom_find and embi_atom_str:
+ * the static names (EMBI_ATOM_*) from a table of their own, other names of up to 16 bytes from a cache of the calling
+ * thread, the rest from the atom table. embi_dom_static_atom returns the static atom of a name, or 0 when it is not one.
+ * After embi_atom_shutdown, a thread that used them must call embi_dom_atom_cache_reset (as for the HTML parser's names). */
+embi_atom embi_dom_static_atom(const char *p, uint32_t len);
+embi_atom embi_dom_atom_intern(const char *p, uint32_t len);
+embi_atom embi_dom_atom_find(const char *p, uint32_t len);
+embi_str embi_dom_atom_str(embi_atom id);
+void embi_dom_atom_cache_reset(void);
 
 embi_document *embi_document_new(bool is_html);
 /* The inert document that owns template contents for `doc`. Returns doc itself when doc is inert.

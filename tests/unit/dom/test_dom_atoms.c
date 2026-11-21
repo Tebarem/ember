@@ -38,6 +38,7 @@ EMB_TEST(atoms_reinitialize_after_shutdown)
 {
     embi_dom_init();
     embi_atom_shutdown();
+    embi_dom_atom_cache_reset();
     embi_dom_init();
     EMB_CHECK(embi_atom_intern("span", 4) == EMBI_ATOM_span);
     EMB_CHECK(embi_atom_intern("body", 4) == EMBI_ATOM_body);

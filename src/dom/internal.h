@@ -28,8 +28,15 @@ embi_attrs *embi_el_attrs_reserve(embi_element *el, uint32_t need);
 void embi_attr_value_free(const embi_attrs *a, embi_dstr v);
 /* True when the non-empty value v is stored inside the attribute block a itself. */
 bool embi_attr_value_inline(const embi_attrs *a, embi_dstr v);
-/* Notes an attribute name that is being added to an element (see embi_dom_css_event_attr_seen). */
+/* Notes an attribute name that is being added to an element (see embi_dom_css_event_attr_seen). A name below
+ * EMBI_DOM_NAME_SEEN_MAX is read once: later notes of it cost one bit test. */
+#define EMBI_DOM_NAME_SEEN_MAX 65536u
 void embi_dom_note_attr_name(embi_atom name);
+/* How many times embi_dom_note_attr_name read a name's text (tests). */
+uint64_t embi_dom_attr_name_text_reads(void);
+/* Forgets the names embi_dom_note_attr_name has read: their atoms may name other text after embi_atom_shutdown
+ * (embi_dom_atom_cache_reset calls it). */
+void embi_dom_attr_names_reset(void);
 /* Recomputes the cached id atom from the attribute block. */
 void embi_el_recompute_id(embi_element *el);
 

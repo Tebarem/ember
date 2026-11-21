@@ -164,7 +164,13 @@ void *embi_slab_alloc(embi_slab *s, size_t size)
         size_t cls = small / 16u;
         unsigned char *base = s->free_list[cls];
         if (base) {
-            s->free_list[cls] = *(void **)(base + EMBI_SLAB_HDR);
+            unsigned char *next = *(void **)(base + EMBI_SLAB_HDR);
+            s->free_list[cls] = next;
+            /* Blocks come back to the free lists when their nodes die, often long before they are reused, so the read
+             * of a head's link is a cache miss. Fetching the next head now overlaps the miss with the caller's work. */
+            if (next) {
+                __builtin_prefetch(next, 1);
+            }
         } else {
             base = bump_alloc(s, small);
         }

@@ -1189,9 +1189,10 @@ static bool spread_list(embi_js_runtime *rt, embi_js_value arr, uint32_t *n, emb
 }
 
 /* Iterator records (defined with the iterator protocol below). */
-static embi_js_value iter_init(embi_js_runtime *rt, embi_js_value v, bool fast);
+static embi_js_value iter_init(embi_js_runtime *rt, embi_js_value v, int fast);
 static embi_js_varray *ir_of(embi_js_value v);
 static int ir_step(embi_js_runtime *rt, embi_js_varray *r, embi_js_value *out);
+static void ir_recycle(embi_js_runtime *rt, embi_js_varray *r);
 
 /* Appends every value of src to the array a (the spread element of an array literal). The values
  * come from the iterator protocol (GetIterator, IteratorStepValue), with the fast records of
@@ -1199,7 +1200,7 @@ static int ir_step(embi_js_runtime *rt, embi_js_varray *r, embi_js_value *out);
 static bool array_spread(embi_js_runtime *rt, embi_js_value a_v, embi_js_value src)
 {
     embi_js_object *a = embi_js_as_object(a_v);
-    embi_js_value rec = iter_init(rt, src, true);
+    embi_js_value rec = iter_init(rt, src, 2);
     if (rec == EXC) {
         return false;
     }
@@ -1211,6 +1212,7 @@ static bool array_spread(embi_js_runtime *rt, embi_js_value a_v, embi_js_value s
             return false;
         }
         if (st == 0) {
+            ir_recycle(rt, r); /* only this function had the record */
             return true;
         }
         if (embi_js_array_push_fast(rt, a, v)) {
@@ -1283,6 +1285,14 @@ static bool copy_data_props(embi_js_runtime *rt, embi_js_object *target, embi_js
 #define IR_STR 4
 #define IR_COLL 8
 #define IR_FAST (IR_ARRAY | IR_STR | IR_COLL)
+/* IR_POOL: a fast record (IR_ARRAY or IR_STR) that an ITER_INIT made, which only the code of its loop or pattern can
+ * reach: the record sits in the operand stack or in a compiler temporary that nothing reads once the record is closed.
+ * The ops that end its use (ITER_NEXT at the end, ITER_CLOSE, ITER_CLOSE_KEEP and ITER_CLOSE_THROW) give it back to
+ * the runtime's pool (ir_recycle), and the next ITER_INIT takes it from there instead of allocating. IR_FREE marks a
+ * record in the pool, so one is never given back twice. A close that turns the record into a real iterator
+ * (ir_fast_real) clears the flags: such a record is not given back. */
+#define IR_POOL 16
+#define IR_FREE 32
 
 static embi_js_varray *ir_of(embi_js_value v)
 {
@@ -1354,8 +1364,49 @@ embi_js_string *embi_js_unit_string(embi_js_runtime *rt, uint16_t u)
     return s;
 }
 
-/* GetIterator(v, sync). With fast set, the fast records above are used when they apply. */
-static embi_js_value iter_init(embi_js_runtime *rt, embi_js_value v, bool fast)
+/* A fast record for ITER_INIT (IR_POOL): one from the pool when it holds one, else a new one. */
+static embi_js_value ir_new_pooled(embi_js_runtime *rt, embi_js_value a, int32_t flags)
+{
+    embi_js_vm *vm = rt->vm;
+    if (vm->nir_pool == 0) {
+        return ir_new(rt, a, embi_js_from_int32(0), flags | IR_POOL);
+    }
+    embi_js_varray *r = vm->ir_pool[--vm->nir_pool];
+    vm->ir_pool[vm->nir_pool] = nullptr;
+    vm->ir_reused++;
+    EMBI_JS_STORE(r, r->elems[0], a);
+    EMBI_JS_STORE(r, r->elems[1], embi_js_from_int32(0));
+    EMBI_JS_STORE(r, r->elems[2], embi_js_from_int32(flags | IR_POOL));
+    return embi_js_from_cell(r);
+}
+
+/* Gives a closed or exhausted pooled record back to the pool (see IR_POOL). */
+static void ir_recycle(embi_js_runtime *rt, embi_js_varray *r)
+{
+    int32_t flags = ir_flags(r);
+    embi_js_vm *vm = rt->vm;
+    if ((flags & (IR_POOL | IR_FREE)) != IR_POOL || (flags & (IR_ARRAY | IR_STR)) == 0 ||
+        vm->nir_pool >= EMBI_JS_IR_POOL_MAX) {
+        return;
+    }
+    EMBI_JS_STORE(r, r->elems[0], UNDEF);
+    EMBI_JS_STORE(r, r->elems[2], embi_js_from_int32(IR_POOL | IR_FREE | IR_DONE));
+    vm->ir_pool[vm->nir_pool++] = r;
+}
+
+void embi_js_ir_pool_clear(embi_js_runtime *rt)
+{
+    if (rt->vm != nullptr) {
+        for (uint32_t i = 0; i < rt->vm->nir_pool; i++) {
+            rt->vm->ir_pool[i] = nullptr;
+        }
+        rt->vm->nir_pool = 0;
+    }
+}
+
+/* GetIterator(v, sync). fast: 0 for the protocol only, 1 for the fast records above where they apply, 2 for those
+ * records from the pool (ITER_INIT and the spread of an array literal, whose code gives them back). */
+static embi_js_value iter_init(embi_js_runtime *rt, embi_js_value v, int fast)
 {
     if (fast && embi_js_is_object(v) && (rt->protect & EMBI_JS_PROTECT_ARRAY_ITERATOR)) {
         /* An Array with no own property but length, on the intrinsic Array.prototype: the lookup of @@iterator
@@ -1363,7 +1414,7 @@ static embi_js_value iter_init(embi_js_runtime *rt, embi_js_value v, bool fast)
         embi_js_object *o = embi_js_as_object(v);
         if (o->klass == &embi_js_class_array && o->shape->count == 1u && !embi_js_obj_dict(o) &&
             o->shape->proto == rt->protos[EMBI_JS_PROTO_ARRAY] && embi_js_vm_ensure(rt)->realm) {
-            return ir_new(rt, v, embi_js_from_int32(0), IR_ARRAY);
+            return fast == 2 ? ir_new_pooled(rt, v, IR_ARRAY) : ir_new(rt, v, embi_js_from_int32(0), IR_ARRAY);
         }
     }
     embi_js_value method = embi_js_get_method(rt, v, embi_js_wk_sym(rt, EMBI_JS_WK_ITERATOR));
@@ -1379,7 +1430,7 @@ static embi_js_value iter_init(embi_js_runtime *rt, embi_js_value v, bool fast)
         if (embi_js_is_object(v) && method == rt->protos[EMBI_JS_PROTO_ARRAY_VALUES]) {
             if (rt->protect & EMBI_JS_PROTECT_ARRAY_ITERATOR) {
                 /* Array.prototype[@@iterator] and %ArrayIteratorPrototype%.next are intact (J5e). */
-                return ir_new(rt, v, embi_js_from_int32(0), IR_ARRAY);
+                return fast == 2 ? ir_new_pooled(rt, v, IR_ARRAY) : ir_new(rt, v, embi_js_from_int32(0), IR_ARRAY);
             }
             embi_js_value nx = embi_js_get(rt, embi_js_as_object(rt->protos[EMBI_JS_PROTO_ARRAY_ITERATOR]),
                                            iter_keys(rt)->k_next);
@@ -1387,7 +1438,7 @@ static embi_js_value iter_init(embi_js_runtime *rt, embi_js_value v, bool fast)
                 return EXC;
             }
             if (nx == rt->protos[EMBI_JS_PROTO_ARRAY_ITER_NEXT]) {
-                return ir_new(rt, v, embi_js_from_int32(0), IR_ARRAY);
+                return fast == 2 ? ir_new_pooled(rt, v, IR_ARRAY) : ir_new(rt, v, embi_js_from_int32(0), IR_ARRAY);
             }
         }
         if (embi_js_is_string(v) && method == rt->protos[EMBI_JS_PROTO_STRING_ITER]) {
@@ -1397,7 +1448,7 @@ static embi_js_value iter_init(embi_js_runtime *rt, embi_js_value v, bool fast)
                 return EXC;
             }
             if (nx == rt->protos[EMBI_JS_PROTO_STRING_ITER_NEXT]) {
-                return ir_new(rt, v, embi_js_from_int32(0), IR_STR);
+                return fast == 2 ? ir_new_pooled(rt, v, IR_STR) : ir_new(rt, v, embi_js_from_int32(0), IR_STR);
             }
         }
         if (embi_js_is_object(v) && (embi_js_coll_is_map(v) || embi_js_coll_is_set(v))) {
@@ -3732,7 +3783,7 @@ static embi_js_value async_iter_init(embi_js_runtime *rt, embi_js_value v)
         return EXC;
     }
     if (method == UNDEF) {
-        embi_js_value sync = iter_init(rt, v, false);
+        embi_js_value sync = iter_init(rt, v, 0);
         if (sync == EXC) {
             return EXC;
         }
@@ -3760,7 +3811,7 @@ static embi_js_value async_iter_init(embi_js_runtime *rt, embi_js_value v)
 /* The iterator protocol for the builtins (the record format is above iter_init). */
 embi_js_value embi_js_ir_open(embi_js_runtime *rt, embi_js_value v)
 {
-    return iter_init(rt, v, true);
+    return iter_init(rt, v, 1);
 }
 
 int embi_js_ir_next(embi_js_runtime *rt, embi_js_value rec, embi_js_value *out)
@@ -5809,7 +5860,7 @@ dispatch_top:
         NEXT();
     }
     CASE(ITER_INIT) {
-        embi_js_value rec = iter_init(rt, sp[-1], true);
+        embi_js_value rec = iter_init(rt, sp[-1], 2);
         if (rec == EXC) {
             goto throw_;
         }
@@ -6275,7 +6326,7 @@ dispatch_top:
         NEXT();
     }
     CASE(ITER_GET) {
-        embi_js_value rec = iter_init(rt, sp[-1], false);
+        embi_js_value rec = iter_init(rt, sp[-1], 0);
         if (rec == EXC) {
             goto throw_;
         }
@@ -6290,6 +6341,8 @@ dispatch_top:
             goto throw_;
         }
         if (st == 0) {
+            /* The loop ends: its exit only pops the record. */
+            ir_recycle(rt, ir_of(sp[-1]));
             pc = code->bc + OPERAND(1);
             NEXT();
         }
@@ -6301,6 +6354,7 @@ dispatch_top:
         if (!ir_close(rt, ir_of(sp[-1]))) {
             goto throw_;
         }
+        ir_recycle(rt, ir_of(sp[-1])); /* the POP after it drops the record */
         pc += 1;
         NEXT();
     }
@@ -6308,12 +6362,14 @@ dispatch_top:
         if (!ir_close(rt, ir_of(sp[-1]))) {
             goto throw_;
         }
+        ir_recycle(rt, ir_of(sp[-1]));
         sp--;
         pc += 1;
         NEXT();
     }
     CASE(ITER_CLOSE_THROW) {
         ir_close_throw(rt, ir_of(sp[-1]));
+        ir_recycle(rt, ir_of(sp[-1]));
         sp--;
         pc += 1;
         NEXT();

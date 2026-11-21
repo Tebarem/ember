@@ -249,5 +249,8 @@ embi_str embi_atom_str(embi_atom id);
  * ids are fixed whichever module interns first. */
 /* Frees the atom table. Call only when no other thread uses atoms. A later intern rebuilds it. */
 void embi_atom_shutdown(void);
+/* The table's generation: it moves with every embi_atom_shutdown, after which an id other than a static one may name
+ * another string. A cache keyed by atom ids that outlives a shutdown compares it to drop what it holds. */
+uint32_t embi_atom_generation(void);
 
 #include "base/vec.h"

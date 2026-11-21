@@ -81,9 +81,9 @@ static bool html_el(const embi_node *n, embi_atom name)
 static bool qname_match(const embi_node *n, embi_str q)
 {
     const embi_element *e = (const embi_element *)n;
-    embi_str local = embi_atom_str(n->name);
+    embi_str local = embi_dom_atom_str(n->name);
     bool lower = n->extra == EMBI_NS_HTML && n->doc->is_html;
-    embi_str prefix = e->prefix ? embi_atom_str(e->prefix) : k_no_str;
+    embi_str prefix = e->prefix ? embi_dom_atom_str(e->prefix) : k_no_str;
     uint32_t want = prefix.len ? prefix.len + 1 + local.len : local.len;
     if (q.len != want) {
         return false;
@@ -112,7 +112,7 @@ static bool has_class_want(embi_element *e, const class_want *w, bool quirks)
     uint32_t n = 0;
     const embi_atom *list = embi_el_classes(e, &n);
     for (uint32_t i = 0; i < n; i++) {
-        embi_str have = embi_atom_str(list[i]);
+        embi_str have = embi_dom_atom_str(list[i]);
         if (quirks ? embi_str_ieq(have, w->str) : embi_str_eq(have, w->str)) {
             return true;
         }
@@ -145,7 +145,7 @@ static bool coll_match(coll *cl, embi_node *n, const class_want *classes, uint32
                 return false;
             }
         }
-        return embi_str_eq(local, EMBI_STR("*")) || embi_str_eq(local, embi_atom_str(n->name));
+        return embi_str_eq(local, EMBI_STR("*")) || embi_str_eq(local, embi_dom_atom_str(n->name));
     }
     case EMBI_COLL_CLASS:
         for (uint32_t i = 0; i < nclasses; i++) {
@@ -683,7 +683,7 @@ embi_dom_err embi_impl_DOMTokenList_supports(embi_bind_ctx *c, embi_bind_obj *se
     embi_element *el = tl_element(self);
     embi_str attr = tl_attr(self);
     bool is_link_rel = el != nullptr && embi_str_eq(attr, EMBI_STR("rel")) &&
-                       embi_str_ieq(embi_atom_str(el->base.name), EMBI_STR("link"));
+                       embi_str_ieq(embi_dom_atom_str(el->base.name), EMBI_STR("link"));
     if (!is_link_rel) {
         (void)embi_js_throw_type_error(c->rt, "Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.");
         return EMBI_BIND_THREW;
@@ -727,11 +727,11 @@ embi_dstr embi_impl_DOMTokenList_stringifier(embi_bind_ctx *c, embi_bind_obj *se
 
 embi_dstr embi_impl_attr_qname(embi_bind_ctx *c, const embi_attr_node *an)
 {
-    embi_str local = embi_atom_str(an->local);
+    embi_str local = embi_dom_atom_str(an->local);
     if (!an->prefix) {
         return embi_bind_tmp_utf8(c, local);
     }
-    embi_str p = embi_atom_str(an->prefix);
+    embi_str p = embi_dom_atom_str(an->prefix);
     char *buf = embi_bind_alloc(c, (size_t)p.len + 1 + local.len + 1);
     SDL_memcpy(buf, p.ptr, p.len);
     buf[p.len] = ':';
@@ -819,7 +819,7 @@ void embi_impl_attr_changed(embi_bind_ctx *c, embi_element *el, uint8_t ns, embi
 
 embi_dstr embi_impl_Attr_get_localName(embi_bind_ctx *c, embi_node *self)
 {
-    return embi_bind_tmp_utf8(c, embi_atom_str(((embi_attr_node *)self)->local));
+    return embi_bind_tmp_utf8(c, embi_dom_atom_str(((embi_attr_node *)self)->local));
 }
 
 embi_js_value embi_impl_Attr_get_namespaceURI(embi_bind_ctx *c, embi_node *self)
@@ -834,7 +834,7 @@ embi_js_value embi_impl_Attr_get_namespaceURI(embi_bind_ctx *c, embi_node *self)
 embi_js_value embi_impl_Attr_get_prefix(embi_bind_ctx *c, embi_node *self)
 {
     const embi_attr_node *an = (embi_attr_node *)self;
-    return an->prefix ? embi_bind_utf8_value(c, embi_atom_str(an->prefix)) : EMBI_JS_NULL;
+    return an->prefix ? embi_bind_utf8_value(c, embi_dom_atom_str(an->prefix)) : EMBI_JS_NULL;
 }
 
 embi_dstr embi_impl_Attr_get_name(embi_bind_ctx *c, embi_node *self)
@@ -1055,8 +1055,8 @@ void embi_impl_NamedNodeMap_named_keys(embi_js_runtime *rt, embi_js_object *o, e
     bool lower_only = el->base.extra == EMBI_NS_HTML && n->doc->is_html;
     for (uint32_t i = 0; i < cnt; i++) {
         const embi_attr *a = embi_el_attr_at(el, i);
-        embi_str local = embi_atom_str(a->name);
-        embi_str prefix = a->prefix ? embi_atom_str(a->prefix) : k_no_str;
+        embi_str local = embi_dom_atom_str(a->name);
+        embi_str prefix = a->prefix ? embi_dom_atom_str(a->prefix) : k_no_str;
         char *buf = embi_bind_alloc(c, (size_t)local.len + prefix.len + 2);
         uint32_t w = 0;
         if (prefix.len) {
@@ -1277,7 +1277,7 @@ int embi_impl_DOMStringMap_named_own_keys(embi_js_runtime *rt, embi_js_object *o
                 if (a->ns != EMBI_NS_NULL) {
                     continue;
                 }
-                embi_str nm = embi_atom_str(a->name);
+                embi_str nm = embi_dom_atom_str(a->name);
                 if (nm.len < 5 || SDL_strncmp(nm.ptr, "data-", 5) != 0) {
                     continue;
                 }

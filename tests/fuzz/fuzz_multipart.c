@@ -3,6 +3,8 @@
  * (ldr_formdata_parse, the path of Response.formData() and Request.formData()), with a real binding context.
  * Input: byte 0 = mode (0: content type "multipart/form-data; boundary=<piece>", 1: the piece is the whole content
  * type, 2: "application/x-www-form-urlencoded"); the piece runs to the first NUL byte; the rest is the body. */
+#define FUZZ_RESET_HOOKS() embi_dom_atom_cache_reset();
+#include "dom/dom.h"
 #include "fuzz_common.h"
 
 #include "bindings/bind.h"

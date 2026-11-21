@@ -377,7 +377,7 @@ static embi_dstr computed_value(embi_bind_ctx *c, embi_bind_obj *self, embi_str 
     embi_sb sb = {0};
     bool ok;
     if (is_custom(name)) {
-        ok = embi_style_element_custom_text(el, embi_atom_intern(name.ptr, name.len), &sb);
+        ok = embi_style_element_custom_text(el, embi_dom_atom_intern(name.ptr, name.len), &sb);
     } else {
         embi_prop_id id = embi_prop_lookup(name);
         ok = id != 0 && (embi_style_value_text(s, id, &sb) || embi_impl_computed_shorthand(s, name, &sb));
@@ -484,6 +484,60 @@ embi_dstr embi_impl_CSSStyleDeclaration_getPropertyPriority(embi_bind_ctx *c, em
     return (at >= 0 && d.items[at].important) ? embi_impl_lit("important") : embi_dstr_empty();
 }
 
+/* Whether a declaration is valid, for the values a page sets again and again (a row's top, an indent): a set of one of
+ * them skips the tokenizer and the property's grammar. The answer depends only on the property, the value text and the
+ * priority, so the cache is the thread's, direct mapped by a hash of the three. An entry holds the name and the value
+ * one after the other; longer ones are not kept. */
+#define VALID_SLOTS 128u
+#define VALID_TEXT 59u
+typedef struct valid_ent {
+    uint8_t name_len;
+    uint8_t len;
+    bool important;
+    bool ok;
+    bool used;
+    char text[VALID_TEXT]; /* the name, then the value */
+} valid_ent;
+static thread_local valid_ent t_valid[VALID_SLOTS];
+static thread_local uint64_t t_valid_hits;
+
+uint64_t embi_impl_style_valid_hits(void)
+{
+    return t_valid_hits;
+}
+
+static bool decl_valid(embi_bind_ctx *c, embi_str name, embi_str value, bool important)
+{
+    if (is_custom(name)) {
+        return custom_value_ok(c, value);
+    }
+    valid_ent *e = nullptr;
+    if ((size_t)name.len + value.len <= VALID_TEXT) {
+        uint64_t h = embi_hash_bytes(value.ptr, value.len, embi_hash_bytes(name.ptr, name.len, important ? 1u : 0u));
+        e = &t_valid[h & (VALID_SLOTS - 1u)];
+        if (e->used && e->name_len == name.len && e->len == value.len && e->important == important &&
+            SDL_memcmp(e->text, name.ptr, name.len) == 0 &&
+            (value.len == 0 || SDL_memcmp(e->text + name.len, value.ptr, value.len) == 0)) {
+            t_valid_hits++;
+            return e->ok;
+        }
+    }
+    embi_css_slice v = embi_css_parse_cvs(&c->arena, value);
+    const bool ok = embi_prop_decl_ok(nullptr, name, v, important);
+    if (e != nullptr) {
+        e->name_len = (uint8_t)name.len;
+        e->len = (uint8_t)value.len;
+        e->important = important;
+        e->ok = ok;
+        e->used = true;
+        SDL_memcpy(e->text, name.ptr, name.len);
+        if (value.len) {
+            SDL_memcpy(e->text + name.len, value.ptr, value.len);
+        }
+    }
+    return ok;
+}
+
 static void set_property(embi_bind_ctx *c, embi_bind_obj *self, embi_str name, embi_str value, bool important)
 {
     name = canon_name(c, name);
@@ -503,8 +557,7 @@ static void set_property(embi_bind_ctx *c, embi_bind_obj *self, embi_str name, e
         }
         return;
     }
-    embi_css_slice v = embi_css_parse_cvs(&c->arena, value);
-    if (is_custom(name) ? !custom_value_ok(c, value) : !embi_prop_decl_ok(nullptr, name, v, important)) {
+    if (!decl_valid(c, name, value, important)) {
         return;
     }
     decls nd = {(decl *)embi_bind_alloc(c, (size_t)(d.n + 1) * sizeof(decl)), d.n};

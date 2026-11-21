@@ -32,19 +32,19 @@ embi_js_value embi_impl_Element_get_namespaceURI(embi_bind_ctx *c, embi_node *se
 embi_js_value embi_impl_Element_get_prefix(embi_bind_ctx *c, embi_node *self)
 {
     embi_element *e = el_of(self);
-    return e->prefix ? embi_bind_utf8_value(c, embi_atom_str(e->prefix)) : EMBI_JS_NULL;
+    return e->prefix ? embi_bind_utf8_value(c, embi_dom_atom_str(e->prefix)) : EMBI_JS_NULL;
 }
 
 embi_dstr embi_impl_Element_get_localName(embi_bind_ctx *c, embi_node *self)
 {
-    return embi_bind_tmp_utf8(c, embi_atom_str(self->name));
+    return embi_bind_tmp_utf8(c, embi_dom_atom_str(self->name));
 }
 
 embi_dstr embi_impl_Element_get_tagName(embi_bind_ctx *c, embi_node *self)
 {
     embi_element *e = el_of(self);
-    embi_str local = embi_atom_str(self->name);
-    embi_str prefix = e->prefix ? embi_atom_str(e->prefix) : k_no_str;
+    embi_str local = embi_dom_atom_str(self->name);
+    embi_str prefix = e->prefix ? embi_dom_atom_str(e->prefix) : k_no_str;
     uint32_t n = prefix.len ? prefix.len + 1 + local.len : local.len;
     char *buf = embi_bind_alloc(c, (size_t)n + 1);
     uint32_t o = 0;
@@ -91,9 +91,9 @@ embi_bind_seq embi_impl_Element_getAttributeNames(embi_bind_ctx *c, embi_node *s
     embi_dstr *names = (embi_dstr *)embi_bind_alloc(c, (size_t)n * sizeof *names + 1);
     for (uint32_t i = 0; i < n; i++) {
         const embi_attr *a = embi_el_attr_at(e, i);
-        embi_str local = embi_atom_str(a->name);
+        embi_str local = embi_dom_atom_str(a->name);
         if (a->prefix) {
-            embi_str p = embi_atom_str(a->prefix);
+            embi_str p = embi_dom_atom_str(a->prefix);
             char *buf = embi_bind_alloc(c, (size_t)p.len + 1 + local.len + 1);
             SDL_memcpy(buf, p.ptr, p.len);
             buf[p.len] = ':';
@@ -195,7 +195,7 @@ embi_dom_err embi_impl_Element_removeAttributeNode(embi_bind_ctx *c, embi_node *
     if (an->owner != el) {
         return EMBI_DOM_ERR_NOT_FOUND;
     }
-    embi_str ln = embi_atom_str(an->local);
+    embi_str ln = embi_dom_atom_str(an->local);
     if (an->ns == EMBI_NS_NULL) {
         (void)embi_el_remove_attribute_ns(el, false, EMBI_STR(""), ln);
     } else {
@@ -304,7 +304,7 @@ static void add_class(sel_slot *z, embi_atom name)
             return;
         }
     }
-    embi_str t = embi_atom_str(name);
+    embi_str t = embi_dom_atom_str(name);
     for (uint32_t i = 0; i < t.len; i++) {
         if ((unsigned char)t.ptr[i] >= 0x80u) {
             return;
@@ -917,7 +917,7 @@ void embi_impl_frag_cache_free(embi_bind_ctx *c)
 
 static bool name_in(embi_atom a, const char *const *names)
 {
-    embi_str s = embi_atom_str(a);
+    embi_str s = embi_dom_atom_str(a);
     for (uint32_t i = 0; names[i] != nullptr; i++) {
         size_t n = SDL_strlen(names[i]);
         if (n == s.len && SDL_memcmp(names[i], s.ptr, n) == 0) {
@@ -961,7 +961,7 @@ static bool frag_plain(const embi_node *frag)
         }
         uint32_t na = embi_el_attr_count(el);
         for (uint32_t i = 0; i < na; i++) {
-            embi_str an = embi_atom_str(embi_el_attr_at(el, i)->name);
+            embi_str an = embi_dom_atom_str(embi_el_attr_at(el, i)->name);
             bool handler = an.len >= 2 && (an.ptr[0] == 'o' || an.ptr[0] == 'O') && (an.ptr[1] == 'n' || an.ptr[1] == 'N');
             if (handler || (an.len == 2 && SDL_strncasecmp(an.ptr, "is", 2) == 0)) {
                 return false;

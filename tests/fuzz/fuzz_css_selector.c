@@ -6,7 +6,7 @@
  * matched against every element of a fixed document that covers forms, tables, lang, dir, ids,
  * classes, attributes, templates and foreign content; the matching context has state hooks that
  * answer from the element address, so the state pseudo-classes get both outcomes. */
-#define FUZZ_RESET_HOOKS() embi_html_name_cache_reset(); embi_sel_lower_cache_reset();
+#define FUZZ_RESET_HOOKS() embi_html_name_cache_reset(); embi_sel_lower_cache_reset(); embi_dom_atom_cache_reset();
 #include "css/selector.h"
 #include "dom/dom.h"
 #include "html/names.h"

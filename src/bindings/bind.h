@@ -61,6 +61,7 @@ struct embi_bind_obj {
     uint32_t seen;        /* GC epoch stamp of the tree grouping pass */
     uint16_t iface;       /* EMBI_IF_* of the most derived interface */
     bool is_node;         /* ptr is an embi_node */
+    bool in_cell;         /* the record lives in the wrapper's own cell, after the object (bind.c bo_new_in_cell) */
     /* W7d: releases what owned names (a refcounted C object), called before owned is freed; nullptr: nothing to release. */
     void (*release)(void *owned);
 };
@@ -258,14 +259,15 @@ struct embi_bind_ctx {
     /* wrapped[young_from..nwrapped) are the records listed since the last collection; the ones before it survived a
      * collection, so in a generational heap their wrappers are old (bind.c bind_root). */
     uint32_t young_from;
-    embi_bind_obj *bo_spare; /* records of node wrappers that died, for the next ones (linked through owner) */
-    uint32_t nbo_spare;
     /* The wrappers of detached nodes with the root of their tree, listed by each collection's root pass and kept
-     * between collections for reuse (bind.c tree_mark); group_sorts counts the sorts, one per collection that has them. */
+     * between collections for reuse (bind.c tree_mark); group_sorts counts the groupings by root, one per collection that
+     * has them. */
     struct embi_bind_group_ent *groups;
     uint32_t ngroups, cap_groups;
     bool groups_sorted;
     uint32_t group_sorts;
+    void *group_scratch; /* the grouping's tables (bind.c group_runs), kept for the next collection */
+    size_t group_scratch_bytes;
     /* Root passes by kind (bind.c bind_root): minor ones that listed only the young records, minor ones whose tree
      * searches ran over budget and fell back to the full listing, and partial ones (the start of an incremental major). */
     uint32_t young_passes, young_fallbacks, partial_passes;
@@ -511,6 +513,9 @@ void embi_bind_set_ref(embi_bind_obj *bo, embi_js_value v);
 void embi_bind_set_listeners(embi_bind_obj *bo, embi_js_value v);
 /* The most derived interface for an element (the tag table), used by the wrapper factory. */
 uint16_t embi_bind_iface_for_tag(uint8_t ns, embi_atom local);
+/* embi_bind_iface_for_tag through a small cache of recent names (bind.c), and how many lookups missed it (tests). */
+uint16_t embi_bind_iface_for_tag_cached(uint8_t ns, embi_atom local);
+uint64_t embi_bind_tag_iface_misses(void);
 
 /* ------------------------------------------------------------------ values and errors */
 
@@ -800,6 +805,8 @@ void embi_bind_adopt_new_target(embi_bind_ctx *c, embi_js_value v, embi_js_value
 void embi_impl_html_install_image(embi_bind_ctx *c);
 /* Frees the CSSStyleDeclaration parse cache (impl_cssom.c). */
 void embi_impl_style_cache_free(embi_bind_ctx *c);
+/* How many style property sets found the validity of their value in the cache (impl_cssom.c, tests). */
+uint64_t embi_impl_style_valid_hits(void);
 void embi_impl_sel_cache_free(embi_bind_ctx *c);
 /* The document observers' part in the kept query results (impl_element.c). */
 void embi_impl_query_kept_children(embi_bind_ctx *c, embi_node *parent, embi_node *fa, embi_node *la, embi_node *fr,
