@@ -939,6 +939,9 @@ embi_str embi_lay_lang(embi_lctx *c, const embi_box *b);
 void embi_excl_init(embi_excl *e);
 void embi_excl_free(embi_excl *e);
 void embi_excl_add(embi_excl *e, float x0, float y0, float x1, float y1, bool left);
+/* True when the n rectangles of a and b hold the same values, bit for bit. Field by field: a rectangle has padding after
+ * `left` that its initializer leaves as it found it, so two equal lists need not be equal bytes. */
+bool embi_excl_rects_same(const embi_excl_rect *a, const embi_excl_rect *b, uint32_t n);
 void embi_excl_band(const embi_excl *e, float cl, float cr, float y, float h, float *l, float *r);
 float embi_excl_next_y(const embi_excl *e, float y, float h);
 float embi_excl_clear_y(const embi_excl *e, uint8_t sides);
