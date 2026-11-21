@@ -799,6 +799,32 @@ static bool tree_mark(embi_js_tracer *t, void *data)
     return any;
 }
 
+/* Moves the records of wrapped[young_from..nwrapped) whose wrappers become old in this collection before the others,
+ * and young_from past them: the records before young_from are the old wrappers', the ones after it the young ones' (or
+ * dead ones'), which the young root pass of a minor collection lists (root_young_wrapped). */
+static void young_partition(embi_bind_ctx *c)
+{
+    uint32_t lo = c->young_from;
+    for (uint32_t i = lo; i < c->nwrapped; i++) {
+        embi_bind_obj *bo = c->wrapped[i];
+        if (!obj_marked(bo) || !embi_js_gc_promotes(c->rt, &bo->obj->hdr)) {
+            continue;
+        }
+        if (i != lo) {
+            embi_bind_obj *m = c->wrapped[lo];
+            c->wrapped[i] = m;
+            m->widx = i;
+            c->wrapped[lo] = bo;
+            bo->widx = lo;
+        }
+        lo++;
+    }
+    c->young_from = lo;
+}
+
+/* The grouping tables (c->groups, c->group_scratch) up to this size stay on the context after a major collection. */
+#define GROUP_KEEP_BYTES ((size_t)16u << 10)
+
 /* Runs after the marking reached its fixed point and before the sweep: a script-made document none of whose node
  * wrappers got marked is unreachable from script. Its wrappers stop referring to its nodes (they are finalized by the
  * sweep) and the document is freed. A document that has a MutationObserver registration stays until the context goes
@@ -806,11 +832,28 @@ static bool tree_mark(embi_js_tracer *t, void *data)
 static void tree_clear(void *data)
 {
     embi_bind_ctx *c = data;
-    /* Runs once per collection, after the marking. Every record listed now has a wrapper that this collection marked
-     * (old from here on, its mark sticky) or found dead; a dead one stays listed until the lazy sweep finalizes it, which
-     * may be after later minor collections (they carry unswept pages over), and is never marked again (gc.c
-     * dead_unswept). Records listed from here on are the young ones. */
-    c->young_from = c->nwrapped;
+    /* Runs once per collection, after the marking. Every record listed now has a wrapper that this collection marked or
+     * found dead; a dead one stays listed until the lazy sweep finalizes it, which may be after later minor collections
+     * (they carry unswept pages over), and is never marked again (gc.c dead_unswept). The marked wrappers that are old
+     * once the collection ends (all of them after a major one; after a minor one, those it reached for the second time:
+     * gc.c age_survivors) join the records before young_from; the young ones and the records listed from here on
+     * follow. */
+    young_partition(c);
+    /* The grouping tables are rebuilt by every collection. Minor collections reuse them; a major one, rare and the one
+     * a heap shrinks after, leaves only small ones. */
+    const bool major = embi_js_gc_major_clearing(c->rt);
+    if (major && c->group_scratch_bytes > GROUP_KEEP_BYTES) {
+        embi_free(c->group_scratch, c->group_scratch_bytes);
+        c->group_scratch = nullptr;
+        c->group_scratch_bytes = 0;
+    }
+    if (major && c->cap_groups * sizeof *c->groups > GROUP_KEEP_BYTES) {
+        embi_free(c->groups, c->cap_groups * sizeof *c->groups);
+        c->groups = nullptr;
+        c->cap_groups = 0;
+        c->ngroups = 0;
+        c->groups_sorted = false;
+    }
     if (c->nxdocs == 0) {
         return;
     }
@@ -887,6 +930,33 @@ static void root_wrapped(embi_js_tracer *t, embi_bind_ctx *c, uint32_t from, uin
     }
 }
 
+/* The wrapped nodes of the tree of root r (template contents included), counted up to `limit`. *budget counts down the
+ * nodes visited; at 0 the walk stops with *over set. */
+static uint32_t tree_wrapped_count(embi_node *r, uint32_t limit, uint32_t *budget, bool *over)
+{
+    uint32_t n = 0;
+    for (embi_node *x = r; x; x = embi_next_in_tree(r, x)) {
+        if (*budget == 0) {
+            *over = true;
+            return n;
+        }
+        (*budget)--;
+        if (x->wrapper && ++n > limit) {
+            return n;
+        }
+        if (x->type == EMBI_NODE_ELEMENT) {
+            embi_element *el = (embi_element *)x;
+            if (el->attrs && el->attrs->content) {
+                n += tree_wrapped_count(el->attrs->content, limit - (n < limit ? n : limit), budget, over);
+                if (*over || n > limit) {
+                    return n;
+                }
+            }
+        }
+    }
+    return n;
+}
+
 /* True when the tree of root r (the nodes whose life_root is r: r's subtree and the template contents inside it) holds a
  * marked wrapper of this context, listed before old_end (a survivor of the last collection), that the root pass would
  * list under r. The young ones are in the run of r, which the caller looks at. *budget counts down the nodes visited;
@@ -937,12 +1007,19 @@ static void root_young_wrapped(embi_js_tracer *t, embi_bind_ctx *c)
     uint32_t i = 0;
     while (i < n) {
         uint32_t j = i;
+        uint32_t linked = 0;
         bool young_marked = false;
         while (j < n && g[j].root == g[i].root) {
             young_marked = young_marked || obj_marked(g[j].bo);
+            linked += ((embi_node *)g[j].bo->ptr)->wrapper == g[j].bo;
             j++;
         }
-        if (young_marked || (from != 0 && tree_holds_marked(c, g[i].root, from, &budget, &over))) {
+        /* When the tree has no more wrapped nodes than the run has records that their nodes link to (all of them, as
+         * unlink_dead_wrappers keeps it), every wrapped node of the tree has one of the run's young wrappers: no old
+         * one is there, and the walk reads no record. Otherwise the records of the other wrapped nodes are read. */
+        if (young_marked ||
+            (from != 0 && tree_wrapped_count(g[i].root, linked, &budget, &over) != linked && !over &&
+             tree_holds_marked(c, g[i].root, from, &budget, &over))) {
             for (uint32_t k = i; k < j; k++) {
                 embi_js_mark_value(t, embi_js_from_object(g[k].bo->obj));
             }

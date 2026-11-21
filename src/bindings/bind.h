@@ -266,7 +266,7 @@ struct embi_bind_ctx {
     uint32_t ngroups, cap_groups;
     bool groups_sorted;
     uint32_t group_sorts;
-    void *group_scratch; /* the grouping's tables (bind.c group_runs), kept for the next collection */
+    void *group_scratch; /* the grouping's tables (bind.c group_runs), kept between collections (bind.c tree_clear) */
     size_t group_scratch_bytes;
     /* Root passes by kind (bind.c bind_root): minor ones that listed only the young records, minor ones whose tree
      * searches ran over budget and fell back to the full listing, and partial ones (the start of an incremental major). */

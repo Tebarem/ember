@@ -112,6 +112,9 @@ static EMB_TEST_NOIPA void outside_store_body(void)
     EMB_CHECK(x.a->heap.remembered.len == 1u); /* the old scheme: 0 here, the entry went to b */
     EMB_CHECK(x.b->heap.remembered.len == 0u);
     wbt_scrub();
+    /* The first minor collection keeps the stored cell young (it ages), the second makes it old: no entry is left. */
+    embi_js_gc_minor(x.a);
+    EMB_CHECK(x.a->heap.remembered.len == 1u);
     embi_js_gc_minor(x.a);
     EMB_CHECK(x.a->heap.remembered.len == 0u);
     two_rt_close(&x);

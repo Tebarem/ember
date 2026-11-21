@@ -109,6 +109,7 @@ static EMB_TEST_NOIPA void threshold_body(void)
 {
     embi_js_runtime *rt = embi_js_runtime_new();
     install_trig_type(rt);
+    embi_js_gc_set_aging(rt, false); /* the plain budget; the young room of aging is tested below */
     uint32_t id = live_chain(rt, 150000); /* about 4.8 MB of live cells */
     embi_js_gc(rt);
     size_t live = rt->heap.live_after_gc;
@@ -142,6 +143,7 @@ static EMB_TEST_NOIPA void curve_body(void)
 {
     embi_js_runtime *rt = embi_js_runtime_new();
     install_trig_type(rt);
+    embi_js_gc_set_aging(rt, false); /* the plain budget; the young room of aging is tested below */
     embi_js_set_gc_params(rt, budget_floor(), EMBI_JS_GC_FACTOR_MAX);
     rt->heap.alloc_rate = 0.0;
 
@@ -192,6 +194,40 @@ EMB_TEST(gc_budget_curve_interpolates_between_16_and_64_mb)
 {
     scrub();
     curve_body();
+    scrub();
+}
+
+/* With aging (the default), the minor budget is EMBI_JS_GC_YOUNG_ROOM of the live heap instead of factor - 1; the major
+ * limit is not changed, and a cap below the curve still wins. */
+static EMB_TEST_NOIPA void young_room_body(void)
+{
+    embi_js_runtime *rt = embi_js_runtime_new();
+    install_trig_type(rt);
+    rt->heap.alloc_rate = 0.0;
+    size_t live = (size_t)40u << 20;
+    rt->heap.live_after_gc = live;
+    rt->heap.major_live = live;
+    embi_js_gc_retune(&rt->heap);
+    EMB_CHECK(near_bytes(rt->heap.threshold, (size_t)((double)live * EMBI_JS_GC_YOUNG_ROOM), 2u));
+    EMB_CHECK(near_bytes(rt->heap.major_limit, (size_t)((double)live * (EMBI_JS_GC_FACTOR_MAX - 1.0)), 2u));
+    embi_js_set_gc_params(rt, budget_floor(), 1.1);
+    rt->heap.alloc_rate = 0.0;
+    embi_js_gc_retune(&rt->heap);
+    EMB_CHECK(near_bytes(rt->heap.threshold, (size_t)((double)live * 0.1), 2u));
+    embi_js_set_gc_params(rt, budget_floor(), EMBI_JS_GC_FACTOR_MAX);
+    embi_js_gc_set_aging(rt, false);
+    rt->heap.alloc_rate = 0.0;
+    embi_js_gc_retune(&rt->heap);
+    EMB_CHECK(near_bytes(rt->heap.threshold, (size_t)((double)live * (EMBI_JS_GC_FACTOR_MAX - 1.0)), 2u));
+    rt->heap.live_after_gc = 0;
+    rt->heap.major_live = 0;
+    embi_js_runtime_free(rt);
+}
+
+EMB_TEST(gc_aging_widens_the_minor_budget_to_the_young_room)
+{
+    scrub();
+    young_room_body();
     scrub();
 }
 

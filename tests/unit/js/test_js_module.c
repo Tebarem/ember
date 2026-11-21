@@ -790,6 +790,10 @@ static size_t growth_of(const char *src, int n)
     return after > before ? after - before : 0;
 }
 
+/* One chunk of the heap as the allocator sees it: its pages, the page its alignment may waste, and
+ * its header. */
+#define ONE_CHUNK_BYTES ((EMBI_JS_CHUNK_PAGES + 1u) * EMBI_JS_PAGE_BYTES + 8192u)
+
 /* Repeated import() must not keep its jobs, requests or promises. The engine's own per-run
  * retention (a plain script that creates promises) is the control; the import loop may add at most
  * a fixed allowance over it. */
@@ -798,11 +802,13 @@ EMB_TEST(module_repeated_imports_do_not_accumulate)
     MOD_BEGIN(basic_mods, 2);
     /* Warm-up: the first loop of imports can add one chunk that the heap keeps (J5m3: chunks grow
      * geometrically, so the import path first needs a 256 KB chunk). That is a one-time cost; the
-     * loops after it add nothing, which is what this test is about. */
+     * loops after it add nothing, which is what this test is about. A major collection after a loop
+     * that did not need the chunk hands it back (gc.c release_empty_chunks), so a loop may take one
+     * again: the allowance is one chunk. */
     (void)growth_of("import('b'); import('a'); import('b');", 200);
     size_t control = growth_of("Promise.resolve(1).then(function () {}); Promise.resolve(2);", 200);
     size_t imports = growth_of("import('b'); import('a'); import('b');", 200);
-    EMB_CHECK(imports <= control + 262144u);
+    EMB_CHECK(imports <= control + ONE_CHUNK_BYTES);
     MOD_END();
 }
 
@@ -810,17 +816,18 @@ EMB_TEST(module_repeated_failures_do_not_accumulate)
 {
     MOD_BEGIN(basic_mods, 2);
     /* Warm-up, as in the test above: the first loop may make the heap keep one more chunk (a one-time
-     * cost that depends on how the size classes of the compiled code fall on pages). */
+     * cost that depends on how the size classes of the compiled code fall on pages), or take it again
+     * after a collection handed it back. The 800 runs show that nothing grows with the runs. */
     (void)growth_of("import('missing').catch(function () {});", 200);
     size_t control = growth_of("Promise.resolve(1).then(function () {}); Promise.resolve(2);", 200);
     size_t failing = growth_of("import('missing').catch(function () {});", 200);
     size_t failing4 = growth_of("import('missing').catch(function () {});", 800);
-    if (failing > control + 262144u || failing4 > control + 262144u) {
+    if (failing > control + ONE_CHUNK_BYTES || failing4 > control + ONE_CHUNK_BYTES) {
         SDL_Log("failing growth %llu (800 runs: %llu), control %llu", (unsigned long long)failing,
                 (unsigned long long)failing4, (unsigned long long)control);
     }
-    EMB_CHECK(failing <= control + 262144u);
-    EMB_CHECK(failing4 <= control + 262144u);
+    EMB_CHECK(failing <= control + ONE_CHUNK_BYTES);
+    EMB_CHECK(failing4 <= control + ONE_CHUNK_BYTES);
     MOD_END();
 }
 

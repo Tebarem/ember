@@ -85,7 +85,12 @@
  * schedule moves it by under 2% (floor 64 KiB to 256 KiB, factor 1.1 to 1.25, generational on or off).
  *
  * The minor budget of a generational heap shrinks toward half its value when the allocation rate
- * (bytes per ms of mutator time; 20000 to 200000 = 20 to 200 MB/s) passes EMBI_JS_GC_RATE_LO, so a fast allocator collects before its garbage piles up. */
+ * (bytes per ms of mutator time; 20000 to 200000 = 20 to 200 MB/s) passes EMBI_JS_GC_RATE_LO, so a fast allocator collects before its garbage piles up.
+ *
+ * With aging on (gc.c), the minor budget is scaled from the room (factor - 1) to
+ * EMBI_JS_GC_YOUNG_ROOM of the live heap: a survivor of one minor stays young, so a larger young
+ * generation does not promote more, and the editor drag (most of its garbage dies within a few
+ * frames) runs about a fifth fewer minors and promotes nothing. */
 #define EMBI_JS_GC_FLOOR_BYTES ((size_t)256u << 10)
 #define EMBI_JS_GC_FACTOR_MAX 1.25
 #define EMBI_JS_GC_FACTOR_MIN 1.25
@@ -100,6 +105,7 @@
 #define EMBI_JS_GC_INC_PACE 3.0
 #define EMBI_JS_GC_RATE_LO 20000.0
 #define EMBI_JS_GC_RATE_HI 200000.0
+#define EMBI_JS_GC_YOUNG_ROOM 0.35
 
 typedef struct embi_js_tracer embi_js_tracer;
 
@@ -155,6 +161,9 @@ typedef struct embi_js_heap {
     EMBI_VEC(embi_js_page_ref) unswept[EMBI_JS_NUM_CLASSES]; /* queued for lazy sweep, per class */
     EMBI_VEC(embi_js_page_ref) young; /* pages given free cells since the last collection began */
     EMBI_VEC(embi_js_cell *) remembered; /* old cells that may point at young cells */
+    /* Aging (gc.c): a young cell that a minor collection reaches is kept young once, with its aged bit set; the next
+     * minor collection that reaches it makes it old. These are the cells aged by the last minor collection. */
+    EMBI_VEC(embi_js_cell *) aged;
     embi_hashmap large; /* cell address -> size, for cells above EMBI_JS_MAX_SMALL */
     uint8_t class_of[EMBI_JS_MAX_SMALL / 16u + 1u];
     size_t unswept_total;     /* pages queued for lazy sweep and not yet swept */
@@ -183,6 +192,9 @@ typedef struct embi_js_heap {
     size_t released_chunks;   /* chunks returned to the allocator */
     uint32_t next_chunk_pages; /* pages of the next chunk to carve (J5m3: 4, doubling to 16) */
     bool generational;        /* sticky marks and minor collections (off by default) */
+    bool aging;               /* minor collections keep young survivors young once (gc.c; on by default) */
+    bool aging_now;           /* the collection running is a minor one that ages its survivors */
+    bool major_now;           /* the collection whose clear callbacks run is a major one (embi_js_gc_major_clearing) */
     bool roots_full;          /* the marks were cleared: the next collection marks every root (see embi_js_tracer.minor) */
     /* Incremental major collections (gc.c). inc_step 0 keeps every major collection stop-the-world. */
     bool marking;             /* an incremental major collection is in progress */
@@ -199,6 +211,8 @@ typedef struct embi_js_heap {
     size_t inc_steps;         /* steps run, all collections */
     size_t inc_count;         /* incremental major collections finished */
     bool release_pending;     /* a collection's sweep may leave whole chunks free */
+    bool release_major;       /* ... and that collection was a major one (gc.c release_empty_chunks) */
+    size_t pool_low;          /* the fewest pages the pool held since the last major collection's release */
     bool in_gc;
 } embi_js_heap;
 
@@ -210,10 +224,17 @@ struct embi_js_tracer {
      * dictionaries, shape tables, bound arguments). Trace functions add to it; the collector
      * stores the total as the external part of live_after_gc. */
     size_t external;
-    /* Size-class bytes of the cells this collection marked (the promoted bytes of a minor one). */
+    /* Size-class bytes of the cells this collection marked (after a minor one that ages its survivors, gc.c
+     * age_survivors makes only part of them old). */
     size_t marked_bytes;
     /* The chunk of the last cell whose bytes were counted: marks cluster, so most lookups hit it. */
     embi_js_chunk *chunk_hint;
+    /* A minor collection that ages its survivors lists every cell it marks here (gc.c age_survivors). */
+    EMBI_VEC(embi_js_cell *) surv;
+    bool age;
+    /* A check tracer marks nothing: it only notes whether a traced cell holds a young one (gc.c holds_young). */
+    bool check;
+    bool found;
     /* A minor collection in which every cell that survived an earlier collection still carries its mark (sticky), so a
      * root tracer may skip roots that are old: marking them again would change nothing. False in a major collection, and
      * in the first collection after the marks were cleared (generational mode switched on). */
@@ -357,6 +378,19 @@ bool embi_js_cell_dead(const embi_js_runtime *rt, const embi_js_cell *c);
 
 /* Generational mode. Turning it off drops every sticky mark, so the next collection is major. */
 void embi_js_gc_set_generational(embi_js_runtime *rt, bool on);
+/* Aging of young survivors (on by default): off, a minor collection makes every cell it reaches old at
+ * once. For tests. */
+void embi_js_gc_set_aging(embi_js_runtime *rt, bool on);
+/* True for a cell that a collection reached (or would reach) and that is young: a new cell, or one a minor collection
+ * kept young (aged). Outside a collection only. For tests. */
+bool embi_js_gc_cell_young(const embi_js_runtime *rt, const embi_js_cell *c);
+/* During a collection's clear callbacks (embi_js_ephemeron_clear_fn): true when the marked cell c is old once this
+ * collection ends. A major collection makes every marked cell old; a minor one that ages its survivors keeps the cells
+ * it reached for the first time young. */
+bool embi_js_gc_promotes(const embi_js_runtime *rt, const embi_js_cell *c);
+/* During a collection's clear callbacks: true when the collection is a major one. (The tracer a root callback sees does
+ * not tell: the verifier of debug builds traces the roots as a major collection would, inside a minor one.) */
+bool embi_js_gc_major_clearing(const embi_js_runtime *rt);
 /* Test hook: collect before every `every`-th allocation (0 turns it off). */
 void embi_js_gc_set_stress(embi_js_runtime *rt, uint32_t every);
 /* Recomputes the allocation budget from the current parameters (embi_js_set_gc_params). */
