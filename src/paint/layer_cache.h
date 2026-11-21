@@ -89,6 +89,7 @@ const embi_lc_ent *embi_layer_cache_find(const embi_layer_cache *c, uint64_t key
 /* Flags of embi_layer_group_bounds. */
 #define EMBI_GB_NOCACHE 1u /* the group's picture is not a function of its items: render it again every frame */
 #define EMBI_GB_IMAGES 2u  /* the group draws images (their state is part of its key) */
+#define EMBI_GB_XTEXT 4u   /* the group draws text under a transform, which is drawn otherwise while transforms animate */
 
 /* The device-independent ink bounds of the drawable items in [first, end) (nested groups' items included), each grown by pad
  * canvas px (text by a quarter of its height more: glyph overhang) and cut by its clip chain; x0, y0, x1, y1. False when

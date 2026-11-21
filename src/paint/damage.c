@@ -1353,7 +1353,8 @@ static void diff_group(dctx *c, dscratch *sc, dtab *tp, const uint64_t *hp, cons
             j1++;
         }
         if (i1 > i || j1 > j) {
-            diff_gap(c, sc, tp, sa + i, i1 - i, tc, sb + j, j1 - j);
+            /* (a side with no items may have no array: no offset from a null pointer) */
+            diff_gap(c, sc, tp, i1 > i ? sa + i : sa, i1 - i, tc, j1 > j ? sb + j : sb, j1 - j);
             ua += i1 - i;
             ub += j1 - j;
         }

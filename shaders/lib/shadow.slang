@@ -88,14 +88,12 @@ float embiShadowAlpha(float2 q, float4 sr, float4 srad, float4 cr, float4 crad, 
         if (sigma > 0.0) {
             shape = embiBlurredRRect(q, sr, srad, sigma);
         } else {
-            const float2 hb = sr.zw * 0.5;
-            shape = devCoverage(sdRRectG(q - (sr.xy + hb), hb, srad), px);
+            shape = devCoverage(sdRRectG(q, sr, srad), px);
         }
     }
     float clipc = 0.0;
     if (cr.z > 0.0 && cr.w > 0.0) {
-        const float2 hc = cr.zw * 0.5;
-        clipc = devCoverage(sdRRectG(q - (cr.xy + hc), hc, crad), px);
+        clipc = devCoverage(sdRRectG(q, cr, crad), px);
     }
     // The outer cut-out starts only where the box covers more than half a pixel: the box is drawn over the
     // shadow with its own coverage, so a full cut-out at its anti-aliased edge would leave a light fringe.

@@ -705,6 +705,67 @@ EMB_TEST(the_picture_a_transition_ends_on_is_exact_while_another_animation_runs)
     pair_close(&p);
 }
 
+/* A group (two overlapping boxes at opacity .5) with no transform, in a page whose rAF loop runs until `run` is cleared. */
+#define PAGE_STILL                                                                                                         \
+    "<!doctype html><body style=\"margin:0;background:#fff\">"                                                            \
+    "<div style=\"position:absolute;left:30px;top:30px;opacity:.5\">"                                                    \
+    "<div style=\"position:absolute;left:0;top:0;width:20px;height:20px;background:#c00\"></div>"                         \
+    "<div style=\"position:absolute;left:10px;top:10px;width:20px;height:20px;background:#00c\"></div></div>"             \
+    "<script>var run = true; function tick() { if (run) requestAnimationFrame(tick); } tick();</script></body>"
+
+/* The same with a line of text, all of it under a transform that does not change. */
+#define PAGE_STILL_XTEXT                                                                                                   \
+    "<!doctype html><body style=\"margin:0;background:#fff\">"                                                            \
+    "<div style=\"position:absolute;left:30px;top:30px;opacity:.5;transform:translateX(2px)\">"                           \
+    "<div style=\"position:absolute;left:0;top:0;width:20px;height:20px;background:#c00\"></div>"                         \
+    "<div style=\"position:absolute;left:10px;top:10px;width:20px;height:20px;background:#00c\"></div>"                   \
+    "<div style=\"position:absolute;left:2px;top:32px;font:14px sans-serif;color:#000\">Hxe</div></div>"                  \
+    "<script>var run = true; function tick() { if (run) requestAnimationFrame(tick); } tick();</script></body>"
+
+/* Renders a pair while its rAF loop runs, stops the loop and lets both views settle, then repaints the whole page (the group
+ * is drawn again). Returns the cached view's layers rendered by that repaint. */
+static uint32_t misses_after_the_animation(pair *p)
+{
+    (void)pair_step(p, nullptr);
+    EMB_CHECK(embi_view_animating(p->a.v));
+    EMB_CHECK_EQ_INT((int)cache_of(&p->a).misses, 1);
+    run_js(&p->a, "run = false; 1");
+    run_js(&p->b, "run = false; 1");
+    settle(&p->a);
+    settle(&p->b);
+    EMB_CHECK(!embi_view_animating(p->a.v));
+    const uint32_t m0 = cache_of(&p->a).misses;
+    EMB_CHECK(pair_step(p, "document.body.style.background = '#ffe'; 1"));
+    return cache_of(&p->a).misses - m0;
+}
+
+EMB_TEST(a_group_without_transformed_text_keeps_the_layer_it_got_while_the_view_animated)
+{
+    pair p;
+    if (!pair_open(&p, PAGE_STILL, 1.0f)) {
+        return;
+    }
+    /* Its picture does not depend on whether transforms animate: the layer is found, and the frame is one pass and one draw. */
+    EMB_CHECK_EQ_INT((int)misses_after_the_animation(&p), 0);
+    EMB_CHECK_EQ_INT((int)cache_of(&p.a).misses, 1);
+    EMB_CHECK_EQ_INT((int)passes_of(&p.a), 1);
+    EMB_CHECK_EQ_INT((int)stats_of(&p.a).gpu_draws, 1);
+    EMB_CHECK(!stats_of(&p.a).effects);
+    pair_close(&p);
+}
+
+EMB_TEST(a_group_with_transformed_text_gets_another_layer_once_the_view_no_longer_animates)
+{
+    pair p;
+    if (!pair_open(&p, PAGE_STILL_XTEXT, 1.0f)) {
+        return;
+    }
+    /* Text under a transform is drawn unfitted while transforms animate: the layer of the still view is another one (and the
+     * pixels are the old path's, which pair_step checks). */
+    EMB_CHECK_EQ_INT((int)misses_after_the_animation(&p), 1);
+    pair_close(&p);
+}
+
 int main(void)
 {
     (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "SDL_VIDEO_DRIVER", "offscreen", false);

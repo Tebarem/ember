@@ -16,9 +16,14 @@ EMB_FS_SSBO(fsBorders, 16, 115, 3);
 EMB_FS_SSBO(fsGradients, 17, 116, 4);
 EMB_FS_SSBO(fsStops, 18, 117, 5);
 
-// Signed distance to a rounded rectangle, and its local gradient. q is relative to the center,
-// hb is the half size, r is (tl, tr, br, bl). Corner order follows CSS, with y pointing down.
-// Returns (sdf, gx, gy). The gradient is a unit vector wherever the SDF is differentiable.
+// Signed distance to a rounded rectangle, and its local gradient. pt is the local point, rect the
+// rectangle (x, y, w, h), r the radii (tl, tr, br, bl). Corner order follows CSS, with y pointing
+// down. Returns (sdf, gx, gy). The gradient is a unit vector wherever the SDF is differentiable.
+//
+// Each distance is taken from the edge it measures (x - x0, x1 - x, the corner centers from their
+// two edges), never through the center and the half size: a pixel near an edge that did not move
+// gets the same bits however the opposite edge moved, which the damage of a resized fill relies on
+// (fill_delta in src/paint/damage.c: only the strips of the edges that moved are drawn again).
 //
 // Every corner is evaluated independently: sdf = max(box, cut_tl, cut_tr, cut_br, cut_bl), where
 // cut_i is the distance outside corner i's circle (length(p - c_i) - r_i) while p lies in that
@@ -26,10 +31,15 @@ EMB_FS_SSBO(fsStops, 18, 117, 5);
 // are assumed to satisfy the CSS overlap rule (adjacent radii sum to at most the side, which
 // embi_scale_radii guarantees), so a single large radius such as `border-radius: 90px 10px 0 0`
 // on a 100 px box is honored. The gradient comes from whichever term wins the max.
-float3 sdRRectG(float2 q, float2 hb, float4 r)
+float3 sdRRectG(float2 pt, float4 rect, float4 r)
 {
-    const float2 sg = float2((q.x < 0.0) ? -1.0 : 1.0, (q.y < 0.0) ? -1.0 : 1.0);
-    const float2 d = abs(q) - hb;
+    const float2 lo = rect.xy;
+    const float2 hi = rect.xy + rect.zw;
+    const float2 dlo = lo - pt;
+    const float2 dhi = pt - hi;
+    // The side of the center the point is on (the half nearer the low edge is negative).
+    const float2 sg = float2((dlo.x > dhi.x) ? -1.0 : 1.0, (dlo.y > dhi.y) ? -1.0 : 1.0);
+    const float2 d = max(dlo, dhi);
     const float2 dp = max(d, float2(0.0, 0.0));
     const float len = length(dp);
     float3 best;
@@ -45,8 +55,8 @@ float3 sdRRectG(float2 q, float2 hb, float4 r)
         const float ox = (i == 1 || i == 2) ? 1.0 : -1.0;
         const float oy = (i >= 2) ? 1.0 : -1.0;
         const float ri = (i == 0) ? r.x : (i == 1) ? r.y : (i == 2) ? r.z : r.w;
-        const float2 c = float2(ox * (hb.x - ri), oy * (hb.y - ri));
-        const float2 v = q - c;
+        const float2 c = float2((ox > 0.0) ? hi.x - ri : lo.x + ri, (oy > 0.0) ? hi.y - ri : lo.y + ri);
+        const float2 v = pt - c;
         if (ri > 0.0 && v.x * ox > 0.0 && v.y * oy > 0.0) {
             const float l = length(v);
             const float cut = l - ri;
@@ -56,6 +66,16 @@ float3 sdRRectG(float2 q, float2 hb, float4 r)
         }
     }
     return best;
+}
+
+// The local point of device point dev under transform x (its inverse applied to dev). Taken from
+// the pixel's position rather than interpolated across the prim's quad, it depends on the
+// transform and the pixel only, not on the quad (whose size changes with the prim).
+float2 devToLocal(Xform x, float2 dev)
+{
+    const float det = x.a * x.d - x.b * x.c;
+    const float2 t = dev - float2(x.e, x.f);
+    return float2(x.d * t.x - x.c * t.y, -x.b * t.x + x.a * t.y) / det;
 }
 
 // Anti-aliased coverage of a local-space SDF sample (see sdRRectG), one device px wide, for a
@@ -81,11 +101,7 @@ float clipCoverage(Clip c, float2 dev)
     if (x.padX <= 0.0) {
         return 0.0;
     }
-    const float det = x.a * x.d - x.b * x.c;
-    const float2 t = dev - float2(x.e, x.f);
-    const float2 lp = float2(x.d * t.x - x.c * t.y, -x.b * t.x + x.a * t.y) / det;
-    const float2 hb = c.rect.zw * 0.5;
-    return devCoverage(sdRRectG(lp - (c.rect.xy + hb), hb, c.radii), x);
+    return devCoverage(sdRRectG(devToLocal(x, dev), c.rect, c.radii), x);
 }
 
 // Gradient parameter t of local point x. Degenerate geometry (zero-length line, zero radius)

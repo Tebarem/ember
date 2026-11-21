@@ -20,14 +20,19 @@
 // points. The lookup is indexed by shift = 2 (v0 > 0) + 4 (v1 > 0) + 8 (v2 > 0).
 static const uint SLUG_ROOT_CLASS = 0x2E74u;
 
-// The class code alone decides whether a curve crosses the ray: a root that rounds to just outside [0, 1] is clamped, not dropped.
-// A vertex of the outline can lie exactly on the ray (a stroke's turns along a pixel row), where a curve that ends there has its root at
-// t = 1 and the one that starts there at t = 0, and the winding stays right only if each counts the crossing its signs say it has.
+// The class code alone decides whether a curve crosses the ray, and in which direction: a root that rounds to just outside
+// [0, 1] is clamped, not dropped. A vertex of the outline can lie exactly on the ray (a stroke's turns along a pixel row, the
+// extreme point of a bowl whose neighboring control points lie on its tangent), where a curve that ends there has its root at
+// t = 1 and the one that starts there at t = 0, and the winding stays right only if each counts the crossing its signs say
+// it has. There the discriminant and the derivative across the ray are differences of nearly equal values, so neither may
+// decide: a single crossing the class code promises is counted even when the discriminant rounds below zero, and each root
+// takes the direction of its class bit (v falls through the root (b - s) / a and rises through (b + s) / a, since
+// a t - b = -s and +s there), not the sign of a derivative that rounding can flip or zero.
 
-// Signed crossing and reliability weight of one curve at parameter t. q holds the along-ray
+// Signed crossing and reliability weight of one curve at parameter t, crossing in direction sgn. q holds the along-ray
 // coordinates of its three control points (relative to the pixel center), dv and du give the
 // derivatives across and along the ray.
-float2 slugCrossing(float t, float a, float b, float au, float bu, float3 qa, float k)
+float2 slugCrossing(float t, float sgn, float a, float b, float au, float bu, float3 qa, float k)
 {
     const float mt = 1.0 - t;
     const float along = mt * mt * qa.x + 2.0 * t * mt * qa.y + t * t * qa.z;
@@ -35,7 +40,6 @@ float2 slugCrossing(float t, float a, float b, float au, float bu, float3 qa, fl
     const float du = 2.0 * (au * t - bu);
     const float len = sqrt(dv * dv + du * du);
     const float transverse = (len > 0.0) ? abs(dv) / len : 0.0;
-    const float sgn = (dv > 0.0) ? 1.0 : ((dv < 0.0) ? -1.0 : 0.0);
     const float x = along * k;
     return float2(sgn * clamp(0.5 + x, 0.0, 1.0), transverse * saturate(1.0 - abs(x)));
 }
@@ -89,35 +93,36 @@ SlugRay slugCastRay(ByteAddressBuffer sb, uint blob, uint entry, uint curveBase,
         const float3 qa = float3(q0.x, q1.x, q2.x);
 
         if (a == 0.0) {
-            // Linear in t: one root, which exists whenever the class says there is a crossing.
+            // Linear in t: one root, which exists whenever the class says there is a crossing (one bit: v is monotonic).
             if (b != 0.0) {
-                const float2 cr = slugCrossing(saturate(c / (2.0 * b)), a, b, au, bu, qa, k);
+                const float2 cr = slugCrossing(saturate(c / (2.0 * b)), (code & 1u) != 0u ? -1.0 : 1.0, a, b, au, bu, qa, k);
                 r.sum += cr.x;
                 r.weight += cr.y;
             }
             continue;
         }
-        const float disc = b * b - a * c;
+        float disc = b * b - a * c;
         if (disc < 0.0) {
-            continue;
+            if (code == 3u) {
+                continue; // v turns back without reaching the ray: neither root is real
+            }
+            disc = 0.0; // v changes sign once, so the root is real: the discriminant rounded below zero
         }
-        // The stable form: qq = b + sign(b) s, so the two roots are qq / a and c / qq.
+        // The stable form: qq = b + sign(b) s, so the two roots are qq / a and c / qq. With qq = 0 (b = s = 0) both are
+        // the double root b / a = 0.
         const float s = sqrt(disc);
         const float qq = (b >= 0.0) ? (b + s) : (b - s);
-        if (qq == 0.0) {
-            continue;
-        }
-        const float ra = qq / a;
-        const float rb = c / qq;
-        const float r1 = (b >= 0.0) ? rb : ra; // (b - s) / a, class bit 0
-        const float r2 = (b >= 0.0) ? ra : rb; // (b + s) / a, class bit 1
+        const float ra = (qq != 0.0) ? qq / a : 0.0;
+        const float rb = (qq != 0.0) ? c / qq : 0.0;
+        const float r1 = (b >= 0.0) ? rb : ra; // (b - s) / a, class bit 0: v falls through it
+        const float r2 = (b >= 0.0) ? ra : rb; // (b + s) / a, class bit 1: v rises through it
         if ((code & 1u) != 0u) {
-            const float2 cr = slugCrossing(saturate(r1), a, b, au, bu, qa, k);
+            const float2 cr = slugCrossing(saturate(r1), -1.0, a, b, au, bu, qa, k);
             r.sum += cr.x;
             r.weight += cr.y;
         }
         if ((code & 2u) != 0u) {
-            const float2 cr = slugCrossing(saturate(r2), a, b, au, bu, qa, k);
+            const float2 cr = slugCrossing(saturate(r2), 1.0, a, b, au, bu, qa, k);
             r.sum += cr.x;
             r.weight += cr.y;
         }

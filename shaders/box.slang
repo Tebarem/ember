@@ -585,6 +585,11 @@ float4 fsMain(VSOut i) : SV_Target
     const bool outline = (p.kind & KIND_OUTLINE) != 0u;
     const uint kind = p.kind & KIND_MASK;
     const uint index = p.kind >> 8;
+    // The local point of a box prim's coverage (its rounded rect, a border's sides, a shadow's shapes) is the pixel's
+    // own (devToLocal), not the one interpolated over the quad: the coverage near an edge then depends on that edge and
+    // the pixel only. Gradients and images sample at the interpolated point.
+    const bool boxPrim = !outline && kind != KIND_PLANE && kind != KIND_GLYPH;
+    const float2 pix = boxPrim ? devToLocal(px, i.pos.xy) : i.local;
     float cov;
     if (outline) {
         if (kind == KIND_FILL && (index & TEXT_BIT) != 0u) {
@@ -606,9 +611,7 @@ float4 fsMain(VSOut i) : SV_Target
         const float boost = float((index >> 2) & 255u) * (DARKEN_BOOST / 512.0);
         cov = textContrast(glyphCoverage(p, i.pos.xy), embiUnpackRGBA8(p.color), boost);
     } else {
-        const float2 hb = p.rect.zw * 0.5;
-        const float2 center = p.rect.xy + hb;
-        cov = devCoverage(sdRRectG(i.local - center, hb, p.radii), px);
+        cov = devCoverage(sdRRectG(pix, p.rect, p.radii), px);
     }
     float4 pm = float4(0.0, 0.0, 0.0, 0.0); // premultiplied color
 
@@ -625,7 +628,6 @@ float4 fsMain(VSOut i) : SV_Target
         // This is exact for uniform widths. Per-side widths would need elliptical corners (R3).
         const float2 innerMin = p.rect.xy + float2(wl, wt);
         const float2 innerSize = max(p.rect.zw - float2(wl + wr, wt + wb), float2(0.0, 0.0));
-        const float2 innerHalf = innerSize * 0.5;
         const float4 innerRadii =
             max(p.radii - float4((wl + wt) * 0.5, (wr + wt) * 0.5, (wr + wb) * 0.5,
                                  (wl + wb) * 0.5),
@@ -633,8 +635,7 @@ float4 fsMain(VSOut i) : SV_Target
         // A zero-area inner rect is an empty hole, not a half-covered line.
         float innerCov = 0.0;
         if (innerSize.x > 0.0 && innerSize.y > 0.0) {
-            innerCov = devCoverage(sdRRectG(i.local - (innerMin + innerHalf), innerHalf, innerRadii),
-                                   px);
+            innerCov = devCoverage(sdRRectG(pix, float4(innerMin, innerSize), innerRadii), px);
         }
         cov = max(cov - innerCov, 0.0);
         if (cov <= 0.0) {
@@ -651,7 +652,7 @@ float4 fsMain(VSOut i) : SV_Target
         // with no left or right border, say), so among the candidates the winner is the side
         // whose outer edge is closest relative to its own width. With all four widths set only
         // one wedge matches (diagonals are ties of measure zero), and this changes nothing.
-        const float2 u = clamp(i.local - p.rect.xy, float2(0.0, 0.0), p.rect.zw);
+        const float2 u = clamp(pix - p.rect.xy, float2(0.0, 0.0), p.rect.zw);
         const float w = p.rect.z;
         const float h = p.rect.w;
         const float s1 = wl * u.y - wt * u.x;
@@ -721,7 +722,7 @@ float4 fsMain(VSOut i) : SV_Target
         const float4 srad = asfloat(fsBorders().Load4(ro + 16u));
         const float4 cr = asfloat(fsBorders().Load4(ro + 32u));
         const float4 crad = asfloat(fsBorders().Load4(ro + 48u));
-        cov = embiShadowAlpha(i.local, sr, srad, cr, crad, p.extra.x, p.extra.y > 0.5, px);
+        cov = embiShadowAlpha(pix, sr, srad, cr, crad, p.extra.x, p.extra.y > 0.5, px);
         pm = premul(embiUnpackRGBA8(p.color));
     } else if (!outline && kind == KIND_IMAGE_REC) {
         // A record image (see embi_frame_image_ex). Nearest sampling snaps the uv to the center of its texel;

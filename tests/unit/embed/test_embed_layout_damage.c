@@ -1,7 +1,8 @@
 /*
  * The damage of a frame whose layout ran: for a big view the list on screen is compared with the new one (a change in
- * one place damages that place only); a small view, a resize, a scale change, a flag set by hand and a layout that freed
- * shaped runs redraw everything. The views need a GPU device: without one the tests skip.
+ * one place damages that place only), also after a layout that freed the shaped runs the list on screen names (the compare
+ * reads the content hashes the items took when they were made, not the runs); a small view, a resize, a scale change and a
+ * flag set by hand redraw everything. The views need a GPU device: without one the tests skip.
  */
 #include "emb_test.h"
 
@@ -13,6 +14,7 @@
 
 #include "embed/embed_int.h"
 #include "embed/script_int.h"
+#include "style/style.h"
 
 #include <string.h>
 
@@ -170,7 +172,7 @@ EMB_TEST(a_resize_a_scale_change_and_a_hand_set_flag_redraw_everything_after_a_l
     close_all(v, g, rt);
 }
 
-EMB_TEST(a_layout_that_freed_runs_redraws_everything)
+EMB_TEST(a_layout_that_freed_runs_damages_what_changed)
 {
     emb_view *v = nullptr;
     embi_gpu *g = nullptr;
@@ -185,6 +187,9 @@ EMB_TEST(a_layout_that_freed_runs_redraws_everything)
         "document.getElementById('big').textContent='abcdefghijklmnopqrstuvwxyz'.repeat(2000); window.p=document.body.offsetHeight;",
         "document.getElementById('big').textContent=''; window.p=document.body.offsetHeight;",
     };
+    /* the library's own check: the damage of each compare covers the exact damage of the two lists */
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
     uint32_t freed = 0;
     for (size_t i = 0; i < sizeof k_steps / sizeof k_steps[0]; i++) {
         const uint64_t epoch = embi_doc_run_epoch(v->doc);
@@ -192,17 +197,19 @@ EMB_TEST(a_layout_that_freed_runs_redraws_everything)
         (void)embi_view_update(v);
         if (embi_doc_run_epoch(v->doc) != epoch) {
             freed++;
-            EMB_CHECK(v->damage.full); /* the list on screen names freed runs: it is not compared */
+            EMB_CHECK(!v->damage.full); /* the list on screen names freed runs, and is compared all the same */
         }
         EMB_CHECK(v->prev_runs == embi_doc_run_epoch(v->doc));
     }
     EMB_CHECK(freed >= 1);
+    EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - fails0), 0);
+    embi_incr_set_verify(0);
     close_all(v, g, rt);
 }
 
 /* A layout that already ran (embi_view_layout cleared have_prev) and then a read of geometry from a script that rebuilds the tree
- * and frees runs before the frame: the list on screen names freed runs and is not compared. */
-EMB_TEST(runs_freed_after_the_layout_of_the_frame_redraw_everything)
+ * and frees runs before the frame: the list on screen names freed runs and is compared all the same. */
+EMB_TEST(runs_freed_after_the_layout_of_the_frame_damage_what_changed)
 {
     emb_view *v = nullptr;
     embi_gpu *g = nullptr;
@@ -220,7 +227,7 @@ EMB_TEST(runs_freed_after_the_layout_of_the_frame_redraw_everything)
                "window.p = document.body.offsetHeight;");
         (void)embi_view_update(v);
         if (embi_doc_run_epoch(v->doc) != epoch) {
-            EMB_CHECK(v->damage.full);
+            EMB_CHECK(!v->damage.full);
             EMB_CHECK(v->prev_diff && v->prev_runs == embi_doc_run_epoch(v->doc));
             close_all(v, g, rt);
             return;

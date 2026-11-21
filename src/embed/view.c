@@ -1063,9 +1063,8 @@ void embi_view_layout(emb_view *v)
         v->have_prev = false;
         v->layout_ff = v->layout_ff || !v->force_full; /* a flag set before the layout stays a whole redraw */
         v->force_full = true;
-        if (embi_doc_run_epoch(v->doc) != v->prev_runs) {
-            v->prev_diff = false; /* runs were freed: the list on screen is not read again */
-        }
+        /* A layout that freed shaped runs leaves the list on screen naming freed runs. It is still compared: the damage reads
+         * its items and their content hashes (taken when they were made, embi_ditem_chash), never the runs they name. */
         v->paint_dirty = true;
         v->paint_other = true;
         if (v->mode == EMB_VIEW_WINDOWED) {
@@ -1087,9 +1086,6 @@ static void note_layout_serial(emb_view *v, uint64_t *serial, uint64_t *epoch)
     *epoch = embi_doc_run_epoch(v->doc);
     if (*serial != v->prev_serial) {
         v->paint_dirty = true;
-    }
-    if (*epoch != v->prev_runs) {
-        v->prev_diff = false; /* runs were freed: the list on screen is not read again, whether or not a layout cleared have_prev */
     }
     if (v->have_prev && *epoch != v->prev_runs) {
         v->have_prev = false;
@@ -1247,7 +1243,7 @@ bool embi_view_update(emb_view *v)
      * an event or an observer callback) laid the document out at once, and embi_doc_update then had nothing to do. A layout
      * that rebuilt the fragments changed the picture: it is painted again (compared with the list on screen). One that freed
      * shaped runs (a tree built again sweeps the runs it no longer uses) left the list on screen naming freed runs: that list
-     * is neither compared (damage.c hashes its runs' text) nor reused for a scroll, and the whole view is drawn. */
+     * is not reused for a scroll, and it is still compared (its text items carry the hash of what they draw). */
     uint64_t lay_serial = 0, run_epoch = 0;
     note_layout_serial(v, &lay_serial, &run_epoch);
     const bool scroll_pending = v->scroll_dirty;
@@ -1393,8 +1389,8 @@ bool embi_view_update(emb_view *v)
         if (!whole && nprects > 0) {
             memcpy(rr, prects, (size_t)nprects * sizeof rr[0]);
         }
-        const embi_ditem *nt = out->items.data + v->content_len[next];
         uint32_t new_n = out->items.len - v->content_len[next];
+        const embi_ditem *nt = new_n > 0 ? out->items.data + v->content_len[next] : out->items.data;
         if (old_n != new_n || (new_n > 0 && memcmp(old_tail, nt, (size_t)new_n * sizeof *nt) != 0)) {
             for (uint32_t i = 0; i < old_n + new_n && !whole; i++) {
                 const embi_ditem *it = i < old_n ? &old_tail[i] : &nt[i - old_n];
@@ -1426,8 +1422,8 @@ bool embi_view_update(emb_view *v)
             memcpy(rr, sdmg.r, (size_t)sdmg.n * sizeof rr[0]);
             nr = sdmg.n;
         }
-        const embi_ditem *nt = out->items.data + v->content_len[next];
         uint32_t new_n = out->items.len - v->content_len[next];
+        const embi_ditem *nt = new_n > 0 ? out->items.data + v->content_len[next] : out->items.data;
         if (old_n != new_n || (new_n > 0 && memcmp(old_tail, nt, (size_t)new_n * sizeof *nt) != 0)) {
             for (uint32_t i = 0; i < old_n + new_n && !whole; i++) {
                 const embi_ditem *it = i < old_n ? &old_tail[i] : &nt[i - old_n];

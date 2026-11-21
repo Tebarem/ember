@@ -293,6 +293,14 @@ typedef struct embi_pst {
     embi_punrec_vec *ulog;        /* ... and the writes to unrec, in order */
     uint32_t nrigid;              /* the calls of embi_pb_scroll_rigid so far */
     struct embi_pkeep *keep;      /* incr.c: the parts of the last list that this build may copy instead of walking them */
+    /* The box fragments below which collect or gather found nothing (paint.c, bare_note): fragment -> its box | BARE_* bits.
+     * bare is filled by a build that records its parts (nullptr: none); obare is the one the list before filled, read by a
+     * build that keeps parts (nullptr: none). */
+    embi_hashmap *bare;
+    const embi_hashmap *obare;
+    uint32_t bare_side;           /* the scroll containers and sticky boxes collect and gather met so far */
+    uint32_t bare_visit;          /* the children collect and gather visited so far */
+    uint32_t bare_skips;          /* the walks below a fragment left out (obare) */
 } embi_pst;
 
 /* W6b: the setup of embi_paint_document, split so that paint/incr.c can build one stacking context again. begin fills p

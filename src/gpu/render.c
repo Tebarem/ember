@@ -2683,6 +2683,10 @@ static void embi_cap_mark(embi_frame *f)
     embi_vec_clear(&f->cap_slugs);
 }
 
+/* The entries of vector v from index i on; a vector that never held any has no array, and an offset from a null pointer is
+ * undefined even when it is 0. */
+#define CAP_AT(v, i) ((v).data != nullptr ? (v).data + (i) : (v).data)
+
 /* Ends the capture in progress: its records become a chunk of the scene (key 0: volatile; a volatile capture with no prims
  * makes none), listed in the frame's order, and the arrays go back to the marks. */
 static void embi_cap_take(embi_frame *f, uint64_t key, uint64_t check, const int32_t bounds[4])
@@ -2693,22 +2697,22 @@ static void embi_cap_take(embi_frame *f, uint64_t key, uint64_t check, const int
     const uint32_t np = f->prims.len - f->cap_p;
     if (np > 0 || key != 0) {
         const embi_scene_capture cap = {
-            .prims = f->prims.data + f->cap_p,
-            .tags = f->tags.data + f->cap_p,
+            .prims = CAP_AT(f->prims, f->cap_p),
+            .tags = CAP_AT(f->tags, f->cap_p),
             .np = np,
-            .xforms = f->xforms.data + f->cap_x,
+            .xforms = CAP_AT(f->xforms, f->cap_x),
             .nx = f->xforms.len - f->cap_x,
             .x0 = f->cap_x,
-            .clips = f->clips.data + f->cap_c,
+            .clips = CAP_AT(f->clips, f->cap_c),
             .nc = f->clips.len - f->cap_c,
             .c0 = f->cap_c,
-            .borders = f->borders.data + f->cap_b,
+            .borders = CAP_AT(f->borders, f->cap_b),
             .nb = f->borders.len - f->cap_b,
             .b0 = f->cap_b,
-            .grads = f->gradients.data + f->cap_g,
+            .grads = CAP_AT(f->gradients, f->cap_g),
             .ng = f->gradients.len - f->cap_g,
             .g0 = f->cap_g,
-            .stops = f->stops.data + f->cap_s,
+            .stops = CAP_AT(f->stops, f->cap_s),
             .ns = f->stops.len - f->cap_s,
             .s0 = f->cap_s,
             .texs = f->texs.data,

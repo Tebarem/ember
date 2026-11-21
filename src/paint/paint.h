@@ -169,6 +169,8 @@ typedef struct embi_paint_keep_stats {
                         * margins or flags: a stretched flex or grid item) */
     uint32_t rescrolled; /* ... the scroll containers laid out again (a new fragment) whose parts it could compare */
     uint32_t empties;    /* ... the parts that hold nothing it found again, without walking them */
+    uint32_t bare;       /* ... the walks below kept boxes, for their contexts or step 6 units, that it left out: the build
+                          * before found nothing there */
 } embi_paint_keep_stats;
 void embi_paint_cache_keep_stats(const embi_paint_cache *c, embi_paint_keep_stats *out);
 
