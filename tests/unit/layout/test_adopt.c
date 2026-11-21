@@ -8,6 +8,7 @@
  * mode). The counters say what was taken: embi_lay_doc.adopted (the rows the last update took back) and adopt_total.
  */
 #include "layout_harness.h"
+#include "style/style_int.h"
 
 #include <stdio.h>
 
@@ -636,6 +637,332 @@ EMB_TEST(a_list_built_again_on_every_frame_reuses_its_boxes_and_never_builds_the
     EMB_CHECK_EQ_INT((long long)(ld->adopt_in_place - place0), (long long)frames * 16);
     EMB_CHECK(ld->grave_walks - walks0 > 0u && ld->grave_skips - skips0 > ld->grave_walks - walks0);
     EMB_CHECK(grave_max < 2048u);
+    done(&h);
+}
+
+/* ------------------------------------------------------------------ the grave's table across walks */
+
+/* The page of the walks: the rows of k_list (their generated content is what boxes hold of the grave), and elements beside
+ * them whose classes change (their generated boxes take the colour of their element and of the section around them). */
+static const char *k_grave =
+    "<style>:root{--lw:220px} html,body{margin:0} body{font-size:13px} "
+    "main{display:flex} #tree{position:relative;overflow:auto;width:var(--lw);flex:none;height:300px} "
+    "#spacer{position:relative;height:900px} "
+    ".row{position:absolute;left:0;right:0;height:20px;display:flex;gap:3px;align-items:center} .row.hi{height:26px} "
+    ".row .n{flex:1;min-width:0} .row .n::after{content:'>'} .row .pc{width:30%;flex:none} "
+    ".sc{overflow:auto;height:14px;width:30px;flex:none} .sc i{display:block;height:40px} "
+    "#side{flex:1} .w{color:#123} .w.b{color:#456} .t::before{content:'*'} .t::after{content:'.'} "
+    ".t.a{color:red} .t.b{color:blue} .t.c{font-weight:bold}</style>"
+    "<main><div id=tree><div id=spacer></div></div><div id=side class=w>"
+    "<p id=t0 class=t>zero</p><p id=t1 class=t>one</p><p id=t2 class=t>two</p><p id=t3 class=t>three</p>"
+    "<p id=t4 class=t>four</p><p id=t5 class=t>five</p><p id=t6 class=t>six</p><p id=t7 class=t>seven</p>"
+    "<span>after</span></div></main>";
+
+/* The test holds one reference on every style it saw (a box's before an update, or the grave's when a walk starts): no
+ * address is taken by another style while the test runs, and a style released while a box holds it is still there to be
+ * seen, its count down to the test's one. */
+static embi_hashmap g_mine;
+static const embi_style **g_pre; /* the grave when the last walk started */
+static uint32_t g_npre, g_pre_cap, g_hooks;
+
+static void keep_style(const embi_style *s)
+{
+    if (s != nullptr && embi_hashmap_put(&g_mine, (uint64_t)(uintptr_t)s, 1)) {
+        embi_style_ref(s);
+    }
+}
+
+static void grave_walk_starts(void *user)
+{
+    lh *h = user;
+    g_hooks++;
+    uint32_t n = embi_style_grave_count(h->style, h->doc);
+    if (n > g_pre_cap) {
+        g_pre = SDL_realloc(g_pre, (size_t)n * sizeof *g_pre);
+        g_pre_cap = n;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        g_pre[i] = embi_style_grave_at(h->style, h->doc, i);
+        keep_style(g_pre[i]);
+    }
+    g_npre = n;
+}
+
+/* Calls fn on b, its siblings after it and everything below them, as the walk visits them (no children of a text box). */
+static void each_box(const embi_box *b, void (*fn)(const embi_box *b, void *u), void *u)
+{
+    for (; b != nullptr; b = b->next) {
+        fn(b, u);
+        each_box(embi_box_is_text(b) ? nullptr : b->first, fn, u);
+    }
+}
+
+static void keep_box_style(const embi_box *b, void *u)
+{
+    (void)u;
+    keep_style(b->style);
+}
+
+/* The styles the walk looks up: a box's whose element does not hold it (a generated or anonymous box, or a box whose element
+ * has another style now). */
+static void note_held(const embi_box *b, void *u)
+{
+    if (b->style != nullptr && (b->pe != 0 || b->el == nullptr || b->el->style != b->style)) {
+        (void)embi_hashmap_put(u, (uint64_t)(uintptr_t)b->style, 1);
+    }
+}
+
+typedef struct grave_check {
+    uint32_t bad;           /* boxes whose style only the test holds, and walks whose grave is not the expected one */
+    char first[160];        /* what the first of them was */
+    uint32_t walks, kept, released;
+    uint32_t held_then_released; /* styles a walk kept that a later walk released */
+    uint32_t back, back_held;    /* styles a walk released that came back to the grave in a later walk (and were kept) */
+    uint32_t grew, shrank;       /* walks whose table was larger, or smaller, than the last walk's */
+    uint32_t after_full;         /* walks after a full build whose table was the one of the walks before it */
+    uint32_t wrapped;            /* walks that made the table again because the stamps ran out */
+    uint32_t last_cap, last_gen;
+    uint64_t last_full;
+    embi_hashmap last_kept, ever_released;
+} grave_check;
+
+static void flag(grave_check *gc, const char *what, const char *why)
+{
+    if (gc->bad++ == 0) {
+        SDL_snprintf(gc->first, sizeof gc->first, "after %s: %s", what, why);
+    }
+}
+
+static void count_box(const embi_box *b, void *u)
+{
+    grave_check *gc = u;
+    const embi_style *s = b->style;
+    if (s == nullptr) {
+        return;
+    }
+    uint64_t v = 0;
+    uint32_t mine = embi_hashmap_get(&g_mine, (uint64_t)(uintptr_t)s, &v) ? 1u : 0u;
+    if (s->refs <= mine) {
+        gc->bad++; /* (a style a box holds that nothing but the test does: the walk released it) */
+        if (gc->bad == 1u) {
+            SDL_snprintf(gc->first, sizeof gc->first, "a box holds a released style");
+        }
+    }
+}
+
+/* After an update: every style a box holds is held by something besides the test; and when the update walked, the grave is
+ * what a walk with a table of its own leaves: the first entry of each style of the grave before it that a box holds, in
+ * their order. */
+static void check_grave(lh *h, grave_check *gc, uint64_t walks0, uint32_t hooks0, const char *what)
+{
+    const embi_lay_doc *ld = state(h);
+    each_box(ld->root_box, count_box, gc);
+    const uint64_t walked = ld->grave_walks - walks0;
+    if (walked != (uint64_t)(g_hooks - hooks0) || walked > 1u) {
+        flag(gc, what, "the walks and the calls at their start differ");
+        return;
+    }
+    if (walked == 0u) {
+        return;
+    }
+    gc->walks++;
+    embi_hashmap held, seen;
+    embi_hashmap_init(&held);
+    embi_hashmap_init(&seen);
+    each_box(ld->root_box, note_held, &held);
+    const uint32_t n = embi_style_grave_count(h->style, h->doc);
+    uint32_t k = 0;
+    uint64_t v = 0;
+    for (uint32_t i = 0; i < g_npre; i++) {
+        const uint64_t key = (uint64_t)(uintptr_t)g_pre[i];
+        if (embi_hashmap_get(&gc->ever_released, key, &v)) {
+            gc->back++;
+        }
+        if (embi_hashmap_get(&held, key, &v) && embi_hashmap_put(&seen, key, 1)) {
+            if (k >= n || embi_style_grave_at(h->style, h->doc, k) != g_pre[i]) {
+                flag(gc, what, "a style a box holds left the grave, or the grave is out of order");
+            }
+            k++;
+        }
+    }
+    if (k != n) {
+        flag(gc, what, "the grave keeps a style no box holds, or one twice");
+    }
+    gc->kept += n;
+    gc->released += g_npre - n;
+    for (uint32_t i = 0; i < g_npre; i++) {
+        const uint64_t key = (uint64_t)(uintptr_t)g_pre[i];
+        if (embi_hashmap_get(&seen, key, &v)) {
+            if (embi_hashmap_get(&gc->ever_released, key, &v)) {
+                gc->back_held++;
+            }
+        } else {
+            if (embi_hashmap_get(&gc->last_kept, key, &v)) {
+                gc->held_then_released++;
+            }
+            (void)embi_hashmap_put(&gc->ever_released, key, 1);
+        }
+    }
+    embi_hashmap_clear(&gc->last_kept);
+    for (uint32_t i = 0; i < n; i++) {
+        (void)embi_hashmap_put(&gc->last_kept, (uint64_t)(uintptr_t)embi_style_grave_at(h->style, h->doc, i), 1);
+    }
+    if (gc->last_cap != 0u) {
+        gc->grew += ld->grave_cap > gc->last_cap ? 1u : 0u;
+        gc->shrank += ld->grave_cap < gc->last_cap ? 1u : 0u;
+        gc->after_full += ld->n_full != gc->last_full && ld->grave_cap == gc->last_cap && ld->grave_gen > 1u ? 1u : 0u;
+        gc->wrapped += gc->last_gen == UINT32_MAX && ld->grave_gen == 1u && ld->grave_cap == gc->last_cap ? 1u : 0u;
+    }
+    gc->last_cap = ld->grave_cap;
+    gc->last_gen = ld->grave_gen;
+    gc->last_full = ld->n_full;
+    embi_hashmap_free(&held);
+    embi_hashmap_free(&seen);
+}
+
+/* The table of the walks stays with the document from one walk to the next, its slots stamped with the walk that filled
+ * them. Over many updates that each walk (a slack of one), with rows built again (their generated boxes hold the old rows'
+ * styles while the rows are taken back, and let them go when the rows are built new), rows put in and taken out (the grave
+ * grows past the table and shrinks below it), classes going back and forth (the same styles come back to the grave), full
+ * builds (the grave is emptied, the table kept) and the stamps running out, then many walks of a few new styles at a table
+ * size that stays (every slot ends up with a key of an earlier walk; a lookup that took such a slot for a full one would
+ * never end): after each update every style a box holds is alive, and each walk leaves the grave a walk with a table of its
+ * own would. */
+EMB_TEST(the_grave_table_kept_across_walks_releases_only_the_styles_no_box_holds)
+{
+    g_page = k_grave;
+    lh h = make(k_grave);
+    embi_hashmap_init(&g_mine);
+    g_npre = 0;
+    g_hooks = 0;
+    grave_check gc;
+    SDL_memset(&gc, 0, sizeof gc);
+    embi_hashmap_init(&gc.last_kept);
+    embi_hashmap_init(&gc.ever_released);
+    embi_lay_set_grave_test(1, grave_walk_starts, &h);
+    g_rng = 7u;
+    row_spec rows[32];
+    init_rows(rows, 32);
+    uint32_t nrows = 12;
+    build(&h, rows, nrows, nullptr);
+    (void)embi_layout_document(h.eng, h.doc);
+    build(&h, rows, nrows, nullptr);
+    (void)embi_layout_document(h.eng, h.doc);
+    static const char *const k_cls[4] = {"t", "t a", "t b", "t a c"};
+    uint32_t tcls[8] = {0};
+    bool wide = false;
+    char what[64];
+    const int frames = 600;
+    for (int f = 0; f < frames; f++) {
+        embi_lay_doc *ld = state(&h);
+        each_box(ld->root_box, keep_box_style, nullptr);
+        switch (rnd(12)) {
+        case 0:
+            nrows = 2u + rnd(31); /* (the grave grows past the table or shrinks below it) */
+            build(&h, rows, nrows, nullptr);
+            break;
+        case 1: {
+            /* (that row is built new: its old boxes go, and the styles they held) */
+            uint32_t r = rnd(nrows);
+            rows[r].hi = !rows[r].hi;
+            build(&h, rows, nrows, nullptr);
+            break;
+        }
+        case 2: {
+            uint32_t r = rnd(nrows);
+            rows[r].scroll = !rows[r].scroll;
+            build(&h, rows, nrows, nullptr);
+            break;
+        }
+        case 3:
+        case 4: {
+            uint32_t k = 1u + rnd(8);
+            for (uint32_t i = 0; i < k; i++) {
+                uint32_t t = rnd(8);
+                char id[8];
+                SDL_snprintf(id, sizeof id, "t%u", t);
+                tcls[t] = (tcls[t] + 1u + rnd(3)) % 4u;
+                set_attr(&h, by_id(&h, id), "class", k_cls[tcls[t]]);
+            }
+            break;
+        }
+        case 5:
+            wide = !wide;
+            set_attr(&h, by_id(&h, "side"), "class", wide ? "w b" : "w");
+            break;
+        case 6:
+            drag(&h, 150 + (int)rnd(120));
+            break;
+        case 7:
+            drag(&h, 150 + (int)rnd(120));
+            build(&h, rows, nrows, nullptr);
+            break;
+        case 8:
+            if (rnd(4) == 0) {
+                ld->force_full = true; /* (the grave is emptied; the table stays for the next walk) */
+            }
+            build(&h, rows, nrows, nullptr);
+            break;
+        default:
+            build(&h, rows, nrows, nullptr); /* (the rows are taken back: their generated boxes hold the old styles) */
+            break;
+        }
+        if (f >= frames / 2 && f < frames / 2 + 60 && f % 2 == 0) {
+            /* (this walk stamps its slots with the last stamp there is, and the walk after it makes the table again) */
+            ld->grave_gen = UINT32_MAX - 1u;
+        }
+        const uint64_t walks0 = ld->grave_walks;
+        const uint32_t hooks0 = g_hooks;
+        (void)embi_layout_document(h.eng, h.doc);
+        SDL_snprintf(what, sizeof what, "frame %d", f);
+        check_grave(&h, &gc, walks0, hooks0, what);
+        if (f % 50 == 49) {
+            EMB_CHECK(matches_uncached(&h, k_grave, what));
+        }
+    }
+    /* Walks of a few new styles each (an element's colour, and its generated boxes'), at a table size that stays: the slots
+     * of the earlier walks keep their keys, and every slot has had one long before the end. */
+    const uint32_t walks_mid = gc.walks;
+    uint32_t cap = 0, same_cap = 0;
+    for (int f = 0; f < 120; f++) {
+        each_box(state(&h)->root_box, keep_box_style, nullptr);
+        char st[48];
+        SDL_snprintf(st, sizeof st, "color:rgb(%d,%d,0)", f, 255 - f);
+        set_attr(&h, by_id(&h, f % 2 != 0 ? "t1" : "t0"), "style", st);
+        const uint64_t walks0 = state(&h)->grave_walks;
+        const uint32_t hooks0 = g_hooks;
+        (void)embi_layout_document(h.eng, h.doc);
+        SDL_snprintf(what, sizeof what, "the colour of frame %d", f);
+        check_grave(&h, &gc, walks0, hooks0, what);
+        same_cap += state(&h)->grave_cap == cap ? 1u : 0u;
+        cap = state(&h)->grave_cap;
+    }
+    EMB_CHECK(matches_uncached(&h, k_grave, "the colours"));
+    printf("  %u walks of new colours, %u of them at the table size of the walk before\n", gc.walks - walks_mid, same_cap);
+    EMB_CHECK(gc.walks - walks_mid >= 100u && same_cap >= 100u);
+    printf("  %u walks: %u entries kept, %u released; %u styles kept by a walk and released by a later one, %u released "
+           "that came back to the grave (%u of them kept); the table larger %u times, smaller %u times, kept across a full "
+           "build %u times, made again for its stamps %u times; %u styles held by the test\n",
+           gc.walks, gc.kept, gc.released, gc.held_then_released, gc.back, gc.back_held, gc.grew, gc.shrank, gc.after_full,
+           gc.wrapped, embi_hashmap_len(&g_mine));
+    if (gc.bad != 0u) {
+        printf("  %u failures, the first %s\n", gc.bad, gc.first);
+    }
+    EMB_CHECK_EQ_INT(gc.bad, 0);
+    EMB_CHECK(gc.walks >= 300u && gc.kept > 0u && gc.released > 0u && gc.held_then_released > 0u);
+    EMB_CHECK(gc.back > 0u && gc.grew > 0u && gc.shrank > 0u && gc.after_full > 0u && gc.wrapped > 0u);
+    embi_lay_set_grave_test(0, nullptr, nullptr);
+    embi_hashmap_iter it = embi_hashmap_iter_begin(&g_mine);
+    uint64_t key = 0, val = 0;
+    while (embi_hashmap_iter_next(&it, &key, &val)) {
+        embi_style_unref(h.style, (const embi_style *)(uintptr_t)key);
+    }
+    embi_hashmap_free(&g_mine);
+    embi_hashmap_free(&gc.last_kept);
+    embi_hashmap_free(&gc.ever_released);
+    SDL_free(g_pre);
+    g_pre = nullptr;
+    g_pre_cap = 0;
     done(&h);
 }
 

@@ -670,6 +670,17 @@ static float nonflex_sum(const gtrack *t, uint32_t n, float gap)
 /* Maximize, expand and stretch against a definite space. */
 static void finish_definite(gtrack *t, uint32_t n, float gap, float avail, bool stretch)
 {
+    if (stretch && n == 1 && !t[0].collapsed && t[0].maxk == GTK_AUTO) {
+        /* One auto track that stretches: maximize takes it toward its growth limit and stretching the rest of the way, so
+         * it ends at the space (or stays at a larger base size) whatever its growth limit, which need not be known (an
+         * item's max-content contribution is NaN when grid.c row_skip left it out). The steps would end within their
+         * tolerance (GT_EPS) of the space, by the limit they went through; this size is the space, whether the item was
+         * measured or not. */
+        if (t[0].base < avail) {
+            t[0].base = avail;
+        }
+        return;
+    }
     float sum = embi_grid_span_size(t, 0, n, gap);
     embi_grid_maximize(t, n, avail - sum);
     embi_grid_expand_flex(t, n, avail - nonflex_sum(t, n, gap));

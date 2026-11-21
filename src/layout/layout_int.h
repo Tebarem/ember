@@ -268,6 +268,14 @@ typedef struct embi_lay_doc {
      * because the grave had not grown by its slack (grave_slack) since */
     uint32_t grave_left;
     uint64_t grave_walks, grave_skips;
+    /* The table of those walks (layout.c grave_set), kept from one to the next: a list rebuilt on every frame walks every
+     * frame or two, and a slot is empty unless its stamp is the walk's */
+    struct embi_grave_slot {
+        const embi_style *key;
+        uint32_t gen;
+        bool held;
+    } *grave_tab;
+    uint32_t grave_cap, grave_gen;
     embi_arena fa;   /* fragments */
     embi_frag *free_frag;  /* recycled fragments (block.c): an intrusive list through `next` */
     embi_frag *free_inl, *free_line, *free_text; /* ... of the smaller tiers (the layout cache recycles them) */
@@ -412,6 +420,7 @@ typedef struct embi_lay_doc {
     uint64_t adopt_total, adopted_boxes; /* ... since the state was made, and their boxes */
     uint64_t adopt_in_place; /* ... of them the old child at the new one's place (no index of the digests was made for it) */
     bool adopt_same;                     /* every child of that update took the old child at its place */
+    uint64_t grid_row_skips; /* grid items whose measuring layout the row sizing did without (grid.c row_skip) */
     struct embi_lay_chg *chg; /* what the runs changed since the paint module last looked (lchange.c) */
 } embi_lay_doc;
 
@@ -978,6 +987,11 @@ bool embi_lay_height_independent(const embi_lctx *c, embi_box *b);
  * gutters its last layout in the run needed (block.c): the result of a later layout of such a subtree can depend on which
  * layouts of it came before. The marks are made once per layout run (lcache.c). */
 bool embi_lay_gutter_below(const embi_lctx *c, const embi_box *b);
+/* Saves the gutter flags of the scroll containers of b's subtree before a layout of b that only measures it, and puts them
+ * back after it (t0: what embi_lay_gut_save gave), so that the layout that places b does not depend on whether it was
+ * measured first (lcache.c). */
+uint32_t embi_lay_gut_save(const embi_lctx *c, embi_box *b);
+void embi_lay_gut_restore(const embi_lctx *c, embi_box *b, uint32_t t0);
 
 /* Flex containers (flex.c, W3e). embi_lay_flex lays out the container as a block box whose content
  * is the flex layout: block_pass (block.c) calls embi_flex_content for the content of a flex
@@ -1181,6 +1195,13 @@ static inline bool embi_lay_disp_is_li(uint16_t kw)
            kw == EMBI_KW__internal_flow_root_list_item || kw == EMBI_KW__internal_inline_flow_root_list_item;
 }
 
+/* Test switch: enables or disables the row sizing of a grid without the measuring layouts it does not read (grid.c
+ * row_skip; on by default). */
+void embi_lay_set_grid_row_skip_enabled(bool on);
+/* Test switch: the growth of the grave past which an update walks the boxes for the styles they hold, for every document
+ * (layout.c release_grave_unused; 0: the default, which follows the tree), and a function called at the start of every
+ * walk, before it releases anything (nullptr: none). */
+void embi_lay_set_grave_test(uint32_t slack, void (*hook)(void *user), void *user);
 /* Test switch: enables or disables the partial relayout (overrides EMBER_NO_PARTIAL_RELAYOUT). */
 void embi_lay_set_partial_enabled(bool on);
 /* position.c: the final pass over a detached fragment subtree, and the offset a relative box gives its fragment. */
