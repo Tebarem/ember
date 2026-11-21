@@ -526,14 +526,16 @@ static const char gen_src[] =
      * ancestors join; garbage trees of the same kind hold young wrappers only, and a minor collection's search for a marked
      * wrapper in one runs over its budget (few wrappers are listed yet). */
     "var big = [], uid = 0;"
+    /* (several garbage trees in a row, made in a call: a stale stack slot can keep the last one's wrappers marked) */
+    "function gtree() { var g = document.createElement('div'); g.innerHTML = '<p><i></i></p>'.repeat(900);"
+    "  g.lastChild.lastChild.y = 1; }"
     "for (var it = 0; it < 14; it++) { var root = document.createElement('div');"
     "  root.innerHTML = '<p><i></i><b></b></p>'.repeat(2500); var leaf = root.lastChild.lastChild;"
     "  leaf.mark = 'm' + (++uid); big.push(leaf); if (big.length > 4) big.shift(); root = null;"
     "  var junk = []; for (var k = 0; k < 6000; k++) junk.push({k: k, s: 'j' + k}); junk = null;"
     "  var h = big[(it * 3) % big.length]; var n = h.parentNode, d = 0;"
     "  while (n && d < 4) { if (n.stamp === undefined) n.stamp = h.mark + '.' + d; n = n.parentNode; d++; }"
-    "  var g2 = document.createElement('div'); g2.innerHTML = '<p><i></i></p>'.repeat(900); g2.lastChild.lastChild.y = 1;"
-    "  g2 = null; junk = []; for (var k = 0; k < 3000; k++) junk.push({k: k}); junk = null; }"
+    "  gtree(); gtree(); gtree(); junk = []; for (var k = 0; k < 3000; k++) junk.push({k: k}); junk = null; }"
     "for (var round = 0; round < 60; round++) {"
     "  for (var i = 0; i < 150; i++) { var r = tree(round * 1000 + i);"
     "    if (i % 5 == 0) held.push(r.lastChild);"
