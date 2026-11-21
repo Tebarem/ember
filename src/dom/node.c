@@ -350,16 +350,9 @@ static bool subtree_held(const embi_node *root)
     return false;
 }
 
-void embi_destroy_detached(embi_node *root)
+/* Frees the subtree of a detached, non-document root. */
+static void destroy_tree(embi_node *root)
 {
-    /* Only detached, non-document nodes can be freed. Anything else is a caller error. */
-    EMBI_ASSERT(root->parent == nullptr && root->type != EMBI_NODE_DOCUMENT);
-    if (root->parent || root->type == EMBI_NODE_DOCUMENT) {
-        return;
-    }
-    if (subtree_held(root)) {
-        return;
-    }
     /* Post-order: descend to a leaf, free it, then continue with the next sibling or the parent. */
     embi_node *n = root;
     for (;;) {
@@ -376,6 +369,29 @@ void embi_destroy_detached(embi_node *root)
         }
         n = nx ? nx : p;
     }
+}
+
+void embi_destroy_detached(embi_node *root)
+{
+    /* Only detached, non-document nodes can be freed. Anything else is a caller error. */
+    EMBI_ASSERT(root->parent == nullptr && root->type != EMBI_NODE_DOCUMENT);
+    if (root->parent || root->type == EMBI_NODE_DOCUMENT) {
+        return;
+    }
+    if (subtree_held(root)) {
+        return;
+    }
+    destroy_tree(root);
+}
+
+void embi_destroy_detached_unheld(embi_node *root)
+{
+    EMBI_ASSERT(root->parent == nullptr && root->type != EMBI_NODE_DOCUMENT);
+    if (root->parent || root->type == EMBI_NODE_DOCUMENT) {
+        return;
+    }
+    EMBI_ASSERT(!subtree_held(root));
+    destroy_tree(root);
 }
 
 /* True when no node under root (template contents included) has a wrapper. */

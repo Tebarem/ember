@@ -137,6 +137,13 @@ static embi_js_object *species_create(embi_js_runtime *rt, embi_js_object *o, do
     return embi_js_array_species_create(rt, o, len);
 }
 
+/* species_create with room for the first cap elements in the result's cell (a hint: an Array of len 0 that the caller
+ * fills up to about cap, such as the results of filter and flat). */
+static embi_js_object *species_create_cap(embi_js_runtime *rt, embi_js_object *o, double cap)
+{
+    return embi_js_array_species_create_cap(rt, o, 0.0, cap <= EMBI_JS_ARRAY_INLINE_MAX ? (uint32_t)cap : 0);
+}
+
 /* The length of an object's array-like view. Returns false when it throws. */
 static bool length_of(embi_js_runtime *rt, embi_js_object *o, double *len)
 {
@@ -211,7 +218,7 @@ static embi_js_value iterate(embi_js_realm *r, embi_js_value this_v, int argc,
     if (kind == IT_MAP) {
         out = species_create(rt, o, len);
     } else if (kind == IT_FILTER) {
-        out = species_create(rt, o, 0.0);
+        out = species_create_cap(rt, o, len);
     }
     if (kind == IT_MAP || kind == IT_FILTER) {
         if (!out) {
@@ -1438,7 +1445,7 @@ static embi_js_value proto_flat(embi_js_realm *r, embi_js_value this_v, int argc
             depth = 0.0;
         }
     }
-    embi_js_object *a = species_create(rt, o, 0.0);
+    embi_js_object *a = species_create_cap(rt, o, len);
     if (!a) {
         return EXC;
     }
@@ -2471,7 +2478,7 @@ static embi_js_value array_iter_next(embi_js_realm *r, embi_js_value this_v, int
     if (kind == 1) {
         return embi_js_iter_result_new(rt, v, false);
     }
-    embi_js_object *pair = embi_js_array_create_default(rt, 0.0);
+    embi_js_object *pair = embi_js_array_create_default_cap(rt, 0.0, 2);
     if (!embi_js_obj_create_index_fast(rt, pair, 0, embi_js_number(idx)) &&
         embi_js_create_data_property(rt, pair, embi_js_key_from_index(0), embi_js_number(idx)) ==
             EMBI_JS_THREW) {

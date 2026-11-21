@@ -360,6 +360,9 @@ embi_node *embi_clone_node(embi_node *node, bool deep);
 embi_node *embi_import_node(embi_document *doc, embi_node *node, bool deep);
 /* Frees a detached subtree (parent must be nullptr; documents are not allowed). */
 void embi_destroy_detached(embi_node *node);
+/* The same for a caller that walked the subtree already and found no node held by a MutationObserver (EMBI_NF_HELD;
+ * template contents are checked when they are freed): the walk that looks for one is skipped. */
+void embi_destroy_detached_unheld(embi_node *node);
 
 /* textContent. The getter appends into out and returns false when the value is null (documents
  * and doctypes). The setter replaces children (elements and fragments) or data (character data). */

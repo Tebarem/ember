@@ -338,6 +338,8 @@ typedef struct embi_bind_scope {
  * observes it), so it may run on another thread than the one that uses the context. embi_bind_attach_doc then binds the
  * document and starts observing it; a context freed before that has no document. FP2a. */
 [[nodiscard]] embi_bind_ctx *embi_bind_new_detached(embi_js_runtime *rt);
+/* A context attached to another document keeps the wrappers it made for the nodes of the one before, so that document,
+ * like every document the context made wrappers for, is freed only after embi_bind_free. */
 void embi_bind_attach_doc(embi_bind_ctx *c, embi_document *doc);
 /* Releases the realm and the scratch memory. Wrappers become stale: they stop referring to their
  * nodes. Detached subtrees that still have a wrapper are freed with the document. Call before

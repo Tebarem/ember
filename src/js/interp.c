@@ -2947,7 +2947,7 @@ static bool push_frame(embi_js_runtime *rt, embi_js_object *callee, embi_js_code
     }
     if (code->flags & EMBI_JS_CODE_REST) {
         uint32_t k = code->rest_slot;
-        embi_js_object *ra = embi_js_array_create_default(rt, 0);
+        embi_js_object *ra = embi_js_array_create_default_cap(rt, 0, argc > (int)k ? (uint32_t)(argc - (int)k) : 0);
         bool ok = ra != nullptr;
         if (ok && argc > (int)k) {
             embi_js_array_reserve(rt, ra, (uint32_t)(argc - (int)k));
@@ -4717,7 +4717,7 @@ dispatch_top:
         NEXT();
     }
     CASE(NEW_ARRAY) {
-        embi_js_object *a = embi_js_array_create_default(rt, (double)OPERAND(1));
+        embi_js_object *a = embi_js_array_create_default_cap(rt, (double)OPERAND(1), OPERAND(1));
         if (!a) {
             goto throw_;
         }
@@ -5596,7 +5596,7 @@ dispatch_top:
     }
     CASE(ARRAY_FROM_STACK) {
         uint32_t n = OPERAND(1);
-        embi_js_object *a = embi_js_array_create_default(rt, 0);
+        embi_js_object *a = embi_js_array_create_default_cap(rt, 0, n);
         if (!a) {
             goto throw_;
         }

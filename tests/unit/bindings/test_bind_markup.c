@@ -179,8 +179,10 @@ EMB_TEST(markup_cache_follows_the_document_of_the_context)
     EMB_CHECK(e.c->frag_hits == 0 && e.c->frag_misses == 2);
     embi_bind_attach_doc(e.c, e.doc);
     embi_document_unobserve(two, e.c);
-    embi_document_free(two);
+    /* The context still lists the wrappers of x and its child, which are nodes of the second document: it is freed
+     * first, so that it lets go of them while they exist. */
     env_free(e);
+    embi_document_free(two);
 }
 
 /* A selector that names a unique id: the query looks at that element's subtree (or at it alone when the subject names the

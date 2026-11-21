@@ -119,7 +119,8 @@ EMB_TEST(css_small_trees_equal_the_heap_path)
                 memcpy(padded + len, "/*0123456789012345678901234567890123456789*/", 44);
                 dump_cvs(&small, &a, (embi_str){text, (uint32_t)len});
                 dump_cvs(&big, &a, (embi_str){padded, (uint32_t)len + 44});
-                EMB_CHECK(small.len == big.len && memcmp(small.data, big.data, small.len) == 0);
+                /* an empty dump has no buffer, which memcmp must not be given */
+                EMB_CHECK(small.len == big.len && (small.len == 0 || memcmp(small.data, big.data, small.len) == 0));
                 checked++;
             }
         }

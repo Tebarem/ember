@@ -132,14 +132,14 @@ static embi_js_value enumerable_props(embi_js_runtime *rt, embi_js_value v, enum
     int fn = embi_js_obj_plain_enum_props(o, fk, fv);
     if (fn >= 0) {
         /* The same arrays as the steps below build; the values stay reachable through o. */
-        embi_js_object *res = embi_js_array_create_default(rt, 0.0);
+        embi_js_object *res = embi_js_array_create_default_cap(rt, 0.0, (uint32_t)fn);
         if (!res) {
             return EXC;
         }
         for (int i = 0; i < fn; i++) {
             embi_js_value item = kind == ENUM_VALUES ? fv[i] : embi_js_key_to_value(rt, fk[i]);
             if (kind == ENUM_ENTRIES) {
-                embi_js_object *pair = embi_js_array_create_default(rt, 0.0);
+                embi_js_object *pair = embi_js_array_create_default_cap(rt, 0.0, 2);
                 if (!pair) {
                     return EXC;
                 }
@@ -160,7 +160,7 @@ static embi_js_value enumerable_props(embi_js_runtime *rt, embi_js_value v, enum
     if (!keys) {
         return EXC;
     }
-    embi_js_object *res = embi_js_array_create_default(rt, 0.0);
+    embi_js_object *res = embi_js_array_create_default_cap(rt, 0.0, n);
     if (!res) {
         return EXC;
     }
@@ -189,7 +189,7 @@ static embi_js_value enumerable_props(embi_js_runtime *rt, embi_js_value v, enum
             if (kind == ENUM_VALUES) {
                 item = val;
             } else {
-                embi_js_object *pair = embi_js_array_create_default(rt, 2.0);
+                embi_js_object *pair = embi_js_array_create_default_cap(rt, 2.0, 2);
                 if (!pair) {
                     return EXC;
                 }
@@ -414,7 +414,7 @@ static embi_js_value own_names(embi_js_realm *r, embi_js_value v, bool symbols)
     if (!keys) {
         return EXC;
     }
-    embi_js_object *res = embi_js_array_create_default(rt, 0.0);
+    embi_js_object *res = embi_js_array_create_default_cap(rt, 0.0, n);
     if (!res) {
         return EXC;
     }

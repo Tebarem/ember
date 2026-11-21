@@ -31,6 +31,12 @@
 #define EMBI_JS_OBJ_PACKED 0x1000u      /* J5e: an array with no hole below elements_len (object.c) */
 #define EMBI_JS_OBJ_WATCHED 0x4000u     /* J5e: an intrinsic whose stores can clear a protector (object.c) */
 #define EMBI_JS_OBJ_LAZY_PROTO 0x2000u  /* J5n2: a function whose `prototype` object is created on first use (see below) */
+/* The dense elements block lies in the object's own cell, after the struct, instead of in a separate allocation: a small
+ * array made with its size known (embi_js_array_create_cap) needs no allocation of its own and nothing freed when it
+ * dies. The block moves out to the heap (and the flag clears) when it grows past the capacity it was made with. */
+#define EMBI_JS_OBJ_INLINE_ELEMS 0x0010u
+/* The largest capacity embi_js_array_create_cap keeps in the cell (the cell is then 96 + 8 + 8 * 14 = 216 bytes). */
+#define EMBI_JS_ARRAY_INLINE_MAX 14u
 #define EMBI_JS_OBJ_INLINE_SLOTS 4u
 
 /* Protector bits (rt->protect). All set at creation and only cleared.
@@ -377,6 +383,12 @@ void embi_js_obj_ic_add(embi_js_runtime *rt, embi_js_object *o, embi_js_shape *n
 [[nodiscard]] embi_js_object *embi_js_array_create(embi_js_runtime *rt, double len,
                                                    embi_js_value proto);
 [[nodiscard]] embi_js_object *embi_js_array_create_default(embi_js_runtime *rt, double len);
+/* ArrayCreate(len, proto) for a caller that knows how many elements it will store first: up to EMBI_JS_ARRAY_INLINE_MAX
+ * of them are kept in the array's own cell (EMBI_JS_OBJ_INLINE_ELEMS). cap 0, or above the limit, is embi_js_array_create.
+ * Only the storage differs: the array is the same object either way. */
+[[nodiscard]] embi_js_object *embi_js_array_create_cap(embi_js_runtime *rt, double len, embi_js_value proto,
+                                                       uint32_t cap);
+[[nodiscard]] embi_js_object *embi_js_array_create_default_cap(embi_js_runtime *rt, double len, uint32_t cap);
 /* Wrapper object for a Boolean, Number, String or Symbol primitive (ToObject). Never throws. */
 [[nodiscard]] embi_js_object *embi_js_primitive_wrapper_new(embi_js_runtime *rt,
                                                             embi_js_value prim);

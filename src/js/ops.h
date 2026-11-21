@@ -193,5 +193,9 @@ int embi_js_with_has_binding(embi_js_runtime *rt, embi_js_object *obj, embi_js_k
 embi_js_value embi_js_species_constructor(embi_js_runtime *rt, embi_js_object *o,
                                           embi_js_value default_ctor);
 /* ArraySpeciesCreate(original, length). Returns the new object or nullptr when it throws. */
+/* ArraySpeciesCreate whose result keeps cap elements in its own cell when it is an ordinary Array (see
+ * embi_js_array_create_cap): a hint for the elements the caller stores first, which does not change the result. */
+embi_js_object *embi_js_array_species_create_cap(embi_js_runtime *rt, embi_js_object *original, double len,
+                                                 uint32_t cap);
 embi_js_object *embi_js_array_species_create(embi_js_runtime *rt, embi_js_object *original,
                                              double len);

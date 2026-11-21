@@ -917,10 +917,13 @@ void embi_bind_trace(embi_js_object *o, embi_js_tracer *t)
 }
 
 /* Detaches the records of every wrapped node of the tree under n (template contents included)
- * from their nodes, ahead of freeing the tree. */
-static void release_tree_wrappers(embi_node *n)
+ * from their nodes, ahead of freeing the tree. Returns true when a node of the tree (template contents not counted) is
+ * held by a MutationObserver (EMBI_NF_HELD), which keeps the tree allocated. */
+static bool release_tree_wrappers(embi_node *n)
 {
+    bool held = false;
     for (embi_node *x = n; x; x = embi_next_in_tree(n, x)) {
+        held = held || (x->flags & EMBI_NF_HELD) != 0;
         if (x->wrapper) {
             embi_bind_obj *w = x->wrapper;
             w->ptr = nullptr;
@@ -929,10 +932,11 @@ static void release_tree_wrappers(embi_node *n)
         if (x->type == EMBI_NODE_ELEMENT) {
             embi_element *el = (embi_element *)x;
             if (el->attrs && el->attrs->content) {
-                release_tree_wrappers(el->attrs->content);
+                (void)release_tree_wrappers(el->attrs->content);
             }
         }
     }
+    return held;
 }
 
 void embi_bind_finalize(embi_js_object *o)
@@ -957,8 +961,9 @@ void embi_bind_finalize(embi_js_object *o)
              * stop referring to it first. */
             if (!node_rooted(root) && root->parent == nullptr &&
                 root->type != EMBI_NODE_DOCUMENT) {
-                release_tree_wrappers(root);
-                embi_destroy_detached(root);
+                if (!release_tree_wrappers(root)) {
+                    embi_destroy_detached_unheld(root);
+                }
             }
         }
     }
