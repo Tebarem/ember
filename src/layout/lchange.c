@@ -18,16 +18,22 @@
  *     out; a paint-only change keeps the boxes, whose styles are refreshed in place, and only this tells paint about it. A change
  *     of only the geometry an element gives its content puts in only the boxes that hold the element's style (change_stays_own):
  *     a box below whose style changed with it is listed in the change set as its element's own change, and one whose layout
- *     changed is laid out again or changed in place;
- * Every box above one in the record is put in it too, so a box that is not in it has nothing below it that is.
+ *     changed is laid out again or changed in place. A change of only an element's children does the same: a child
+ *     inserted has boxes built, which are laid out, and a kept child is in the record when it is laid out again or changed in
+ *     place (one only placed again is not: see below). Under a ::first-line or a ::first-letter (of the element or one above
+ *     it), whose line may pass into the element's first in-flow block and change what paint styles from it, the whole
+ *     subtree goes in;
+ * Every box above one in the record is put in it too, so a box that is not in it has nothing below it that is. The record
+ * keeps why a box is in it (CHG_LAID, CHG_OTHER): embi_layout_change_of tells a box that was only laid out (EMBI_LCH_LAID)
+ * from one whose style, element or fragment changed otherwise.
  *
  * What does not put a box in the record: the layout of a parent placing a child that the layout cache gave back. It moves the
  * child's fragment and may set its size, margins and flags (flex.c and grid.c stretch an item whose content does not read
  * its height without laying it out again; position.c sets the height an absolutely positioned box fills; every container
  * sets the margins of its children), and the cache may give back another fragment of the box (another of its layouts, from an
  * earlier run). The fragments below such a box are those its layout made, as that layout left them. Paint finds the parts it
- * keeps by fragment and compares the record of each part's own fragment (embi_pshape), so the record leaves these out: the
- * flex and grid items of a container laid out again would be in it on every move of a drag.
+ * keeps by box, with the fragment each had, and compares the record of each part's own fragment (embi_pshape), so the record
+ * leaves these out: the flex and grid items of a container laid out again would be in it on every move of a drag.
  *
  * A layout that does not keep the fragments (the tree built again, or the layout cache dropped) makes the whole record "all":
  * then nothing is known until the next clear. So does a record that grows past its bound.
@@ -41,6 +47,11 @@
 typedef struct embi_lay_chg embi_lay_chg;
 
 enum { CHG_MAX_BOXES = 1u << 18, CHG_MAX_SNAPS = 1u << 16 };
+
+/* Why a box is in the record, next to the EMBI_LCH_* bits of the map: laid out (CHG_LAID), or changed some other way (a
+ * style, element or attribute change, a fragment changed in place: CHG_OTHER). embi_layout_change_of reports EMBI_LCH_LAID for
+ * a box that was only laid out. */
+enum { CHG_LAID = 16, CHG_OTHER = 32 };
 
 typedef struct chg_snap {
     embi_frag *f;
@@ -56,7 +67,7 @@ typedef struct chg_snap {
 struct embi_lay_chg {
     bool all;
     uint64_t serial;
-    embi_hashmap boxes;   /* embi_box * -> EMBI_LCH_SELF | EMBI_LCH_BELOW */
+    embi_hashmap boxes;   /* embi_box * -> EMBI_LCH_SELF | EMBI_LCH_BELOW, with CHG_LAID | CHG_OTHER for a SELF one */
     embi_hashmap snapped; /* fragment address (+1 for its side record) -> 1: a copy is kept in snaps */
     EMBI_VEC(chg_snap) snaps;
     embi_layout_changes_stats st;
@@ -120,18 +131,19 @@ static uint32_t bits_of(const embi_lay_chg *r, const embi_box *b)
     return embi_hashmap_get(&r->boxes, box_key(b), &v) ? (uint32_t)v : 0u;
 }
 
-/* Puts b in the record, and the boxes above it as BELOW. */
-static void mark(embi_lay_chg *r, const embi_box *b)
+/* Puts b in the record for the reason why (CHG_LAID or CHG_OTHER), and the boxes above it as BELOW. */
+static void mark(embi_lay_chg *r, const embi_box *b, uint32_t why)
 {
     if (r->all || b == nullptr) {
         return;
     }
     bool added = false;
     uint64_t *v = embi_hashmap_ref(&r->boxes, box_key(b), 0, &added);
-    if ((*v & EMBI_LCH_SELF) != 0) {
+    const bool was = (*v & EMBI_LCH_SELF) != 0;
+    *v |= EMBI_LCH_SELF | why;
+    if (was) {
         return;
     }
-    *v |= EMBI_LCH_SELF;
     for (const embi_box *p = b->parent; p != nullptr; p = p->parent) {
         v = embi_hashmap_ref(&r->boxes, box_key(p), 0, &added);
         if ((*v & EMBI_LCH_BELOW) != 0) {
@@ -151,7 +163,7 @@ void embi_lay_chg_laid(embi_lay_doc *ld, const embi_box *b)
         return;
     }
     r->st.laid++;
-    mark(r, b);
+    mark(r, b, CHG_LAID);
 }
 
 /* The bytes of the record of fragment f (its tier). */
@@ -204,7 +216,7 @@ void embi_lay_chg_keep(embi_lay_doc *ld, embi_frag *f, bool ext)
     if (ext) {
         const embi_fext *x = embi_frag_ext(f);
         if (x == nullptr) {
-            mark(r, b);
+            mark(r, b, CHG_OTHER);
             return;
         }
         s.u.x = *x;
@@ -240,7 +252,7 @@ static void resolve(embi_lay_chg *r)
         }
         if (differ) {
             r->st.differ++;
-            mark(r, s->box);
+            mark(r, s->box, CHG_OTHER);
         }
     }
     embi_hashmap_clear(&r->snapped);
@@ -293,9 +305,12 @@ static void mark_element(embi_lay_chg *r, const embi_element *el, bool own_only)
             }
             own = a->el == el;
         }
-        if (own && (bits_of(r, b) & EMBI_LCH_SELF) == 0) {
-            r->st.styled++;
-            mark(r, b);
+        if (own) {
+            const uint32_t v = bits_of(r, b);
+            r->st.styled += (v & EMBI_LCH_SELF) == 0 ? 1u : 0u;
+            if ((v & CHG_OTHER) == 0) {
+                mark(r, b, CHG_OTHER);
+            }
         }
         if (!embi_box_is_text(b) && b->first != nullptr) {
             b = b->first;
@@ -306,6 +321,27 @@ static void mark_element(embi_lay_chg *r, const embi_element *el, bool own_only)
         }
         b = b == nullptr || b == top ? nullptr : b->next;
     }
+}
+
+/* Whether el or an element above it has a ::first-line or a ::first-letter (or se is not known): the first line of a block
+ * passes into its first in-flow block, so a change of the children of el can move what is on such a line, which paint styles
+ * from the block above (a margin: layout lays such lines out again). */
+static bool first_line_above(embi_style_engine *se, const embi_element *el)
+{
+    if (se == nullptr) {
+        return true;
+    }
+    for (const embi_node *n = el != nullptr ? &el->base : nullptr; n != nullptr; n = n->parent) {
+        if (n->type != EMBI_NODE_ELEMENT) {
+            continue;
+        }
+        embi_element *e = (embi_element *)(uintptr_t)n;
+        if (embi_style_generated(se, e, EMBI_PE_FIRST_LINE) != nullptr ||
+            embi_style_generated(se, e, EMBI_PE_FIRST_LETTER) != nullptr) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* The properties whose change reaches the boxes below an element only through their layout: the sizes, spacing and placement
@@ -380,7 +416,8 @@ void embi_lay_chg_delta(embi_lay_doc *ld, embi_style_engine *se, const embi_styl
         }
     }
     for (uint32_t i = 0; i < d->norigins && !r->all; i++) {
-        mark_element(r, d->origins[i].el, false);
+        const embi_style_origin *o = &d->origins[i];
+        mark_element(r, o->el, o->bits == EMBI_ORIG_STRUCT && !first_line_above(se, o->el));
     }
 }
 
@@ -417,7 +454,11 @@ uint32_t embi_layout_change_of(const embi_layout_changes *ch, const embi_box *b)
     if (ch == nullptr) {
         return EMBI_LCH_SELF;
     }
-    uint32_t v = bits_of(ch, b);
+    const uint32_t m = bits_of(ch, b);
+    uint32_t v = m & (EMBI_LCH_SELF | EMBI_LCH_BELOW);
+    if ((m & (CHG_LAID | CHG_OTHER)) == CHG_LAID) {
+        v |= EMBI_LCH_LAID;
+    }
     /* The boxes whose fragments the layout of a box above them makes (the inline content of a formatting context, the parts of
      * a table) are not laid out on their own: they changed when that box was laid out. */
     for (const embi_box *a = b; (v & EMBI_LCH_SELF) == 0 && a->parent != nullptr && laid_by_parent(a); a = a->parent) {

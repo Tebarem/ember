@@ -191,6 +191,17 @@ typedef struct embi_pshape {
     uint8_t kind, flags, inl, cut;
 } embi_pshape;
 void embi_pshape_of(const embi_frag *f, embi_pshape *out);
+/* A child of the root fragment of a step 6 unit's part, as the part was made: the fragment (an address: it may be gone), its
+ * place in the root and its shape. A unit whose box was only laid out again, with the same children where they were, is the
+ * same part but for its own painting (incr.c, embi_pkeep_copy). */
+typedef struct embi_pkid {
+    const embi_frag *f;
+    const struct embi_box *box;
+    float x, y;
+    embi_pshape sh;
+} embi_pkid;
+typedef EMBI_VEC(embi_pkid) embi_pkid_vec;
+enum { EMBI_PKID_MAX = 16 };
 typedef struct embi_pseg {
     const embi_frag *f;
     const struct embi_box *box;
@@ -201,12 +212,19 @@ typedef struct embi_pseg {
     uint32_t c0, c1, x0, x1, s0, s1;
     uint32_t u0, u1; /* its writes to the set of unrecorded elements (embi_punrec) */
     uint32_t end;    /* the index after the last part nested in it */
+    uint32_t k0, k1; /* a step 6 unit: the children of its root (embi_pkid), k0 == k1 for none; UINT32_MAX when not noted */
+    /* the box as the part was made (its address may be another box's now: a box the layouts built again is laid out), and
+     * for a unit with its children noted whether it painted nothing itself whatever its size (embi_pb_size_free) */
+    uint16_t bflags;
+    uint8_t bkind, bpe, bfree;
     uint8_t ph, ok;
 } embi_pseg;
 typedef EMBI_VEC(embi_pseg) embi_pseg_vec;
-/* A write to the set of unrecorded elements: the bits clr are cleared and set are set (an entry is made with 1). */
+/* A write to the set of unrecorded elements: the bits clr are cleared and set are set (an entry is made with 1). f is the
+ * fragment el was found from (embi_pb_frag_element): a part copied into another list takes the element from it again. */
 typedef struct embi_punrec {
     const embi_element *el;
+    const embi_frag *f;
     uint8_t clr, set;
 } embi_punrec;
 typedef EMBI_VEC(embi_punrec) embi_punrec_vec;
@@ -291,6 +309,7 @@ typedef struct embi_pst {
     bool ctl_phase_replay;
     embi_pseg_vec *segs;          /* records the parts of the walk (nullptr: not recorded); needs prec and unrec */
     embi_punrec_vec *ulog;        /* ... and the writes to unrec, in order */
+    embi_pkid_vec *kids;          /* ... and the children of the roots of the step 6 units among them */
     uint32_t nrigid;              /* the calls of embi_pb_scroll_rigid so far */
     struct embi_pkeep *keep;      /* incr.c: the parts of the last list that this build may copy instead of walking them */
     /* The box fragments below which collect or gather found nothing (paint.c, bare_note): fragment -> its box | BARE_* bits.
@@ -342,6 +361,12 @@ bool embi_pkeep_kept(embi_pst *p, const struct embi_box *b);
 
 /* Whether the walk's state lets a part be recorded or copied (paint.c). */
 bool embi_pseg_plain(const embi_pst *p);
+/* Whether a step 6 unit's box fragment k paints nothing itself and makes no clip, whatever its size: then what its part holds
+ * does not depend on its size, but for the border box of its own record (paint.c). */
+bool embi_pb_size_free(const embi_pst *p, const embi_frag *k);
+/* Whether self_paint makes a record (EMBI_PR_SELF) for box fragment k painted as a unit in a plain state, and its flags then
+ * (*flags), for a box that paints nothing itself (paint.c). */
+bool embi_pb_self_rec(const embi_pst *p, const embi_frag *k, uint8_t *flags);
 /* makes the call of record r again (into p's list, which must share the tables of the list r was made in). */
 void embi_paint_replay(embi_pst *p, const embi_prec *r);
 /* The element a fragment paints for: the nearest element of its box and the boxes above it (nullptr for none). */

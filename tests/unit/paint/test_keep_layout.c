@@ -1072,4 +1072,276 @@ EMB_TEST(generated_contexts_below_kept_boxes_equal_a_full_build)
     ph_free(&h);
 }
 
+/* ------------------------------------------------------------------ step 6 units laid out again with the same children */
+
+/* A virtual list: absolutely positioned rows in a container whose width a drag of the panel beside it changes. Every row is laid
+ * out again to the new width, but its children (sized by their content) are the fragments the layout cache gives back, where
+ * they were. */
+static void unit_rows_page(char *buf, size_t cap, int n)
+{
+    size_t k = 0;
+    k += (size_t)snprintf(buf + k, cap - k,
+                          "<style>html,body{margin:0} #wrap{display:flex;width:700px} #side{width:var(--w,300px);flex:none}"
+                          "#dock{flex:1;min-width:0;height:300px;overflow:auto;position:relative}"
+                          "#sp{position:relative;height:%dpx} .row{position:absolute;left:0;right:0;height:20px;display:flex;"
+                          "align-items:center;gap:4px;padding-right:6px;white-space:nowrap} .eye{width:18px;height:20px;flex:none}"
+                          ".ico{width:12px;height:12px;flex:none;background:#79c} .name{overflow:hidden;text-overflow:ellipsis}"
+                          ".sel{background:#235} .bd{border-bottom:1px solid #444} .hid{visibility:hidden} .out{outline:1px solid red}"
+                          ".end{justify-content:flex-end}"
+                          "</style><div id=wrap><div id=dock><div id=sp>",
+                          n * 20);
+    for (int i = 0; i < n; i++) {
+        k += (size_t)snprintf(buf + k, cap - k,
+                              "<div id=r%d class=row style=top:%dpx><span class=eye></span><span class=ico></span>"
+                              "<span id=n%d class=name>item %d</span></div>",
+                              i, i * 20, i, i);
+    }
+    (void)snprintf(buf + k, cap - k, "</div></div><div id=side>side</div></div><div id=after>after</div>");
+}
+
+/* A row that paints nothing itself is copied whole (EMBI_LCH_LAID): its own record takes the new width. One with a background,
+ * a border or an outline is painted again, as is one whose children changed. */
+EMB_TEST(a_unit_laid_out_again_with_the_same_children_is_copied)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    char page[16384];
+    unit_rows_page(page, sizeof page, 12);
+    ph h = ph_make(page, "");
+    set_attr(&h, "r3", "class", "row sel");
+    set_attr(&h, "r5", "class", "row bd");
+    set_attr(&h, "r7", "class", "row out");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    set_attr(&h, "side", "style", "--w:340px");
+    embi_paint_keep_stats st = keep_once(&h, c, &out);
+    SDL_Log("rows laid out again: parts %u items %u painted %u laid %u reshaped %u", st.parts, st.items, st.painted, st.laid,
+            st.reshaped);
+    EMB_CHECK(equals_full(&h, &out));
+    EMB_CHECK_EQ_INT((int)st.builds, 1);
+    EMB_CHECK_EQ_INT((int)st.laid, 9); /* all but r3, r5 and r7 */
+    /* one row's child laid out again with the width: that row is painted again (a text that changed is shaped again, which
+     * frees the runs the list names: that build is a full one) */
+    set_attr(&h, "n4", "style", "padding-left:2px");
+    set_attr(&h, "side", "style", "--w:330px");
+    st = keep_once(&h, c, &out);
+    EMB_CHECK(equals_full(&h, &out));
+    EMB_CHECK_EQ_INT((int)st.laid, 8);
+    /* a row that is hidden makes no record of its own: painted again; one that lost its background is copied */
+    set_attr(&h, "r3", "class", "row hid");
+    set_attr(&h, "r5", "class", "row");
+    (void)keep_once(&h, c, &out);
+    set_attr(&h, "side", "style", "--w:310px");
+    st = keep_once(&h, c, &out);
+    EMB_CHECK(equals_full(&h, &out));
+    EMB_CHECK_EQ_INT((int)st.laid, 10);
+    EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - fails0), 0);
+    embi_incr_set_verify(0);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Generated changes of such a list: the container's width, the rows' classes, texts and places, rows replaced by equal new
+ * elements (which the box tree may adopt: a kept box then holds another element), added and removed. Every list equals a full
+ * build and the library's own check (records with their elements and border boxes) finds nothing. */
+EMB_TEST(generated_changes_of_laid_units_equal_a_full_build)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    char page[16384];
+    unit_rows_page(page, sizeof page, 16);
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    static const char *const cls[] = {"row", "row", "row", "row sel", "row bd", "row hid", "row out", "row end"};
+    uint32_t rng = 99u, laid = 0u, added = 0u;
+    for (int step = 0; step < 400; step++) {
+        const int ops = 1 + (int)((rng >> 12) % 2u);
+        for (int op = 0; op < ops; op++) {
+            rng = rng * 1664525u + 1013904223u;
+            const uint32_t r = (rng >> 8) % 10u, i = (rng >> 16) % 16u;
+            char id[16], v[48];
+            if (r < 4) {
+                snprintf(v, sizeof v, "--w:%upx", 200u + (rng >> 4) % 200u);
+                set_attr(&h, "side", "style", v);
+            } else if (r < 6) {
+                snprintf(id, sizeof id, "r%u", i);
+                set_attr(&h, id, "class", cls[(rng >> 5) % 8u]);
+            } else if (r < 7) {
+                snprintf(id, sizeof id, "n%u", i);
+                snprintf(v, sizeof v, "item %u", (rng >> 3) % 50u);
+                (void)embi_text_content_set(&ph_id(&h, id)->base, embi_dstr_from_utf8(h.doc->slab, S(v)));
+            } else if (r < 8) {
+                snprintf(id, sizeof id, "r%u", i);
+                snprintf(v, sizeof v, "top:%upx", ((rng >> 6) % 20u) * 20u);
+                set_attr(&h, id, "style", v);
+            } else if (r < 9) {
+                /* row i replaced by a new element equal to it, which takes its children */
+                snprintf(id, sizeof id, "r%u", i);
+                embi_element *old = ph_id(&h, id), *nd = nullptr;
+                embi_node *par = old->base.parent;
+                EMB_REQUIRE(embi_dom_create_element(h.doc, S("div"), &nd) == EMBI_DOM_OK);
+                for (uint32_t a = 0; a < embi_el_attr_count(old); a++) {
+                    const embi_attr *at = embi_el_attr_at(old, a);
+                    (void)embi_el_set_attribute(nd, embi_atom_str(at->name), at->value);
+                }
+                while (old->base.first_child != nullptr) {
+                    (void)embi_append_child(&nd->base, old->base.first_child);
+                }
+                (void)embi_pre_insert(par, &nd->base, &old->base);
+                (void)embi_remove_child(par, &old->base);
+            } else if (added < 4 && (rng & 1u) != 0) {
+                embi_element *nd = nullptr;
+                EMB_REQUIRE(embi_dom_create_element(h.doc, S("div"), &nd) == EMBI_DOM_OK);
+                (void)embi_el_set_attribute(nd, S("class"), embi_dstr_from_utf8(h.doc->slab, S("row")));
+                (void)embi_append_child(&nd->base, &embi_new_text_utf8(h.doc, S("added"))->base);
+                (void)embi_append_child(&ph_id(&h, "sp")->base, &nd->base);
+                added++;
+            } else if (added > 0) {
+                embi_node *last = ph_id(&h, "sp")->base.last_child;
+                (void)embi_remove_child(&ph_id(&h, "sp")->base, last);
+                added--;
+            }
+        }
+        keep_paint(&h, c, &out, true);
+        if (!equals_full(&h, &out)) {
+            SDL_Log("  differs after step %d", step);
+            EMB_REQUIRE(false);
+        }
+        embi_paint_keep_stats st;
+        embi_paint_cache_keep_stats(c, &st);
+        laid += st.laid;
+    }
+    SDL_Log("generated laid units: %u copied whole after their layout", laid);
+    EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - fails0), 0);
+    EMB_CHECK(laid > 200u);
+    embi_incr_set_verify(0);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Replaces the element of id by a new div with the class cls and the same style attribute, given the id again. */
+static void replace_by(ph *h, const char *id, const char *cls)
+{
+    embi_element *old = ph_id(h, id), *nd = nullptr;
+    EMB_REQUIRE(old != nullptr);
+    embi_node *par = old->base.parent;
+    EMB_REQUIRE(embi_dom_create_element(h->doc, S("div"), &nd) == EMBI_DOM_OK);
+    for (uint32_t a = 0; a < embi_el_attr_count(old); a++) {
+        const embi_attr *at = embi_el_attr_at(old, a);
+        (void)embi_el_set_attribute(nd, embi_atom_str(at->name), at->value);
+    }
+    EMB_REQUIRE(embi_el_set_attribute(nd, S("class"), embi_dstr_from_utf8(h->doc->slab, S(cls))) == EMBI_DOM_OK);
+    (void)embi_pre_insert(par, &nd->base, &old->base);
+    (void)embi_remove_child(par, &old->base);
+}
+
+/* Childless rows: a row replaced by another element in one change has a new box, laid out and so reported EMBI_LCH_LAID. A part
+ * is found by box address, so a whole copy holds only while the box tree never builds a box at the address of one that paint
+ * saw (it recycles only the boxes nothing saw: an adoption's unused ones). Should it, the part found would be another box's,
+ * whose own painting (a background) or records (none for a hidden box) differ from the new box's: the checks of the old part
+ * (its size-free bit, its one record of its own) refuse those, and these cases then test them. */
+EMB_TEST(a_new_box_at_the_address_of_a_dropped_one_is_painted_again)
+{
+    static const struct {
+        const char *before, *after, *what;
+    } cases[] = {
+        {"dot bg", "dot", "a background before, none now"},
+        {"dot", "dot bg", "no background before, one now"},
+        {"dot hid", "dot", "hidden before (no record of its own), shown now"},
+    };
+    uint32_t reused = 0;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        embi_incr_set_verify(2);
+        const uint32_t fails0 = embi_incr_verify_failures();
+        char page[4096];
+        size_t n = (size_t)snprintf(page, sizeof page,
+                                    "<style>html,body{margin:0} #dock{position:relative;width:300px;height:200px}"
+                                    ".dot{position:absolute;left:0;right:0;height:10px} .bg{background:#79c}"
+                                    ".hid{visibility:hidden}</style><div id=dock>");
+        for (int r = 0; r < 6; r++) {
+            n += (size_t)snprintf(page + n, sizeof page - n, "<div id=d%d class=\"%s\" style=top:%dpx></div>", r,
+                                  r == 2 ? cases[i].before : "dot", r * 20);
+        }
+        (void)snprintf(page + n, sizeof page - n, "</div>");
+        ph h = ph_make(page, "");
+        embi_paint_cache *c = embi_paint_cache_create();
+        embi_paint_cache_keep_next(c, true);
+        embi_dl out;
+        embi_dl_init(&out);
+        keep_paint(&h, c, &out, false);
+        const embi_box *was = (const embi_box *)ph_id(&h, "d2")->box;
+        replace_by(&h, "d2", cases[i].after);
+        embi_paint_keep_stats st = keep_once(&h, c, &out);
+        const bool same = (const embi_box *)ph_id(&h, "d2")->box == was;
+        reused += same ? 1u : 0u;
+        SDL_Log("%s: box at the same address %d, laid %u", cases[i].what, (int)same, st.laid);
+        EMB_CHECK(equals_full(&h, &out));
+        EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - fails0), 0);
+        embi_incr_set_verify(0);
+        embi_dl_free(&out);
+        embi_paint_cache_free(c);
+        ph_free(&h);
+    }
+    /* none today: a change of the box tree that recycles dropped boxes makes the cases above the ones that test the checks */
+    EMB_CHECK_EQ_INT((int)reused, 0);
+}
+
+/* Rows that paint something of their own whose look depends on their size (a background placed in percent, a gradient, corners
+ * rounded in percent, a shadow, an outline, a border) are painted again when only their width changes; a row whose text wraps
+ * differently is too (its child was laid out again). The others are copied whole. */
+EMB_TEST(units_that_paint_by_their_size_are_painted_again)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    static const char *const looks[] = {
+        "background:url(data:image/gif;base64,R0lGODlhAQABAAAAACw=) no-repeat 50% 0",
+        "background:linear-gradient(90deg,#000,#fff)",
+        "border-radius:50%;background:#333",
+        "box-shadow:2px 2px 4px #000",
+        "outline:1px solid red",
+        "border-right:2px solid #444",
+        "white-space:normal",
+    };
+    const int nl = (int)(sizeof looks / sizeof looks[0]);
+    char page[16384], css[1024];
+    size_t n = 0;
+    for (int r = 0; r < nl; r++) {
+        n += (size_t)snprintf(css + n, sizeof css - n, "#r%d{%s} ", r, looks[r]);
+    }
+    unit_rows_page(page, sizeof page, nl + 4);
+    ph h = ph_make(page, css);
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    char nid[16];
+    snprintf(nid, sizeof nid, "n%d", nl - 1);
+    (void)embi_text_content_set(&ph_id(&h, nid)->base,
+                                embi_dstr_from_utf8(h.doc->slab, S("a name that wraps at some widths and not at others")));
+    keep_paint(&h, c, &out, false);
+    for (int w = 0; w < 4; w++) {
+        char v[32];
+        snprintf(v, sizeof v, "--w:%dpx", 240 + w * 37);
+        set_attr(&h, "side", "style", v); /* the rows' width: 700px less it */
+        embi_paint_keep_stats st = keep_once(&h, c, &out);
+        SDL_Log("side %s: painted %u laid %u", v, st.painted, st.laid);
+        EMB_CHECK(equals_full(&h, &out));
+        EMB_CHECK_EQ_INT((int)st.laid, 4); /* the four plain rows */
+    }
+    EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - fails0), 0);
+    embi_incr_set_verify(0);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
 EMB_TEST_MAIN()

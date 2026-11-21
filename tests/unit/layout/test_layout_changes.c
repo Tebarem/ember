@@ -539,4 +539,116 @@ EMB_TEST(layout_changes_of_geometry_keep_out_the_boxes_below)
     lh_free(&h);
 }
 
+static uint32_t change_of_id(lh *h, const char *id)
+{
+    uint64_t serial = 0;
+    const embi_layout_changes *ch = embi_layout_changes_get(h->eng, h->doc, &serial);
+    const embi_element *el = lh_id(h, id);
+    EMB_CHECK(ch != nullptr && el != nullptr && el->box != nullptr);
+    return ch == nullptr || el == nullptr || el->box == nullptr ? 0xFFu : embi_layout_change_of(ch, (const embi_box *)el->box);
+}
+
+/* Whether the box of id, when it is still the box it was (kept), is in the record without EMBI_LCH_LAID: a change of its style
+ * or of its element was noted. A box the change built again is new: laid out, reported LAID (and counted in *rebuilt). */
+static bool noted_unless_new(lh *h, const char *id, const embi_box *before, uint32_t *rebuilt)
+{
+    const embi_element *el = lh_id(h, id);
+    if (el == nullptr || (const embi_box *)el->box != before) {
+        (*rebuilt)++;
+        return true;
+    }
+    return (change_of_id(h, id) & (EMBI_LCH_SELF | EMBI_LCH_LAID)) == EMBI_LCH_SELF;
+}
+
+/* A box in the record only because it was laid out is told apart (EMBI_LCH_LAID); a box restyled, or whose element's children
+ * changed, is not, laid out or not. */
+EMB_TEST(layout_changes_tell_a_box_only_laid_out)
+{
+    lh h = lh_make("<div id=p><div id=a><div id=a1>one</div></div><div id=b>two <i>it</i></div></div>"
+                   "<div id=s><div id=s1>x</div><div id=s2>two</div></div>",
+                   "#p{width:200px} #p.w{width:260px} #b.c{color:red} #b.cw{color:red;width:150px} #s{float:left}"
+                   "#s1{background:#eee} #s1.c{color:blue}");
+    uint32_t rebuilt = 0;
+    /* p's width: p restyled, a and b laid out again to the new width */
+    (void)embi_layout_changes_clear(h.eng, h.doc);
+    const embi_box *bp = (const embi_box *)lh_id(&h, "p")->box;
+    set_class(&h, lh_id(&h, "p"), "w");
+    lh_relayout(&h);
+    EMB_CHECK(noted_unless_new(&h, "p", bp, &rebuilt));
+    EMB_CHECK_EQ_INT((int)(change_of_id(&h, "a") & (EMBI_LCH_SELF | EMBI_LCH_LAID)), EMBI_LCH_SELF | EMBI_LCH_LAID);
+    EMB_CHECK_EQ_INT((int)(change_of_id(&h, "a1") & (EMBI_LCH_SELF | EMBI_LCH_LAID)), EMBI_LCH_SELF | EMBI_LCH_LAID);
+    /* b's color: restyled only */
+    (void)embi_layout_changes_clear(h.eng, h.doc);
+    const embi_box *bb = (const embi_box *)lh_id(&h, "b")->box;
+    set_class(&h, lh_id(&h, "b"), "c");
+    lh_relayout(&h);
+    EMB_CHECK(noted_unless_new(&h, "b", bb, &rebuilt));
+    EMB_CHECK_EQ_INT((int)change_of_id(&h, "a"), EMBI_LCH_KEPT);
+    /* b's width with its color: laid out and restyled */
+    (void)embi_layout_changes_clear(h.eng, h.doc);
+    bb = (const embi_box *)lh_id(&h, "b")->box;
+    set_class(&h, lh_id(&h, "b"), "cw");
+    lh_relayout(&h);
+    EMB_CHECK(noted_unless_new(&h, "b", bb, &rebuilt));
+    /* a child appended to a: a laid out with other children, not only laid out */
+    (void)embi_layout_changes_clear(h.eng, h.doc);
+    const embi_box *ba = (const embi_box *)lh_id(&h, "a")->box;
+    embi_element *nd = nullptr;
+    EMB_REQUIRE(embi_dom_create_element(h.doc, S("p"), &nd) == EMBI_DOM_OK);
+    (void)embi_append_child(&nd->base, &embi_new_text_utf8(h.doc, S("new"))->base);
+    (void)embi_append_child(&lh_id(&h, "a")->base, &nd->base);
+    lh_relayout(&h);
+    EMB_CHECK(noted_unless_new(&h, "a", ba, &rebuilt));
+    /* s1's color while the float above it widens (its other child's text grew): s1 laid out again to the new width and
+     * restyled in place (a paint-only change keeps the box) */
+    (void)embi_layout_changes_clear(h.eng, h.doc);
+    const embi_box *bs1 = (const embi_box *)lh_id(&h, "s1")->box;
+    (void)embi_text_content_set(&lh_id(&h, "s2")->base, embi_dstr_from_utf8(h.doc->slab, S("a much longer text")));
+    set_class(&h, lh_id(&h, "s1"), "c");
+    lh_relayout(&h);
+    const bool kept = (const embi_box *)lh_id(&h, "s1")->box == bs1;
+    EMB_CHECK(noted_unless_new(&h, "s1", bs1, &rebuilt));
+    SDL_Log("only laid out: %u of 5 changed boxes built again (the last one kept: %d)", rebuilt, (int)kept);
+    EMB_CHECK(kept);
+    lh_free(&h);
+}
+
+/* Children inserted into an element put in the record the boxes that hold its style, not the boxes of the children it kept
+ * (they are in it when laid out again); under a ::first-line or ::first-letter, whose line passes into the first in-flow block,
+ * the whole subtree. */
+EMB_TEST(layout_changes_of_children_keep_out_the_other_children)
+{
+    lh h = lh_make("<div id=q><div id=q1><div id=q11>x <b>bold</b></div><div id=q12>y</div></div></div>"
+                   "<div id=r><div id=r1><div id=r11>x <b>bold</b></div><div id=r12>y</div></div></div>",
+                   "#q::first-line{color:red}");
+    snapv old = {0}, now = {0};
+    tally t = {0};
+    const char *const par[] = {"r1", "q1"};
+    uint32_t styled[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        (void)embi_layout_changes_clear(h.eng, h.doc);
+        take(&h, &old);
+        embi_element *nd = nullptr;
+        EMB_REQUIRE(embi_dom_create_element(h.doc, S("p"), &nd) == EMBI_DOM_OK);
+        (void)embi_append_child(&nd->base, &embi_new_text_utf8(h.doc, S("new"))->base);
+        (void)embi_append_child(&lh_id(&h, par[i])->base, &nd->base);
+        lh_relayout(&h);
+        take(&h, &now);
+        check(&h, &old, &now, &t, i);
+        embi_layout_changes_stats st;
+        embi_layout_changes_stats_get(h.eng, h.doc, &st);
+        EMB_CHECK(!st.all);
+        styled[i] = st.styled;
+        EMB_CHECK(self_of(&h, par[i]));
+    }
+    SDL_Log("children inserted: %u boxes styled, %u under a ::first-line", styled[0], styled[1]);
+    EMB_CHECK(styled[0] <= 2u);
+    EMB_CHECK(styled[1] >= 4u);
+    EMB_CHECK(self_of(&h, "q11"));
+    EMB_CHECK_EQ_INT((int)t.missed, 0);
+    SDL_free(old.v);
+    SDL_free(now.v);
+    lh_free(&h);
+}
+
 EMB_TEST_MAIN()

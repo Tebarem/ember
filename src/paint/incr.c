@@ -206,9 +206,10 @@ struct embi_paint_cache {
     /* the parts of the walk kept across layouts (embi_pseg, keep_build) */
     embi_pseg_vec segs, osegs;    /* the parts of the master (good while segs_ok and segs_gen is gen), and of the list before */
     embi_punrec_vec ulog, oulog;  /* their writes to unrec */
+    embi_pkid_vec kids, okids;    /* the children of the roots of their step 6 units */
     embi_prec_vec oprec;          /* keep_build: the records of the list before */
     embi_dl kold;                 /* keep_build: the list before (the master it builds over) */
-    u32_vec sidx;                 /* keep_build: open-addressed index of osegs by fragment and phase (1 + index, 0: empty) */
+    u32_vec sidx;                 /* keep_build: open-addressed index of osegs by box and phase (1 + index, 0: empty) */
     /* the box of each scroll container of the master (parallel to master.scrolls, set by a build), and of the list before:
      * a container laid out again has a new fragment, which keep_build takes for the old one's (embi_pkeep_scroll) */
     EMBI_VEC(const struct embi_box *) sbox, osbox;
@@ -247,6 +248,8 @@ void embi_paint_cache_free(embi_paint_cache *c)
     embi_vec_free(&c->osegs);
     embi_vec_free(&c->ulog);
     embi_vec_free(&c->oulog);
+    embi_vec_free(&c->kids);
+    embi_vec_free(&c->okids);
     embi_vec_free(&c->oprec);
     embi_vec_free(&c->sidx);
     embi_vec_free(&c->sbox);
@@ -795,7 +798,7 @@ struct embi_pkeep {
     const embi_dl *o;              /* the list before */
     const embi_layout_changes *ch; /* what the layouts changed since it was built */
     uint32_t mask;                 /* of c->sidx */
-    uint32_t parts, items, missed, reshaped, rescrolled, empties, bare;
+    uint32_t parts, items, missed, reshaped, rescrolled, empties, bare, laid;
     /* embi_layout_change_of of the boxes asked last (a box is asked once in each phase of its walk), by box address */
     const struct embi_box *cb[64];
     uint8_t cv[64];
@@ -811,13 +814,14 @@ static uint32_t keep_change_of(embi_pkeep *k, const struct embi_box *b)
     return k->cv[i];
 }
 
-static uint32_t seg_hash(const embi_frag *f, int ph)
+static uint32_t seg_hash(const struct embi_box *b, int ph)
 {
-    uint64_t k = ((uint64_t)(uintptr_t)f ^ (uint64_t)ph) * 0x9E3779B97F4A7C15ull;
+    uint64_t k = ((uint64_t)(uintptr_t)b ^ (uint64_t)ph) * 0x9E3779B97F4A7C15ull;
     return (uint32_t)(k >> 32);
 }
 
-/* Indexes c->osegs by fragment and phase. A fragment walked twice in one phase is not copied. */
+/* Indexes c->osegs by box and phase (a part's root is the one fragment of its box). A box walked twice in one phase is not
+ * copied. */
 static uint32_t seg_index(embi_paint_cache *c)
 {
     uint32_t cap = 64;
@@ -830,11 +834,11 @@ static uint32_t seg_index(embi_paint_cache *c)
     const uint32_t mask = cap - 1u;
     for (uint32_t i = 0; i < c->osegs.len; i++) {
         embi_pseg *g = &c->osegs.data[i];
-        uint32_t h = seg_hash(g->f, g->ph) & mask;
+        uint32_t h = seg_hash(g->box, g->ph) & mask;
         bool dup = false;
         while (c->sidx.data[h] != 0) {
             embi_pseg *o = &c->osegs.data[c->sidx.data[h] - 1u];
-            if (o->f == g->f && o->ph == g->ph) {
+            if (o->box == g->box && o->ph == g->ph) {
                 o->ok = 0;
                 g->ok = 0;
                 dup = true;
@@ -849,13 +853,13 @@ static uint32_t seg_index(embi_paint_cache *c)
     return mask;
 }
 
-static uint32_t seg_find(const embi_pkeep *k, const embi_frag *f, int ph)
+static uint32_t seg_find(const embi_pkeep *k, const struct embi_box *b, int ph)
 {
     const embi_paint_cache *c = k->c;
-    uint32_t h = seg_hash(f, ph) & k->mask;
+    uint32_t h = seg_hash(b, ph) & k->mask;
     while (c->sidx.data[h] != 0) {
         const embi_pseg *g = &c->osegs.data[c->sidx.data[h] - 1u];
-        if (g->f == f && g->ph == ph) {
+        if (g->box == b && g->ph == ph) {
             return c->sidx.data[h];
         }
         h = (h + 1u) & k->mask;
@@ -1090,8 +1094,10 @@ static bool part_mappable(const kmap *m, const embi_prec_vec *oprec)
     return true;
 }
 
-/* Appends the part (mappable) to the list being built, with its records, its writes to unrec and the parts it nests. */
-static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si)
+/* Appends the part (mappable) to the list being built, with its records, its writes to unrec and the parts it nests. f is its
+ * root now; with laid, a unit whose box was only laid out again (embi_pkeep_copy): f is another fragment than the part's, and
+ * its own record takes f's size. */
+static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si, const embi_frag *f, bool laid)
 {
     embi_paint_cache *c = k->c;
     embi_pst *p = (embi_pst *)(uintptr_t)m->p;
@@ -1175,11 +1181,27 @@ static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si)
         (void)map_clip(m, x.clip, &x.clip);
         x.next = 0;
         x.ibv = 0;
+        if (laid && x.f == s->f) {
+            x.f = f;
+            x.bb[2] = f->w;
+            x.bb[3] = f->h;
+        }
+        /* the element is found from the fragment again: a box kept by the layouts may hold another element, equal to the one it
+         * had (adopt.c; layout.h, embi_layout_changes) */
+        if (x.f != nullptr) {
+            x.el = embi_pb_frag_element(x.f);
+        }
         embi_vec_push(p->prec, x);
     }
     const uint32_t nu0 = p->ulog->len;
     for (uint32_t u = s->u0; u < s->u1; u++) {
-        const embi_punrec x = c->oulog.data[u];
+        embi_punrec x = c->oulog.data[u];
+        if (laid && x.f == s->f) {
+            x.f = f;
+        }
+        if (x.f != nullptr) {
+            x.el = embi_pb_frag_element(x.f);
+        }
         bool added = false;
         uint64_t *v = embi_hashmap_ref(p->unrec, (uint64_t)(uintptr_t)x.el, 1, &added);
         *v = (*v & ~(uint64_t)x.clr) | x.set;
@@ -1214,7 +1236,22 @@ static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si)
         g.u0 = g.u0 - s->u0 + nu0;
         g.u1 = g.u1 - s->u0 + nu0;
         g.end = c->kidx.data[g.end - si] + ns0;
+        if (g.k0 != UINT32_MAX && p->kids != nullptr) {
+            const uint32_t nk0 = p->kids->len;
+            for (uint32_t i = g.k0; i < g.k1; i++) {
+                embi_vec_push(p->kids, c->okids.data[i]);
+            }
+            g.k1 = nk0 + (g.k1 - g.k0);
+            g.k0 = nk0;
+        } else {
+            g.k0 = UINT32_MAX;
+            g.k1 = UINT32_MAX;
+        }
         if (j == si) {
+            if (laid) {
+                g.f = f;
+                embi_pshape_of(f, &g.sh);
+            }
             g.xf = m->xf;
             g.clip = m->clip;
             g.cur_scroll = n->cur_scroll;
@@ -1238,16 +1275,19 @@ static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si)
     k->items += s->i1 - s->i0;
 }
 
-/* Whether a part of the list before called with clip a may be copied under clip b of the list being built. The walk of a flow
- * part reads nothing of the clip it is given: its items and the clips it makes name it (map_clip), so another clip chain
- * there (a parent that clips to a new size) gives the items a fresh walk makes, with that clip. Both or neither must be a
- * clip: an item that names none under a part called without one is not told from one that names the clip it was given. A
- * step 6 unit may take the clip of a box above it (abs_clip), which can be the clip the unit was given: there the chains must
- * be the same. */
-static bool clip_fits(const embi_dl *a, uint32_t ca, const embi_dl *b, uint32_t cb, int ph)
+/* Whether a part of the list before called with clip a may be copied under clip b of the list being built, for root f. The
+ * walk of a part reads nothing of the clip it is given: its items and the clips it makes name it (map_clip), so another clip
+ * chain there (a parent that clips to a new size) gives the items a fresh walk makes, with that clip. Both or neither must be
+ * a clip: an item that names none under a part called without one is not told from one that names the clip it was given. An
+ * absolutely positioned unit with the legacy clip property makes its clip from its own size and the one it is given
+ * (abs_clip): there the chains must be the same. */
+static bool clip_fits(const embi_dl *a, uint32_t ca, const embi_dl *b, uint32_t cb, int ph, const embi_frag *f)
 {
-    if (ph == EMBI_SEG_UNIT) {
-        return clip_eq(a, ca, b, cb);
+    if (ph == EMBI_SEG_UNIT && (f->box->flags & EMBI_BF_ABSPOS) != 0 && f->box->style != nullptr) {
+        const embi_value *v = embi_style_value(f->box->style, EMBI_PROP_clip);
+        if (v != nullptr && v->kind == EMBI_V_LIST) {
+            return clip_eq(a, ca, b, cb);
+        }
     }
     return (ca == 0) == (cb == 0);
 }
@@ -1284,24 +1324,106 @@ bool embi_pkeep_kept(embi_pst *p, const struct embi_box *b)
     return p->keep != nullptr && b != nullptr && (keep_change_of(p->keep, b) & (EMBI_LCH_SELF | EMBI_LCH_BELOW)) == 0;
 }
 
+/* Whether the root of a unit's part, now (a) and when the part was made (b), differ only in what a box that paints nothing
+ * itself at any size does not read (embi_pb_size_free): its size, its overflow and its baselines. */
+static bool shape_fits(const embi_pshape *a, const embi_pshape *b)
+{
+    embi_pshape x = *a;
+    x.w = b->w;
+    x.h = b->h;
+    memcpy(x.bl, b->bl, sizeof x.bl);
+    memcpy(x.ov, b->ov, sizeof x.ov);
+    return memcmp(&x, b, sizeof x) == 0;
+}
+
+/* Whether the children of the unit's root f are those of part s, where they were and with the same shape, none in the layout's
+ * record: then all below f is as it was when the part was made. An address compared is that of a fragment alive then and of a
+ * box the layouts did not lay out since: a fragment of that box now (the layout cache's) was alive then too, so it is that one. */
+static bool kids_same(embi_pkeep *k, const embi_pseg *s, const embi_frag *f)
+{
+    if (s->k0 == UINT32_MAX) {
+        return false;
+    }
+    const embi_pkid *kd = k->c->okids.data + s->k0;
+    const uint32_t n = s->k1 - s->k0;
+    uint32_t i = 0;
+    for (const embi_frag *c = embi_frag_first(f); c != nullptr; c = c->next, i++) {
+        if (i == n || c != kd[i].f || c->box != kd[i].box || c->x != kd[i].x || c->y != kd[i].y ||
+            (keep_change_of(k, c->box) & (EMBI_LCH_SELF | EMBI_LCH_BELOW)) != 0) {
+            return false;
+        }
+        embi_pshape sh;
+        embi_pshape_of(c, &sh);
+        if (memcmp(&sh, &kd[i].sh, sizeof sh) != 0) {
+            return false;
+        }
+    }
+    return i == n;
+}
+
+/* Whether box b, laid out again, paints what part s holds for its own: b and the box s was made for (the same, maybe with
+ * another element that the box tree adopted it for, or a box the layouts built again at its address, which they report as laid
+ * out too) are of the same kind and paint nothing themselves whatever their size, and the part's own writes are the record
+ * (EMBI_PR_SELF) that a walk of b makes now, with the border box it had then (at kx, ky), and no write to unrec. The record
+ * takes its element from its fragment (part_copy). */
+static bool own_fits(const embi_pst *p, const embi_pkeep *k, const embi_pseg *s, const embi_frag *f)
+{
+    const struct embi_box *b = f->box;
+    uint8_t flags = 0;
+    if (s->bfree == 0 || s->bflags != b->flags || s->bkind != b->kind || s->bpe != b->pe ||
+        !embi_pb_size_free(p, f) || !embi_pb_self_rec(p, f, &flags)) {
+        return false;
+    }
+    uint32_t own = 0;
+    for (uint32_t r = s->r0; r < s->r1; r++) {
+        const embi_prec *x = &k->c->oprec.data[r];
+        if (x->f == s->f) {
+            if (x->kind != EMBI_PR_SELF || x->flags != flags || x->bb[0] != s->kx || x->bb[1] != s->ky || x->bb[2] != s->sh.w ||
+                x->bb[3] != s->sh.h) {
+                return false;
+            }
+            own++;
+        }
+    }
+    for (uint32_t u = s->u0; u < s->u1; u++) {
+        if (k->c->oulog.data[u].f == s->f) {
+            return false;
+        }
+    }
+    return own == 1u;
+}
+
 bool embi_pkeep_copy(embi_pst *p, const embi_frag *f, int ph, float kx, float ky, uint32_t xf, uint32_t clip)
 {
     embi_pkeep *k = p->keep;
-    if (!embi_pkeep_kept(p, f->box)) {
+    if (f->box == nullptr) {
         return false;
     }
-    const uint32_t h = seg_find(k, f, ph);
+    /* A step 6 unit whose box was only laid out again (EMBI_LCH_LAID) has a new fragment: its part is the same when the
+     * children are the fragments they were, where they were (all below them is then as it was), and the unit paints nothing
+     * itself at any size and makes no clip (then its new size changes only the border box of its own record). */
+    const uint32_t v = keep_change_of(k, f->box);
+    const bool laid = (v & (EMBI_LCH_SELF | EMBI_LCH_BELOW)) != 0;
+    if (laid && (ph != EMBI_SEG_UNIT ||
+                 (v & (EMBI_LCH_SELF | EMBI_LCH_BELOW | EMBI_LCH_LAID)) != (EMBI_LCH_SELF | EMBI_LCH_LAID))) {
+        return false;
+    }
+    const uint32_t h = seg_find(k, f->box, ph);
     if (h == 0) {
         return false;
     }
     const embi_pseg *s = &k->c->osegs.data[h - 1u];
-    if (s->ok != 0 && s->box == f->box) {
+    if (!laid && s->f != f) {
+        return false; /* another fragment of the box (another layout of it, from the layout cache) */
+    }
+    if (s->ok != 0) {
         /* The record says that nothing below f changed, but the layout of f's parent may have set f's own fragment again
          * (its size, margins or flags: embi_pshape). Then f's own items and the clip of its content are made again, and its
          * children, walked, are each copied only if they are where they were, under the same transform and clip. */
         embi_pshape now;
         embi_pshape_of(f, &now);
-        if (memcmp(&now, &s->sh, sizeof now) != 0) {
+        if (laid ? !shape_fits(&now, &s->sh) || !own_fits(p, k, s, f) || !kids_same(k, s, f)
+                 : memcmp(&now, &s->sh, sizeof now) != 0) {
             k->reshaped++;
             return false;
         }
@@ -1310,13 +1432,14 @@ bool embi_pkeep_copy(embi_pst *p, const embi_frag *f, int ph, float kx, float ky
     const embi_dl *n = p->d;
     kmap m = {o, p, s, xf, clip, n->clips.len, n->xforms.len, n->scrolls.len};
     uint32_t cs = 0;
-    if (s->ok == 0 || s->box != f->box || s->kx != kx || s->ky != ky || !embi_pseg_plain(p) || !xf_same(o, s->xf, n, xf) ||
-        !clip_fits(o, s->clip, n, clip, ph) || !map_tag(&m, s->cur_scroll, &cs) || cs != n->cur_scroll ||
+    if (s->ok == 0 || s->kx != kx || s->ky != ky || !embi_pseg_plain(p) || !xf_same(o, s->xf, n, xf) ||
+        !clip_fits(o, s->clip, n, clip, ph, f) || !map_tag(&m, s->cur_scroll, &cs) || cs != n->cur_scroll ||
         !part_mappable(&m, &k->c->oprec)) {
         k->missed++;
         return false;
     }
-    part_copy(&m, k, h - 1u);
+    part_copy(&m, k, h - 1u, f, laid);
+    k->laid += laid ? 1u : 0u;
     return true;
 }
 
@@ -1361,6 +1484,9 @@ static bool keep_build(embi_paint_cache *c, embi_layout_engine *e, const embi_do
     embi_punrec_vec tu = c->oulog;
     c->oulog = c->ulog;
     c->ulog = tu;
+    embi_pkid_vec tk = c->okids;
+    c->okids = c->kids;
+    c->kids = tk;
     typeof(c->sbox) tb = c->osbox;
     c->osbox = c->sbox;
     c->sbox = tb;
@@ -1388,6 +1514,7 @@ static bool keep_build(embi_paint_cache *c, embi_layout_engine *e, const embi_do
     c->kst.rescrolled = k.rescrolled;
     c->kst.empties = k.empties;
     c->kst.bare = k.bare;
+    c->kst.laid = k.laid;
     c->kst.painted = c->master.items.len - k.items;
     c->w_copied = k.items;
     c->w_painted = c->master.items.len - k.items;
@@ -1401,6 +1528,7 @@ static bool full_build_ex(embi_paint_cache *c, const embi_layout_engine *e, cons
     embi_dl_reset(m);
     embi_vec_clear(&c->segs);
     embi_vec_clear(&c->ulog);
+    embi_vec_clear(&c->kids);
     c->segs_ok = false;
     embi_vec_clear(&c->rec);
     embi_vec_clear(&c->prec);
@@ -1431,6 +1559,7 @@ static bool full_build_ex(embi_paint_cache *c, const embi_layout_engine *e, cons
     p.ctl_phase = embi_incr_verify_mode() != 0 ? &c->ctl_phase : nullptr;
     p.segs = c->keep_want ? &c->segs : nullptr;
     p.ulog = c->keep_want ? &c->ulog : nullptr;
+    p.kids = c->keep_want ? &c->kids : nullptr;
     p.keep = keep;
     embi_hashmap_clear(&c->bare);
     p.bare = c->keep_want ? &c->bare : nullptr;
@@ -3719,7 +3848,7 @@ static const char *state_diff(const embi_paint_cache *c, const embi_dl *list, co
         for (uint32_t i = 0; i < c->prec.len; i++) {
             const embi_prec *a = &c->prec.data[i], *b = &fprec->data[i];
             if (a->kind != b->kind || a->first != b->first || a->count != b->count || a->ctx != b->ctx || a->el != b->el ||
-                a->f != b->f || a->flags != b->flags) {
+                a->f != b->f || a->flags != b->flags || memcmp(a->bb, b->bb, sizeof a->bb) != 0) {
                 return "a record differs from a full build's";
             }
         }
