@@ -213,6 +213,8 @@ struct embi_paint_cache {
      * a container laid out again has a new fragment, which keep_build takes for the old one's (embi_pkeep_scroll) */
     EMBI_VEC(const struct embi_box *) sbox, osbox;
     u32_vec kidx; /* part_copy: where each part it copies goes */
+    /* the fragments below which collect and gather find nothing (embi_pst.bare): of the master, and of the list before */
+    embi_hashmap bare, obare;
     bool segs_ok;
     uint64_t segs_gen;
     uint64_t chg_serial;          /* the serial of the layout's change record when the cache cleared it last */
@@ -260,6 +262,8 @@ void embi_paint_cache_free(embi_paint_cache *c)
     embi_hashmap_free(&c->ctxmap);
     embi_hashmap_free(&c->dirty);
     embi_hashmap_free(&c->seen);
+    embi_hashmap_free(&c->bare);
+    embi_hashmap_free(&c->obare);
     embi_hashmap_free(&c->lite);
     embi_vec_free(&c->a_els);
     embi_vec_free(&c->a_lite);
@@ -791,7 +795,7 @@ struct embi_pkeep {
     const embi_dl *o;              /* the list before */
     const embi_layout_changes *ch; /* what the layouts changed since it was built */
     uint32_t mask;                 /* of c->sidx */
-    uint32_t parts, items, missed, reshaped, rescrolled, empties;
+    uint32_t parts, items, missed, reshaped, rescrolled, empties, bare;
     /* embi_layout_change_of of the boxes asked last (a box is asked once in each phase of its walk), by box address */
     const struct embi_box *cb[64];
     uint8_t cv[64];
@@ -1360,6 +1364,9 @@ static bool keep_build(embi_paint_cache *c, embi_layout_engine *e, const embi_do
     typeof(c->sbox) tb = c->osbox;
     c->osbox = c->sbox;
     c->sbox = tb;
+    embi_hashmap th = c->obare;
+    c->obare = c->bare;
+    c->bare = th;
     /* every layout run makes a new root fragment: the viewport's scroll container of the list before is the new one */
     const uint64_t nroot = (uint64_t)(uintptr_t)root;
     for (uint32_t i = 0; i < c->kold.scrolls.len && c->k_root != nroot; i++) {
@@ -1380,6 +1387,7 @@ static bool keep_build(embi_paint_cache *c, embi_layout_engine *e, const embi_do
     c->kst.reshaped = k.reshaped;
     c->kst.rescrolled = k.rescrolled;
     c->kst.empties = k.empties;
+    c->kst.bare = k.bare;
     c->kst.painted = c->master.items.len - k.items;
     c->w_copied = k.items;
     c->w_painted = c->master.items.len - k.items;
@@ -1424,6 +1432,9 @@ static bool full_build_ex(embi_paint_cache *c, const embi_layout_engine *e, cons
     p.segs = c->keep_want ? &c->segs : nullptr;
     p.ulog = c->keep_want ? &c->ulog : nullptr;
     p.keep = keep;
+    embi_hashmap_clear(&c->bare);
+    p.bare = c->keep_want ? &c->bare : nullptr;
+    p.obare = keep != nullptr ? &c->obare : nullptr;
     uint32_t vclip;
     if (!embi_paint_begin(&p, m, e, doc, cfg, true, &vclip)) {
         return false;
@@ -1433,6 +1444,9 @@ static bool full_build_ex(embi_paint_cache *c, const embi_layout_engine *e, cons
     embi_pb_control_popup(&p); /* W5e: the open select's list over everything, as embi_paint_document does */
     bool popup = p.popup;
     embi_paint_end(&p);
+    if (keep != nullptr) {
+        keep->bare = p.bare_skips;
+    }
     /* the text of the controls that left the document goes (a build that copied parts keeps what the copied items name) */
     embi_ctlc_end(c->ctlc, keep != nullptr ? m : nullptr);
     note_tables(c);
@@ -2535,7 +2549,8 @@ static bool in_chain(const embi_dl *d, uint32_t from, uint32_t k)
  * markers are those of c->layer_pos (their positions before the edit). */
 static void op_apply(embi_paint_cache *c, embi_dl *d, uint32_t ctx, const patch_op *op)
 {
-    const embi_ditem *nw = c->pitems.data + op->off;
+    /* (an edit that adds no items may come with no array: no offset from a null pointer) */
+    const embi_ditem *nw = op->new_n > 0 ? c->pitems.data + op->off : c->pitems.data;
     const uint32_t pos = op->pos, q = op->pos + op->old_n;
     const int64_t delta = (int64_t)op->new_n - (int64_t)op->old_n;
     if (delta == 0) {

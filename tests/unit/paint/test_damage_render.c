@@ -4,8 +4,8 @@
  * of the new list. Cases: one box changes, one text changes between equal-width glyphs, a scroll of a clipped container,
  * several separate changes, fills that move or change size (rounded, under a rounded clip, scaled, with a clip that moves,
  * by fractions of a px in spaces scaled up and down), overlapping fills that move and swap,
- * a border that changes color (its ring), many changes merged into a short list, and an unchanged frame that records no
- * GPU work.
+ * a border that changes color (its ring), many changes merged into a short list, text shaped again after its runs were freed
+ * (a full layout), and an unchanged frame that records no GPU work.
  *
  * The lists are built here item by item, not from a page: the paint headers (layout, CSS) and the renderer header define
  * clashing names, so this translation unit includes the display list types (paint/dl.h) and the damage functions only.
@@ -711,6 +711,50 @@ EMB_TEST(text_items_and_lists_leave_no_live_memory)
     embi_tshim_free(s11);
     embi_tshim_destroy(c.text);
     EMB_CHECK(embi_mem_live() == base);
+}
+
+/* A layout that frees the shaped runs and shapes the same text again (a full layout): the list on screen names runs that are
+ * gone. Its compare with the new list reads the items' content hashes (taken when they were made), never the runs, so the
+ * text shaped again is not damaged, only the fill that changed, and the partial redraw over the old pixels equals a full
+ * redraw. */
+EMB_TEST(text_shaped_again_after_its_runs_were_freed_partial_redraw_equals_full_redraw)
+{
+    rctx c;
+    if (!rctx_open(&c)) {
+        return;
+    }
+    embi_lay_shaped *s1 = shape(&c, "hello");
+    embi_dl a, b;
+    list_init(&a);
+    list_init(&b);
+    list_fill(&a, 0, 0, TW, TH, PH_WHITE, 0);
+    list_text(&a, s1, 20, 20, embi_tshim_advance(s1), 34, 46, PH_BLACK);
+    list_fill(&a, 20, 120, 60, 30, PH_RED, 0);
+    draw_full(&c, &a);
+    embi_tshim_free(s1); /* the layout freed the run that a names */
+    embi_lay_shaped *s2 = shape(&c, "hello");
+    list_fill(&b, 0, 0, TW, TH, PH_WHITE, 0);
+    list_text(&b, s2, 20, 20, embi_tshim_advance(s2), 34, 46, PH_BLACK);
+    list_fill(&b, 20, 120, 60, 30, PH_GREEN, 0);
+    embi_damage dm;
+    embi_damage_init(&dm);
+    embi_damage_compute(&dm, &a, &b, 1.0f, TW, TH, false);
+    EMB_CHECK(dm.any && !dm.full);
+    for (uint32_t i = 0; i < dm.rects.len; i++) {
+        EMB_CHECK(dm.rects.data[i].y0 >= 100); /* the fill's rect only: the text is the same */
+    }
+    draw_damage(&c, &b, &dm);
+    uint8_t *partial = readback(&c);
+    draw_full(&c, &b);
+    uint8_t *full = readback(&c);
+    check_same(partial, full);
+    SDL_free(partial);
+    SDL_free(full);
+    embi_damage_free(&dm);
+    list_free(&a);
+    list_free(&b);
+    embi_tshim_free(s2);
+    rctx_close(&c);
 }
 
 /* A plain main: the device needs the video subsystem, which is initialized once around the run (as render_check.h). */

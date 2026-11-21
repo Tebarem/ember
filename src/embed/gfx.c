@@ -2248,7 +2248,10 @@ static void prep_group(prep_ctx *pc, uint32_t gi, uint32_t first, uint32_t j, ui
     const float phx = px - (float)lay.x0, phy = py - (float)lay.y0;
     const uint64_t qx = (uint64_t)(int64_t)lroundf(fminf(fmaxf(phx, -1e9f), 1e9f) * 128.0f);
     const uint64_t qy = (uint64_t)(int64_t)lroundf(fminf(fmaxf(phy, -1e9f), 1e9f) * 128.0f);
-    uint64_t key = gk_mix(key0, (uint64_t)w | ((uint64_t)h << 20) | ((uint64_t)gx->animating << 40),
+    /* Whether transforms animate changes how text under a transform is drawn (it is not fitted to the pixel grid), and
+     * nothing else: a group without such text keeps its layer when an animation starts or ends. */
+    const bool anim_key = gx->animating && (fl & EMBI_GB_XTEXT) != 0;
+    uint64_t key = gk_mix(key0, (uint64_t)w | ((uint64_t)h << 20) | ((uint64_t)anim_key << 40),
                           embi_hash64(qx * 0x9E3779B97F4A7C15ull ^ qy));
     bool moving = false;
     float fx = 0.0f, fy = 0.0f; /* the origin's fractional part: the layer is composited at (cx, cy) */

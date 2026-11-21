@@ -308,25 +308,39 @@ static void copy_list(embi_dl *dst, const embi_dl *src, uint32_t len)
 {
     embi_dl_init(dst);
     embi_vec_reserve(&dst->items, len);
-    memcpy(dst->items.data, src->items.data, (size_t)len * sizeof(embi_ditem));
+    if (len > 0) {
+        memcpy(dst->items.data, src->items.data, (size_t)len * sizeof(embi_ditem));
+    }
     dst->items.len = len;
     embi_vec_reserve(&dst->clips, src->clips.len);
-    memcpy(dst->clips.data, src->clips.data, (size_t)src->clips.len * sizeof src->clips.data[0]);
+    if (src->clips.len > 0) { /* (an empty table may have no array) */
+        memcpy(dst->clips.data, src->clips.data, (size_t)src->clips.len * sizeof src->clips.data[0]);
+    }
     dst->clips.len = src->clips.len;
     embi_vec_reserve(&dst->xforms, src->xforms.len);
-    memcpy(dst->xforms.data, src->xforms.data, (size_t)src->xforms.len * sizeof src->xforms.data[0]);
+    if (src->xforms.len > 0) {
+        memcpy(dst->xforms.data, src->xforms.data, (size_t)src->xforms.len * sizeof src->xforms.data[0]);
+    }
     dst->xforms.len = src->xforms.len;
     embi_vec_reserve(&dst->shadows, src->shadows.len);
-    memcpy(dst->shadows.data, src->shadows.data, (size_t)src->shadows.len * sizeof src->shadows.data[0]);
+    if (src->shadows.len > 0) {
+        memcpy(dst->shadows.data, src->shadows.data, (size_t)src->shadows.len * sizeof src->shadows.data[0]);
+    }
     dst->shadows.len = src->shadows.len;
     embi_vec_reserve(&dst->stops, src->stops.len);
-    memcpy(dst->stops.data, src->stops.data, (size_t)src->stops.len * sizeof src->stops.data[0]);
+    if (src->stops.len > 0) {
+        memcpy(dst->stops.data, src->stops.data, (size_t)src->stops.len * sizeof src->stops.data[0]);
+    }
     dst->stops.len = src->stops.len;
     embi_vec_reserve(&dst->runs, src->runs.len);
-    memcpy(dst->runs.data, src->runs.data, (size_t)src->runs.len * sizeof src->runs.data[0]);
+    if (src->runs.len > 0) {
+        memcpy(dst->runs.data, src->runs.data, (size_t)src->runs.len * sizeof src->runs.data[0]);
+    }
     dst->runs.len = src->runs.len;
     embi_vec_reserve(&dst->ctxs, src->ctxs.len);
-    memcpy(dst->ctxs.data, src->ctxs.data, (size_t)src->ctxs.len * sizeof src->ctxs.data[0]);
+    if (src->ctxs.len > 0) {
+        memcpy(dst->ctxs.data, src->ctxs.data, (size_t)src->ctxs.len * sizeof src->ctxs.data[0]);
+    }
     dst->ctxs.len = src->ctxs.len;
 }
 

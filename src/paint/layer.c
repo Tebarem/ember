@@ -580,6 +580,9 @@ bool embi_layer_group_bounds_ex(const embi_dl *d, uint32_t first, uint32_t end, 
         if (it->kind == EMBI_DI_BACKDROP) {
             fl |= EMBI_GB_NOCACHE; /* reads what is under it */
         }
+        if (it->kind == EMBI_DI_TEXT && it->xform != 0) {
+            fl |= EMBI_GB_XTEXT;
+        }
         if (it->kind == EMBI_DI_IMAGE) {
             fl |= EMBI_GB_IMAGES;
             if (url_has(d, it, "ember-frame:", 12)) {

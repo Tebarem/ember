@@ -496,6 +496,7 @@ static void child_origin(embi_pst *p, const embi_frag *k, float ox, float oy, fl
     float dx = 0.0f, dy = 0.0f;
     if (embi_frag_sticky(k) != nullptr) {
         embi_pb_scroll_rigid(p); /* a sticky box's offset follows the scroll offset: a scroll builds the list again */
+        p->bare_side++;
     }
     embi_lay_sticky_offset(k, &dx, &dy);
     *kx = ox + k->x + dx;
@@ -511,6 +512,55 @@ static void vp_fixed_origin(const embi_pst *p, const embi_frag *k, float *kx, fl
         *kx = p->vp_x + k->x;
         *ky = p->vp_y + k->y;
         *xf = p->vp_xf;
+    }
+}
+
+/* What collect and gather find below a box fragment: the contexts with a z-index (collect), the step 6 units (gather), and on
+ * the way the scroll containers and sticky boxes, which note themselves in the list (a scroll record, scroll_rigid) whatever
+ * the walk then does. A build that records its parts notes the fragments below which one of them found none of these (bare);
+ * a build that keeps parts across layouts does not go below such a fragment again while the layouts kept its box (nothing below
+ * it changed: embi_pkeep_kept), since the walk would only make clips that no item names. The fragments are noted when the walk
+ * below them visited at least BARE_MIN children, so that the small ones cost no lookup. */
+enum { BARE_COLLECT = 1, BARE_GATHER = 2, BARE_BITS = 3, BARE_MIN = 4 };
+static_assert(alignof(embi_box) > BARE_BITS, "the bits of a bare entry sit below its box's address");
+
+static bool bare_box(const embi_pst *p, const embi_frag *k)
+{
+    return k->kind == EMBI_FK_BOX && k->box != nullptr && k->box->frag == k && k != p->root && k != p->html &&
+           (k->flags & EMBI_FF_SCROLL) == 0;
+}
+
+static void bare_note(embi_pst *p, const embi_frag *k, uint64_t bit)
+{
+    const uint64_t key = (uint64_t)(uintptr_t)k;
+    uint64_t v = 0;
+    if (!embi_hashmap_get(p->bare, key, &v)) {
+        v = (uint64_t)(uintptr_t)k->box;
+    }
+    (void)embi_hashmap_put(p->bare, key, v | bit);
+}
+
+/* Whether the walk of collect (bit BARE_COLLECT) or gather (BARE_GATHER) below k is one the build before found empty, and k's
+ * box kept: then it is not walked, and noted for the next build. */
+static bool bare_skip(embi_pst *p, const embi_frag *k, uint64_t bit)
+{
+    uint64_t v = 0;
+    if (p->obare == nullptr || p->bare == nullptr || !bare_box(p, k) ||
+        !embi_hashmap_get(p->obare, (uint64_t)(uintptr_t)k, &v) || (v & bit) == 0 ||
+        (v & ~(uint64_t)BARE_BITS) != (uint64_t)(uintptr_t)k->box || !embi_pkeep_kept(p, k->box)) {
+        return false;
+    }
+    bare_note(p, k, bit);
+    p->bare_skips++;
+    return true;
+}
+
+/* After the walk of collect or gather below k, which began with n0 children visited and side0 scroll containers and sticky
+ * boxes met, and found contexts or units when found: notes k when it found none of them. */
+static void bare_end(embi_pst *p, const embi_frag *k, uint64_t bit, uint32_t n0, uint32_t side0, bool found)
+{
+    if (p->bare != nullptr && !found && p->bare_side == side0 && p->bare_visit - n0 >= BARE_MIN && bare_box(p, k)) {
+        bare_note(p, k, bit);
     }
 }
 
@@ -645,6 +695,9 @@ static void enter(embi_pst *p, const embi_frag *k, float kx, float ky, uint32_t 
     *cxf = xf;
     if (k->kind != EMBI_FK_BOX) {
         return;
+    }
+    if (k == p->root || (k->flags & EMBI_FF_SCROLL) != 0) {
+        p->bare_side++;
     }
     /* The scroll offset is a translation of the content (scroll60): a pure scroll moves it without building the list again. */
     uint32_t sxf = embi_pb_scroll_enter(p, k, kx, ky, xf);
@@ -1538,11 +1591,16 @@ static void gather_scope(embi_pst *p, const embi_frag *f, float ox, float oy, ui
 /* A flow box (not a unit itself): its children belong to the same step 6 scope. */
 static void gather_flow(embi_pst *p, const embi_frag *k, float kx, float ky, uint32_t xf, uint32_t clip)
 {
+    if (bare_skip(p, k, BARE_GATHER)) {
+        return;
+    }
+    const uint32_t n0 = p->bare_visit, side0 = p->bare_side, u0 = p->units.len;
     uint32_t kclip = abs_clip(p, k, kx, ky, xf, clip);
     float cx, cy;
     uint32_t cclip, cxf;
     enter(p, k, kx, ky, xf, kclip, &cx, &cy, &cclip, &cxf);
     gather_scope(p, k, cx, cy, cxf, cclip);
+    bare_end(p, k, BARE_GATHER, n0, side0, p->units.len != u0);
 }
 
 /* An inline box piece that is a stacking context without being positioned (opacity, isolation, ...): its text and
@@ -1596,6 +1654,7 @@ static void gather_line(embi_pst *p, const embi_frag *line, float lx, float ly, 
 
 static void gather_child(embi_pst *p, const embi_frag *k, float ox, float oy, uint32_t xf, uint32_t clip)
 {
+    p->bare_visit++;
     if (svg_fo(k)) {
         return;
     }
@@ -2024,7 +2083,7 @@ static void walk(embi_pst *p, const embi_frag *f, float ox, float oy, uint32_t x
 }
 
 /* The children of a line: text runs, inline box pieces and inline-level atoms. */
-static void finish_layer(embi_pst *p, uint32_t begin, uint32_t ctx_index, float alpha);
+static void finish_layer(embi_pst *p, uint32_t begin, uint32_t ctx_index, uint32_t ctx_lo, float alpha);
 
 /* The text fragment c of a line (the line's origin lx, ly and baseline). */
 static void paint_text_frag_body(embi_pst *p, const embi_frag *c, float lx, float ly, float baseline, uint32_t xf,
@@ -2097,6 +2156,7 @@ static const embi_frag *paint_inline_group(embi_pst *p, const embi_frag *g, floa
     embi_dl *d = p->d;
     float alpha = frag_alpha(p, g, fstyle(g));
     uint32_t begin = d->items.len;
+    const uint32_t ctx_lo = d->ctxs.len; /* the contexts made from here on are inside the group */
     bool layer = alpha < 1.0f || embi_style_opacity_anim(fstyle(g));
     if (layer) {
         embi_ditem open;
@@ -2132,7 +2192,7 @@ static const embi_frag *paint_inline_group(embi_pst *p, const embi_frag *g, floa
     }
     if (layer) {
         p->no_rec--;
-        finish_layer(p, begin, p->cur_ctx, alpha);
+        finish_layer(p, begin, p->cur_ctx, ctx_lo, alpha);
     }
     return c;
 }
@@ -2187,6 +2247,7 @@ static void collect(embi_pst *p, const embi_frag *f, float ox, float oy, uint32_
 /* One child of a scope for collect (see collect). */
 static void collect_child(embi_pst *p, const embi_frag *k, float ox, float oy, uint32_t xf, uint32_t clip)
 {
+    p->bare_visit++;
     if (svg_fo(k)) {
         return;
     }
@@ -2212,11 +2273,16 @@ static void collect_child(embi_pst *p, const embi_frag *k, float ox, float oy, u
         return;
     }
     if (k->kind == EMBI_FK_TEXT || k->kind == EMBI_FK_BOX || k->kind == EMBI_FK_LINE) {
+        if (bare_skip(p, k, BARE_COLLECT)) {
+            return;
+        }
+        const uint32_t n0 = p->bare_visit, side0 = p->bare_side, e0 = p->pend.len;
         float cx, cy;
         uint32_t cclip, cxf;
         uint32_t kclip = abs_clip(p, k, kx, ky, xf, clip);
         enter(p, k, kx, ky, xf, kclip, &cx, &cy, &cclip, &cxf);
         collect(p, k, cx, cy, cxf, cclip);
+        bare_end(p, k, BARE_COLLECT, n0, side0, p->pend.len != e0);
     }
 }
 
@@ -2298,9 +2364,11 @@ static bool fold_alpha(embi_dl *d, embi_ditem *it, float a)
     }
 }
 
-/* Closes a layer opened at index begin: a layer with no items is dropped, and a layer with one item (and no
- * nested context) folds its opacity into that item. */
-static void finish_layer(embi_pst *p, uint32_t begin, uint32_t ctx_index, float alpha)
+/* Closes a layer opened at index begin in context ctx_index: a layer with no items is dropped, and a layer with one item (and
+ * no nested context: none made since the context count was ctx_lo) folds its opacity into that item. Only the contexts made
+ * inside the layer count: a context painted before it in the same parent (a negative z-index) must not stop the fold, or a
+ * part copied from a list built before that context came would differ from a fresh build. */
+static void finish_layer(embi_pst *p, uint32_t begin, uint32_t ctx_index, uint32_t ctx_lo, float alpha)
 {
     embi_dl *d = p->d;
     embi_ditem end;
@@ -2311,7 +2379,7 @@ static void finish_layer(embi_pst *p, uint32_t begin, uint32_t ctx_index, float 
     /* The open item names its end (dl.h): replay skips a group whose begin has no end. */
     d->items.data[begin].aux = d->items.len - 1;
     uint32_t n = d->items.len - begin - 2;
-    bool nested = d->ctxs.len > ctx_index + 1;
+    bool nested = d->ctxs.len > ctx_lo;
     if (n == 0) {
         d->items.len = begin;
     } else if (d->items.data[begin].sub == EMBI_LAYER_FILTERED || d->items.data[begin].sub == EMBI_LS_COMPOSITE) {
@@ -2351,6 +2419,7 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
         p->rec_unsafe = true; /* a context nested in a recorded call (a foreignObject's) */
     }
     const uint32_t rmark = p->prec != nullptr ? p->prec->len : 0;
+    const uint32_t smark = p->segs != nullptr ? p->segs->len : 0; /* the parts made from here on are in the context */
     if (p->prec != nullptr) {
         embi_prec mk;
         memset(&mk, 0, sizeof mk);
@@ -2489,6 +2558,11 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
                    (p->nblend != nblend0 || (cc.backdrop_root && p->nbackdrop != nbackdrop1));
     if (isolate) {
         embi_pb_isolate_from(p, iso_at, ctx_index);
+        if (p->segs != nullptr) {
+            /* The parts recorded in the context are not kept: the group's begin went in before their items, and the records
+             * they name go below (the parts still open around the context close over the group). */
+            p->segs->len = smark;
+        }
         if (p->prec != nullptr) {
             /* the group wraps items the records name: the records of the context's content go, its marker stays */
             if (p->unrec != nullptr) {
@@ -2527,7 +2601,7 @@ void embi_pb_paint_body(embi_pst *p, const embi_frag *f, float kx, float ky, con
         } else {
             p->grp--;
         }
-        finish_layer(p, begin, ctx_index, alpha);
+        finish_layer(p, begin, ctx_index, ctx_index + 1u, alpha);
         const bool kept = begin < d->items.len && d->items.data[begin].kind == EMBI_DI_LAYER_BEGIN &&
                           d->ctxs.data[ctx_index].first == begin;
         if (!hold && !kept && p->prec != nullptr && p->prec->len > rmark + 1u) {
@@ -2727,6 +2801,8 @@ bool embi_paint_begin(embi_pst *pp, embi_dl *d, const embi_layout_engine *e, con
     p.segs = pp->segs;
     p.ulog = pp->ulog;
     p.keep = pp->keep;
+    p.bare = pp->bare;
+    p.obare = pp->obare;
     if (p.sc != nullptr) {
         /* the vectors and maps of the walk are the caller's, kept from build to build (embi_paint_end gives them back) */
         p.pend = p.sc->pend;

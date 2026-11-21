@@ -10,6 +10,7 @@
 #include "layout/fragment.h"
 
 #include <stdio.h>
+#include <string.h>
 
 static embi_str S(const char *s)
 {
@@ -812,6 +813,260 @@ EMB_TEST(a_resized_control_breaks_its_lines_as_a_new_cache_does)
         embi_dl_free(&fresh);
         embi_paint_cache_free(c2);
     }
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* ------------------------------------------------------------------ walks below kept boxes left out */
+
+/* Whether got equals a full build and notes in the list what the full build notes on its way: the scroll containers and
+ * whether a scroll must build the list again (a sticky box). */
+static bool equals_full_scrolls(ph *h, const embi_dl *got)
+{
+    embi_dl fresh;
+    embi_dl_init(&fresh);
+    embi_paint_document(&fresh, h->eng, h->doc, &k_cfg);
+    bool eq = embi_dl_equal(got, &fresh) && got->scrolls.len == fresh.scrolls.len && got->scroll_rigid == fresh.scroll_rigid;
+    if (!eq) {
+        SDL_Log("  items got=%u fresh=%u scrolls %u/%u rigid %d/%d", got->items.len, fresh.items.len, got->scrolls.len,
+                fresh.scrolls.len, (int)got->scroll_rigid, (int)fresh.scroll_rigid);
+    }
+    embi_dl_free(&fresh);
+    return eq;
+}
+
+/* A stacking context without a group of its own gets one when a blend is inside it: the group's begin goes in before the
+ * context's items after they were painted (composite.c, embi_pb_isolate_from), and the records of its content go. The parts
+ * recorded in it are not kept, so a later build paints its rows again; the rows of another column are still copied, and
+ * every list equals a full build. */
+EMB_TEST(parts_in_a_context_isolated_for_a_blend_are_not_copied)
+{
+    ph h = ph_make("<style>html,body{margin:0} #s>div{height:12px;border-bottom:1px solid #ccd} #s span{background:#fdd}"
+                   "</style><div id=s style=will-change:transform;display:flex;flex-direction:column>"
+                   "<div>row a <span>x</span> y</div><div>row b <span>x</span> y</div><div>row c <span>x</span> y</div>"
+                   "<div>row d <span>x</span> y</div><div id=e style=mix-blend-mode:multiply>row e <span>x</span> y</div>"
+                   "<div>row f <span>x</span> y</div></div><div style=display:flex;flex-direction:column>"
+                   "<div>row u <span>x</span> y</div><div>row v <span>x</span> y</div></div><div id=t style=height:4px>t</div>",
+                   "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    uint32_t copied = 0, bad = 0;
+    static const char *const ts[] = {"height:5px", "height:6px", "height:7px"};
+    for (uint32_t i = 0; i < sizeof ts / sizeof ts[0]; i++) {
+        set_attr(&h, "t", "style", ts[i]);
+        embi_paint_keep_stats st = keep_once(&h, c, &out);
+        copied += st.parts;
+        if (!equals_full_scrolls(&h, &out)) {
+            bad++;
+        }
+    }
+    EMB_CHECK_EQ_INT((int)bad, 0);
+    EMB_CHECK(copied > 0u);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Changes that make a context appear below a box whose walk found none, while the layout keeps the fragments: the box is in
+ * the layout's record (not kept), and its walk is not left out. Each step's list equals a full build. */
+EMB_TEST(a_context_that_appears_below_a_bare_box_is_found)
+{
+    ph h = ph_make("<style>html,body{margin:0} #s>div{height:12px;border-bottom:1px solid #ccd}</style>"
+                   "<div id=s><div id=a>a</div><div id=b>b</div><div id=c style=isolation:isolate>c "
+                   "<span id=g style=position:relative;z-index:3>g</span></div><div id=d>d</div><div id=e>e</div>"
+                   "<div id=f>f</div></div><div id=t>t</div>",
+                   "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    static const struct {
+        const char *id, *style;
+    } steps[] = {{"t", "height:5px"},
+                 {"c", ""},
+                 {"c", "isolation:isolate"},
+                 {"t", "height:6px"},
+                 {"c", "opacity:.5"},
+                 {"c", ""},
+                 {"g", "position:relative"},
+                 {"t", "height:7px"},
+                 {"g", "position:relative;z-index:3"},
+                 {"a", "position:relative"},
+                 {"a", "position:relative;z-index:1"},
+                 {"t", "height:8px"},
+                 {"c", "contain:paint"},
+                 {"c", ""}};
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+        set_attr(&h, steps[i].id, "style", steps[i].style);
+        (void)keep_once(&h, c, &out);
+        if (!equals_full_scrolls(&h, &out)) {
+            SDL_Log("  differs after %s: '%s'", steps[i].id, steps[i].style);
+            bad++;
+        }
+    }
+    EMB_CHECK_EQ_INT((int)bad, 0);
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
+/* Generated changes on a page of sections of rows, where a kept section is not walked again for its contexts and units when
+ * the build before found none below it (paint.c, bare_skip): z-index contexts, positioned and sticky boxes, opacity groups,
+ * scroll and clip containers come and go deep in the sections, rows and sections become contexts or units and stop being
+ * ones by changes of their paint only (in a flex column and in block flow, where the layout keeps a section's fragment),
+ * and sections move and change size. Every list equals a full build, with the same scroll containers and sticky state, and
+ * the walks are left out often. */
+EMB_TEST(generated_contexts_below_kept_boxes_equal_a_full_build)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fails0 = embi_incr_verify_failures();
+    enum { NS = 10, NR = 8 };
+    char page[16384];
+    size_t k = (size_t)snprintf(page, sizeof page,
+                                "<style>html,body{margin:0} .s{background:#eef;margin:2px} .s>div{height:12px;"
+                                "border-bottom:1px solid #ccd} .s>div>span{background:#fdd}</style><div id=all "
+                                "style=display:flex;flex-direction:column>");
+    for (int g = 0; g < NS; g++) {
+        if (g == NS / 2) {
+            /* the second half in block flow, where a section stays when only a row's paint changes */
+            k += (size_t)snprintf(page + k, sizeof page - k, "</div><div id=blk>");
+        }
+        k += (size_t)snprintf(page + k, sizeof page - k, "<div id=s%d class=s>", g);
+        for (int j = 0; j < NR; j++) {
+            k += (size_t)snprintf(page + k, sizeof page - k, "<div id=d%d_%d>row %d <span id=p%d_%d>x</span> y</div>", g, j, j,
+                                  g, j);
+        }
+        k += (size_t)snprintf(page + k, sizeof page - k, "</div>");
+    }
+    (void)snprintf(page + k, sizeof page - k, "</div>");
+    ph h = ph_make(page, "");
+    set_attr(&h, "p1_3", "style", "position:relative;z-index:2");
+    set_attr(&h, "p2_5", "style", "opacity:.5");
+    set_attr(&h, "s3", "style", "overflow:auto;height:40px");
+    set_attr(&h, "p3_6", "style", "position:sticky;top:0");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    static const char *const span_styles[] = {"",
+                                              "position:relative;z-index:3",
+                                              "position:relative;top:1px",
+                                              "position:sticky;top:0",
+                                              "opacity:.5",
+                                              "display:inline-block;overflow:auto;width:8px;height:8px",
+                                              "display:none",
+                                              "position:absolute;z-index:-1;left:300px"};
+    static const char *const row_styles[] = {"", "height:20px", "overflow:hidden;height:8px", "position:relative;z-index:1",
+                                             "isolation:isolate"};
+    /* Paint-only changes of rows and sections that make or drop a context or a step 6 unit while the layout keeps the
+     * fragments: the walk below a section found nothing the build before, and must look again when its box was not kept. */
+    static const char *const ctx_styles[] = {"",
+                                             "opacity:.4",
+                                             "transform:scale(1.1)",
+                                             "position:sticky;top:0",
+                                             "contain:paint",
+                                             "isolation:isolate",
+                                             "will-change:transform",
+                                             "filter:blur(1px)",
+                                             "mix-blend-mode:multiply",
+                                             "position:relative;z-index:-1",
+                                             "opacity:.4;transform:scale(1.1)",
+                                             ""};
+    static char was[3][NS][NR][96]; /* the style each element has: sections, rows, spans */
+    memset(was, 0, sizeof was);
+    snprintf(was[2][1][3], sizeof was[2][1][3], "position:relative;z-index:2");
+    snprintf(was[2][2][5], sizeof was[2][2][5], "opacity:.5");
+    snprintf(was[0][3][0], sizeof was[0][3][0], "overflow:auto;height:40px");
+    snprintf(was[2][3][6], sizeof was[2][3][6], "position:sticky;top:0");
+    uint32_t rng = 5u, bad = 0u, bare = 0u, copied = 0u;
+    for (int step = 0; step < 600; step++) {
+        rng = rng * 1664525u + 1013904223u;
+        const uint32_t r = (rng >> 8) % 8u, q = (rng >> 20) % 64u;
+        uint32_t g = (rng >> 12) % NS, j = (rng >> 16) % NR;
+        char id[24], v[96];
+        switch (r) {
+        case 0:
+            snprintf(id, sizeof id, "s%u", g);
+            snprintf(v, sizeof v, "padding-top:%upx%s", q % 9u, g == 3u ? ";overflow:auto;height:40px" : "");
+            break;
+        case 1:
+            snprintf(id, sizeof id, "p%u_%u", g, j);
+            snprintf(v, sizeof v, "%s", span_styles[q % (sizeof span_styles / sizeof span_styles[0])]);
+            break;
+        case 2:
+            snprintf(id, sizeof id, "d%u_%u", g, j);
+            snprintf(v, sizeof v, "%s", row_styles[q % (sizeof row_styles / sizeof row_styles[0])]);
+            break;
+        case 3:
+            snprintf(id, sizeof id, "s%u", g);
+            snprintf(v, sizeof v, "%s", (q & 1u) != 0 ? "overflow:auto;height:50px" : "margin-left:4px");
+            break;
+        case 4:
+            snprintf(id, sizeof id, "d%u_%u", g, j);
+            snprintf(v, sizeof v, "%s", ctx_styles[q % (sizeof ctx_styles / sizeof ctx_styles[0])]);
+            break;
+        case 5:
+            snprintf(id, sizeof id, "s%u", g);
+            snprintf(v, sizeof v, "%s%s", ctx_styles[q % (sizeof ctx_styles / sizeof ctx_styles[0])],
+                     g == 3u ? ";overflow:auto;height:40px" : "");
+            break;
+        case 6: {
+            /* a z-index given to or taken from a box that stays positioned: a context with a z-index appears or goes while
+             * the box keeps its place */
+            const char *cur = (q & 1u) != 0 ? was[2][g][j] : was[1][g][j];
+            snprintf(id, sizeof id, "%s%u_%u", (q & 1u) != 0 ? "p" : "d", g, j);
+            const bool plain = strcmp(cur, "position:relative") == 0;
+            snprintf(v, sizeof v, "%s", plain ? "position:relative;z-index:2" : "position:relative");
+            break;
+        }
+        default:
+            /* the third row of a section in block flow made a context or not, while the span in it may have a z-index: the
+             * span's context then belongs to the row's, or to the page's, and the section's walk finds it */
+            j = 2u;
+            g = NS / 2u + g % (NS - NS / 2u);
+            snprintf(id, sizeof id, "d%u_%u", g, j);
+            snprintf(v, sizeof v, "%s", was[1][g][j][0] == 0 ? "isolation:isolate" : "");
+            break;
+        }
+        char *prev = (r == 1u || (r == 6u && (q & 1u) != 0)) ? was[2][g][j]
+                     : (r == 2u || r == 4u || r >= 6u)          ? was[1][g][j]
+                                                                : was[0][g][0];
+        char before[96];
+        snprintf(before, sizeof before, "%s", prev);
+        snprintf(prev, 96, "%s", v);
+        set_attr(&h, id, "style", v);
+        if ((q & 7u) == 0u) {
+            embi_frag *f = (embi_frag *)frag_of(embi_layout_root(h.eng, h.doc), ph_id(&h, "s3"));
+            if (f != nullptr && (f->flags & EMBI_FF_SCROLL) != 0) { /* only a scroll container scrolls */
+                embi_layout_frag_set_scroll(h.eng, h.doc, f, 0.0f, (float)(q % 30u));
+            }
+        }
+        embi_paint_keep_stats st = keep_once(&h, c, &out);
+        bare += st.bare;
+        copied += st.parts > 0 ? 1u : 0u;
+        if (!equals_full_scrolls(&h, &out)) {
+            if (bad < 12u) {
+                SDL_Log("  differs after step %d (%s: '%s', was '%s')", step, id, v, before);
+            }
+            bad++;
+        }
+    }
+    embi_paint_keep_stats st;
+    embi_paint_cache_keep_stats(c, &st);
+    SDL_Log("generated contexts: %llu kept builds, %llu refused, %u with parts copied, %u walks left out, %u differ",
+            (unsigned long long)st.builds, (unsigned long long)st.refused, copied, bare, bad);
+    EMB_CHECK_EQ_INT((int)bad, 0);
+    EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - fails0), 0);
+    EMB_CHECK(st.builds > 500u);
+    EMB_CHECK(bare > 1000u);
+    embi_incr_set_verify(0);
     embi_dl_free(&out);
     embi_paint_cache_free(c);
     ph_free(&h);
