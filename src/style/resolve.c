@@ -723,12 +723,16 @@ static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_eleme
         }
         gen_mask |= ps != nullptr ? 1u << pe : 0u;
         /* W6b: a pseudo-element style that is not the same object as before is a change (boxes hold the pointer). The
-         * verifying pass compares by content. */
+         * verifying pass compares by content: an equal style that is another object is a refresh (the boxes take it). */
         if (had || ps != nullptr) {
             const embi_style *o = had ? (const embi_style *)(uintptr_t)old : nullptr;
             if (o != ps) {
                 if (ds->verifying) {
-                    ds->pseudo_changed = ds->pseudo_changed || o == nullptr || ps == nullptr || embi_style_diff(o, ps) != 0;
+                    if (o == nullptr || ps == nullptr || embi_style_diff(o, ps) != 0) {
+                        ds->pseudo_differs = true;
+                    }
+                    ds->pseudo_changed = true;
+                    ds->pseudo_cls = ds->pseudo_cls > EMBI_SCH_REFRESH ? ds->pseudo_cls : (uint8_t)EMBI_SCH_REFRESH;
                 } else {
                     ds->pseudo_changed = true;
                     /* CF1: a ::before, ::after or ::marker that stays generated and whose layout properties stay is a
@@ -749,8 +753,9 @@ static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_eleme
             }
         }
         if (had) {
-            if (ds->track && !ds->verifying && (const embi_style *)(uintptr_t)old != ps) {
-                /* layout caches may be keyed by the old pseudo style's address: it joins the grave */
+            if (ds->track && (const embi_style *)(uintptr_t)old != ps) {
+                /* layout caches may be keyed by the old pseudo style's address, and its boxes hold it: it joins the grave
+                 * (the verifying pass's too) */
                 embi_vec_push(&ds->grave, (const embi_style *)(uintptr_t)old);
             } else {
                 embi_style_unref(e, (const embi_style *)(uintptr_t)old);
@@ -1041,10 +1046,11 @@ static const embi_style *enter_tail(embi_style_engine *e, embi_docstate *ds, emb
     embi_style_note_change(ds, el, (const embi_style *)el->style, style);
     el_set_style(e, el, style);
     ds->pseudo_changed = false;
+    ds->pseudo_differs = false;
     ds->pseudo_cls = 0;
     generate_pseudos(e, ds, el, style, embi_style_map_of(style, pmap), custom_only, changed, from, own, fresh);
     if (ds->pseudo_changed) {
-        embi_style_note_pseudo(ds, el, ds->pseudo_cls);
+        embi_style_note_pseudo(ds, el, ds->pseudo_cls, ds->pseudo_differs);
     }
     sens_note(e, ds, el);
     return style;

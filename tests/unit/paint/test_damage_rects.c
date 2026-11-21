@@ -306,15 +306,25 @@ EMB_TEST(text_change_with_equal_advances_damages_the_text_box)
     EMB_CHECK(text_item_covered(&h2.dl, &dmg, 1.0f));
     embi_damage_free(&dmg);
 
-    /* The same text again is no change at all. */
-    ph h3 = ph_make("<div style=\"font-size:24px;font-family:monospace\">11</div>", "");
+    /* The same text again, shaped with the same faces (the documents of one runtime share its text system), is no change at
+     * all. */
+    ph h3 = ph_make_sharing("<div style=\"font-size:24px;font-family:monospace\">11</div>", "", &h2);
     embi_damage_compute(&dmg, &h2.dl, &h3.dl, 1.0f, 800, 600, false);
     EMB_CHECK(!dmg.any);
     EMB_CHECK_EQ_INT((int)dmg.rects.len, 0);
     embi_damage_free(&dmg);
+
+    /* The same text shaped with another face that gives the same glyph ids and advances (here the same font loaded by
+     * another text system) is a change: the content hash tells the faces apart. */
+    ph h4 = ph_make("<div style=\"font-size:24px;font-family:monospace\">11</div>", "");
+    embi_damage_compute(&dmg, &h2.dl, &h4.dl, 1.0f, 800, 600, false);
+    EMB_CHECK(dmg.any);
+    EMB_CHECK(text_item_covered(&h4.dl, &dmg, 1.0f));
+    embi_damage_free(&dmg);
     ph_free(&h1);
-    ph_free(&h2);
     ph_free(&h3);
+    ph_free(&h2);
+    ph_free(&h4);
 }
 
 EMB_TEST(a_kind_change_damages_the_item_and_counts_every_changed_item)

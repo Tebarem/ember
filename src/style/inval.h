@@ -81,9 +81,13 @@ uint16_t embi_inval_get(const embi_docstate *ds, const embi_element *el);
 /* The comparison of two styles by content: 0 when no visible property differs, else an embi_style_change_class
  * (REFRESH, PAINT or LAYOUT). Pointer-equal styles give 0. */
 uint8_t embi_style_diff(const embi_style *a, const embi_style *b);
-/* Records that el's style slot goes from old to cur (called before the slot is replaced). */
+/* Records that el's style slot goes from old to cur (called before the slot is replaced). In the verifying pass a cur that
+ * differs from old by content is a mismatch; either way the change is recorded, since the boxes may hold old. */
 void embi_style_note_change(embi_docstate *ds, embi_element *el, const embi_style *old, const embi_style *cur);
-void embi_style_note_pseudo(embi_docstate *ds, embi_element *el, uint8_t cls);
+/* Records that a pseudo-element style of el changed (cls: the worst class of the changes). In the verifying pass a change
+ * that differs by content is a mismatch; one that only puts an equal style in place of another (its boxes take the new one) is
+ * recorded as the other passes record a change. */
+void embi_style_note_pseudo(embi_docstate *ds, embi_element *el, uint8_t cls, bool differs);
 /* The partial restyle of the marked paths. Leaves ds->full set when it needs the full procedure instead. */
 void embi_style_partial_pass(embi_style_engine *e, embi_docstate *ds, embi_document *doc);
 /* Frees the frame stack the partial walk keeps in the engine (engine teardown). */

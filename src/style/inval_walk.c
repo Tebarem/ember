@@ -381,7 +381,9 @@ void embi_style_note_change(embi_docstate *ds, embi_element *el, const embi_styl
         if (style_diff(old, cur, use ? 0u : DIFF_NO_CUSTOM) != 0) {
             verify_el_fail(el, "style differs between the partial and the full restyle");
         }
-        return;
+        /* The full pass replaces the slot all the same, with an equal style that is another object (an animated one, whose
+         * values are sampled again, or one with a newer custom map). The element's boxes may hold the old one: it is a
+         * change like any other, whose record keeps the old style alive until the layout has taken the new one. */
     }
     if (!ds->track || ds->lost) {
         return;
@@ -389,9 +391,9 @@ void embi_style_note_change(embi_docstate *ds, embi_element *el, const embi_styl
     (void)chg_entry(ds, el, old);
 }
 
-void embi_style_note_pseudo(embi_docstate *ds, embi_element *el, uint8_t cls)
+void embi_style_note_pseudo(embi_docstate *ds, embi_element *el, uint8_t cls, bool differs)
 {
-    if (ds->verifying) {
+    if (ds->verifying && differs) {
         verify_el_fail(el, "pseudo-element style differs between the partial and the full restyle");
         return;
     }
@@ -916,6 +918,25 @@ const embi_style *embi_style_grave_at(const embi_style_engine *e, const embi_doc
 {
     embi_docstate *ds = embi_style_ds_find((embi_style_engine *)(uintptr_t)e, (embi_document *)(uintptr_t)doc);
     return ds != nullptr && i < ds->grave.len ? ds->grave.data[i] : nullptr;
+}
+
+bool embi_style_kept_for_layout(const embi_style_engine *e, const embi_document *doc, const embi_style *s)
+{
+    embi_docstate *ds = embi_style_ds_find((embi_style_engine *)(uintptr_t)e, (embi_document *)(uintptr_t)doc);
+    if (ds == nullptr || s == nullptr) {
+        return false;
+    }
+    for (uint32_t i = 0; i < ds->chg.len; i++) {
+        if (ds->chg.data[i].old == s) {
+            return true;
+        }
+    }
+    for (uint32_t i = 0; i < ds->grave.len; i++) {
+        if (ds->grave.data[i] == s) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint32_t embi_style_restyled_count(const embi_style_engine *e, const embi_document *doc)

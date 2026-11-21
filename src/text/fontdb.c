@@ -386,6 +386,11 @@ const embi_font *embi_face_font(const embi_face *f)
     return f != nullptr ? &f->font : nullptr;
 }
 
+uint32_t embi_face_uid(const embi_face *f)
+{
+    return f->uid;
+}
+
 embi_str embi_face_family(const embi_face *f)
 {
     return f != nullptr ? f->family : (embi_str){nullptr, 0};

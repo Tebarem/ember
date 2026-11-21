@@ -9,6 +9,7 @@
 #include "embed/frames.h"
 #include "embed/frame.h"
 #include "dom/dom.h"
+#include "layout/box.h"
 #include "layout/layout.h"
 #include "paint/paint.h"
 #include "style/style.h"
@@ -472,6 +473,72 @@ EMB_TEST(a_restyle_of_another_element_does_not_restyle_the_sampled_ones)
     EMB_CHECK(tx > 0.0 && tx < 150.0);
     EMB_CHECK(!embi_animator_stale(embi_doc_animator(v->doc)));
     frame_after(v, 5);
+    EMB_CHECK(list_is_full_build(v));
+    rig_close(v, g, rt);
+}
+
+/* The ::before box of the box b of an element, or nullptr. */
+static const embi_box *before_box(const embi_box *b)
+{
+    for (const embi_box *k = b->first; k != nullptr; k = k->next) {
+        if (k->pe == EMBI_PE_BEFORE && k->el == b->el) {
+            return k;
+        }
+    }
+    return nullptr;
+}
+
+EMB_TEST(the_styles_a_verifying_restyle_replaces_stay_alive_until_the_boxes_take_the_new_ones)
+{
+    emb_runtime *rt = emb_runtime_create(nullptr);
+    EMB_REQUIRE(rt != nullptr);
+    embi_gpu *g = nullptr;
+    emb_view *v = nullptr;
+    /* An animation that ended and fills forwards: its values overlay the bar's style, and no frame samples it again. The
+     * bar's ::before inherits the animated color. */
+    OPEN_OR_SKIP(v, rt, g,
+                 "<style>body{margin:0} #bar{position:absolute;left:10px;top:10px;height:12px;width:100px;background:#c33;"
+                 "animation:grow 30ms linear forwards} @keyframes grow{from{width:100px;color:#000}to{width:280px;color:#fff}}"
+                 "#bar::before{content:'';display:block;height:4px;background:#000}"
+                 "#x{position:absolute;left:10px;top:40px;width:40px;height:20px;background:#3c6} #x.y{background:#c36}</style>"
+                 "<div id=bar></div><div id=x></div>");
+    for (int i = 0; i < 6; i++) {
+        frame_after(v, 20);
+    }
+    embi_style_engine *se = embi_doc_style_engine(v->doc);
+    embi_document *dom = embi_doc_dom(v->doc);
+    embi_element *bar = embi_get_element_by_id(dom, EMBI_STR("bar"));
+    EMB_REQUIRE(bar != nullptr && bar->box != nullptr);
+    const embi_box *bb = bar->box;
+    const embi_box *pb = before_box(bb);
+    EMB_REQUIRE(pb != nullptr);
+    const embi_style *held = bb->style, *pheld = pb->style;
+    EMB_REQUIRE(held == bar->style);
+    EMB_REQUIRE(pheld == embi_style_generated(se, bar, EMBI_PE_BEFORE));
+    /* Between two frames, a restyle of another element that a read of its style forces: the partial pass restyles that
+     * element only, and the verifying full pass after it (EMBER_VERIFY_INCREMENTAL) applies the bar's animation again, which
+     * gives it an equal style that is another object, and so to its ::before. The boxes hold the old ones until the next
+     * layout: the change set must keep them alive. */
+    EMB_CHECK(strcmp(run(v, "document.getElementById('x').className = 'y'; "
+                            "getComputedStyle(document.getElementById('x')).backgroundColor"),
+                     "rgb(204, 51, 102)") == 0);
+    const embi_style *now = bar->style, *pnow = embi_style_generated(se, bar, EMBI_PE_BEFORE);
+    EMB_REQUIRE(now != held && pnow != pheld); /* (else the test sees nothing) */
+    EMB_CHECK(embi_style_kept_for_layout(se, dom, held));
+    EMB_CHECK(embi_style_kept_for_layout(se, dom, pheld));
+    /* The next layout reads the boxes above the changed ones (what paint keeps, lchange.c) and gives the bar's boxes the new
+     * styles in place: the change is no more than a refresh. */
+    counters c0, c1;
+    counters_get(v, &c0);
+    frame_after(v, 5);
+    counters_get(v, &c1);
+    EMB_REQUIRE(bar->style == now && embi_style_generated(se, bar, EMBI_PE_BEFORE) == pnow); /* (no restyle of the bar) */
+    bb = bar->box;
+    EMB_REQUIRE(bb != nullptr);
+    EMB_CHECK(bb->style == now);
+    pb = before_box(bb);
+    EMB_CHECK(pb != nullptr && pb->style == pnow);
+    EMB_CHECK(c1.full == c0.full);
     EMB_CHECK(list_is_full_build(v));
     rig_close(v, g, rt);
 }

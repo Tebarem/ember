@@ -123,8 +123,9 @@ bool embi_tshim_content_metrics(const embi_lay_shaped *s, float *ca, float *cd);
 bool embi_tshim_deco_metrics(const embi_lay_shaped *s, float *ul_pos, float *ul_thick, float *st_pos, float *st_size);
 
 /* The content hash of a shaped run for the damage of W4d: the bytes [lo, hi) of the run, the glyphs whose cluster lies in
- * that range (glyph id, advance, offsets), the run's size and instance, and the content key the layout gave the run (the
- * font request). The face's address is not hashed (two text systems load separate faces).
+ * that range (glyph id, advance, offsets), the run's face (its process-wide id, embi_face_uid), size and instance, and the
+ * content key the layout gave the run (the font request). The faces of two text systems that load the same font are two
+ * faces: their runs hash differently.
  * Two text items with equal hashes paint the same glyphs. The hash changes when a glyph changes even if the item's
  * rect, baseline and color stay the same (a "10" that becomes "11" in equal-width digits). */
 uint64_t embi_tshim_content_hash(const embi_lay_shaped *s, uint32_t lo, uint32_t hi);

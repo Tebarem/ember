@@ -24,6 +24,7 @@ typedef struct ph {
     embi_document *doc;
     embi_css_sheet *sheet;
     embi_dl dl;
+    bool text_borrowed; /* text is another harness's (ph_make_sharing) */
 } ph;
 
 /* Joins the bodies of the <style> blocks of html with css (a body margin reset comes first, as in the layout
@@ -61,12 +62,14 @@ static inline char *ph_join_styles(const char *html, size_t n, const char *extra
     return out;
 }
 
-/* Parses html, resolves its styles with css appended, lays it out and builds the display list with cfg. */
-static inline ph ph_make_cfg(const char *html, const char *css, const embi_paint_cfg *cfg)
+/* Parses html, resolves its styles with css appended, lays it out and builds the display list with cfg, with the text system
+ * text (borrowed) or, when nullptr, one of its own. */
+static inline ph ph_make_in(const char *html, const char *css, const embi_paint_cfg *cfg, embi_text *text)
 {
     ph h;
     memset(&h, 0, sizeof h);
-    h.text = embi_tshim_create();
+    h.text_borrowed = text != nullptr;
+    h.text = text != nullptr ? text : embi_tshim_create();
     h.style = embi_style_engine_create(embi_tshim_fonts(h.text), nullptr, nullptr);
     h.doc = embi_document_new(true);
     embi_html_parser *p = embi_html_parser_new(h.doc, nullptr);
@@ -89,6 +92,20 @@ static inline ph ph_make_cfg(const char *html, const char *css, const embi_paint
     return h;
 }
 
+/* Parses html, resolves its styles with css appended, lays it out and builds the display list with cfg. */
+static inline ph ph_make_cfg(const char *html, const char *css, const embi_paint_cfg *cfg)
+{
+    return ph_make_in(html, css, cfg, nullptr);
+}
+
+/* As ph_make, with the text system of the harness other (which must be freed after this one), as the documents of one
+ * runtime share theirs: the text of the two lists is shaped with the same faces. */
+static inline ph ph_make_sharing(const char *html, const char *css, const ph *other)
+{
+    embi_paint_cfg cfg = {nullptr, nullptr, 0xFF1A73E8u, 800.0f, 600.0f, 1.0f};
+    return ph_make_in(html, css, &cfg, other->text);
+}
+
 /* Parses html and builds its display list with the default configuration (an 800 x 600 viewport). */
 static inline ph ph_make(const char *html, const char *css)
 {
@@ -104,7 +121,9 @@ static inline void ph_free(ph *h)
     embi_document_free(h->doc);
     embi_css_sheet_unref(h->sheet);
     embi_style_engine_destroy(h->style);
-    embi_tshim_destroy(h->text);
+    if (!h->text_borrowed) {
+        embi_tshim_destroy(h->text);
+    }
     memset(h, 0, sizeof *h);
 }
 

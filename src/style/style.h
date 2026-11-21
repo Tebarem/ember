@@ -297,6 +297,10 @@ uint32_t embi_style_release_grave_unreferenced(embi_style_engine *e, embi_docume
 uint32_t embi_style_grave_count(const embi_style_engine *e, const embi_document *doc);
 /* The i-th old style of the grave (i < embi_style_grave_count), borrowed. */
 const embi_style *embi_style_grave_at(const embi_style_engine *e, const embi_document *doc, uint32_t i);
+/* Whether the change set keeps s alive for the layout: s is the old style of a change not handed out yet, or in the grave.
+ * A style a box holds is its element's (or pseudo-element's) current style or one of these (a check for tests: it compares
+ * addresses only). */
+bool embi_style_kept_for_layout(const embi_style_engine *e, const embi_document *doc, const embi_style *s);
 /* The number of elements whose style was recomputed by the last resolve that did work (a counter for tests and benches). */
 uint32_t embi_style_restyled_count(const embi_style_engine *e, const embi_document *doc);
 

@@ -157,6 +157,10 @@ void embi_fontdb_set_warn(embi_fontdb *db, void (*fn)(void *user, const char *ms
 /* Gives the warning, once per registry. */
 void embi_fontdb_warn_no_font(embi_fontdb *db);
 const embi_font *embi_face_font(const embi_face *f);
+/* The face's process-wide id (never 0), which it keeps while it lives: whatever registry loaded them, two faces get the same
+ * one only when 2^23 - 1 faces were loaded between them (the counter wraps there). It is what identifies a face in a hash;
+ * its address, which a face loaded later may take again, is not. */
+uint32_t embi_face_uid(const embi_face *f);
 /* Family name (font name ID 1, or the @font-face override). */
 embi_str embi_face_family(const embi_face *f);
 
