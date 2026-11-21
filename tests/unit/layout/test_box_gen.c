@@ -8,6 +8,7 @@
 #include "layout_harness.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 static bool near(double a, double b)
@@ -465,5 +466,41 @@ EMB_TEST(box_form_control_with_a_specified_size_and_content_box_sizing)
     EMB_CHECK(w >= 120.0f + 14 && w <= 176.0f + 14 && near(hh, 36 + 14)); /* the width as above, plus padding and border */
     lh_free(&h);
 }
+
+#if EMBER_SVG
+/* The natural size of an svg root from its width, height and viewBox attributes: a plain number or one in px, after
+ * leading white space and before trailing white space alone; anything else (a percentage, another unit, a character
+ * outside ASCII, text in a wide string, a px followed by white space) leaves the attribute out. */
+EMB_TEST(box_svg_roots_take_their_size_from_plain_length_attributes)
+{
+    lh h = lh_make("<body style='margin:0'>"
+                   "<svg id=v1 width=60 height=40></svg>"
+                   "<svg id=v2 width=' 30px ' height=' 20 '></svg>"
+                   "<svg id=v3 width='25%' height=10></svg>"
+                   "<svg id=v4 width='7&nbsp;' height=10></svg>"
+                   "<svg id=v5 width=12 height='&#x4e00;'></svg>"
+                   "<svg id=v6 width=40 viewBox='0,0,80,20'></svg>"
+                   "<svg id=v7 width='8px' height='9' viewBox='0 0 &#x4e00; 4'></svg>"
+                   "<svg id=v8 height=6 viewBox=' 1 2 30 &#xe9;'></svg>"
+                   "<svg id=v9 height=6 viewBox='0 0 30 10 &#x4e00;'></svg>"
+                   "</body>",
+                   "");
+    static const struct {
+        const char *id;
+        float w, h;
+    } want[] = {{"v1", 60, 40}, {"v2", 300, 20}, {"v3", 300, 10}, {"v4", 300, 10}, {"v5", 12, 150},
+                {"v6", 40, 10}, {"v7", 8, 9},    {"v8", 300, 6},  {"v9", 18, 6}};
+    for (uint32_t i = 0; i < sizeof want / sizeof want[0]; i++) {
+        float w = 0, hh = 0;
+        EMB_CHECK(border_size(&h, want[i].id, &w, &hh));
+        if (!near(w, want[i].w) || !near(hh, want[i].h)) {
+            printf("  %s: %g x %g, want %g x %g\n", want[i].id, (double)w, (double)hh, (double)want[i].w,
+                   (double)want[i].h);
+            EMB_CHECK(false);
+        }
+    }
+    lh_free(&h);
+}
+#endif
 
 EMB_TEST_MAIN()

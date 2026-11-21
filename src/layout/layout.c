@@ -281,6 +281,7 @@ static void doc_destroy(embi_lay_doc *ld)
     embi_lay_pool_destroy(&ld->pool);
     embi_free(ld->tmemo, (size_t)ld->tmemo_n * sizeof *ld->tmemo);
     embi_free(ld->stab, (size_t)ld->stab_n * sizeof *ld->stab);
+    embi_free(ld->grave_tab, (size_t)ld->grave_cap * sizeof *ld->grave_tab);
     embi_hashmap_free(&ld->pmap);
     embi_vec_free(&ld->preps);
     embi_vec_free(&ld->tents);
@@ -568,18 +569,18 @@ void embi_lay_reset_boxes(embi_box *top)
  * refreshed (generated boxes of descendants, the anonymous boxes below them) can still hold one). The set holds the styles
  * of the grave (a flat open-addressing table of pointers, sized for them: a page where every element restyled in the frame
  * has as many as it has boxes, and a hash map grown from empty and filled with every box's style cost more than the layout
- * itself); the walk over the boxes marks the ones some box holds. */
+ * itself); the walk over the boxes marks the ones some box holds. The table stays with the document for the next walk: a
+ * slot holds a style of this walk when its stamp is the walk's (gen), so no walk empties it. */
 typedef struct grave_set {
-    const embi_style **key; /* nullptr: empty */
-    bool *held;
-    uint32_t mask;
+    struct embi_grave_slot *tab;
+    uint32_t mask, gen;
 } grave_set;
 
 static uint32_t grave_slot(const grave_set *g, const embi_style *s)
 {
     uint64_t h = ((uint64_t)(uintptr_t)s >> 4) * 0x9e3779b97f4a7c15ull;
     uint32_t i = (uint32_t)(h >> 40) & g->mask;
-    while (g->key[i] != nullptr && g->key[i] != s) {
+    while (g->tab[i].gen == g->gen && g->tab[i].key != s) {
         i = (i + 1) & g->mask;
     }
     return i;
@@ -592,10 +593,10 @@ static bool grave_style_held(void *user, const embi_style *s)
 {
     grave_set *g = user;
     uint32_t i = grave_slot(g, s);
-    if (g->key[i] != s || !g->held[i]) {
+    if (g->tab[i].gen != g->gen || !g->tab[i].held) {
         return false;
     }
-    g->held[i] = false;
+    g->tab[i].held = false;
     return true;
 }
 
@@ -612,8 +613,24 @@ static bool grave_style_held(void *user, const embi_style *s)
 #define GRAVE_SLACK 1024u
 #define GRAVE_SLACK_MIN 128u
 
+/* The test switch of the walks (embi_lay_set_grave_test): a slack for every document (0: the one below) and a function
+ * called at the start of each walk. */
+static uint32_t g_grave_slack;
+static void (*g_grave_hook)(void *user);
+static void *g_grave_hook_user;
+
+void embi_lay_set_grave_test(uint32_t slack, void (*hook)(void *user), void *user)
+{
+    g_grave_slack = slack;
+    g_grave_hook = hook;
+    g_grave_hook_user = user;
+}
+
 static uint32_t grave_slack(const embi_lay_doc *ld)
 {
+    if (g_grave_slack != 0) {
+        return g_grave_slack;
+    }
     const uint32_t s = ld->nb_base / 4u;
     return s < GRAVE_SLACK_MIN ? GRAVE_SLACK_MIN : s > GRAVE_SLACK ? GRAVE_SLACK : s;
 }
@@ -632,18 +649,34 @@ static void release_grave_unused(embi_layout_engine *e, embi_lay_doc *ld, embi_d
         ld->grave_skips++;
         return;
     }
-    ld->grave_walks++;
     uint32_t cap = 16;
     while (cap < 2u * n) {
         cap *= 2u;
     }
+    if (ld->grave_cap != cap || ld->grave_gen == UINT32_MAX) {
+        struct embi_grave_slot *t = embi_calloc(cap, sizeof *t); /* (stamps 0: no walk's) */
+        if (t == nullptr) {
+            return; /* (out of memory: the styles stay in the grave until a later walk) */
+        }
+        embi_free(ld->grave_tab, (size_t)ld->grave_cap * sizeof *ld->grave_tab);
+        ld->grave_tab = t;
+        ld->grave_cap = cap;
+        ld->grave_gen = 0;
+    }
+    ld->grave_walks++;
+    if (g_grave_hook != nullptr) {
+        g_grave_hook(g_grave_hook_user);
+    }
     grave_set g;
+    g.tab = ld->grave_tab;
     g.mask = cap - 1u;
-    g.key = embi_calloc(cap, sizeof *g.key);
-    g.held = embi_calloc(cap, sizeof *g.held);
+    g.gen = ++ld->grave_gen;
     for (uint32_t i = 0; i < n; i++) {
         const embi_style *s = embi_style_grave_at(e->style, doc, i);
-        g.key[grave_slot(&g, s)] = s;
+        struct embi_grave_slot *z = &g.tab[grave_slot(&g, s)];
+        z->key = s;
+        z->gen = g.gen;
+        z->held = false;
     }
     const embi_box *b = ld->root_box;
     while (b != nullptr) {
@@ -651,8 +684,8 @@ static void release_grave_unused(embi_layout_engine *e, embi_lay_doc *ld, embi_d
          * grave when it changes or leaves the document) */
         if (b->style != nullptr && (b->pe != 0 || b->el == nullptr || b->el->style != b->style)) {
             uint32_t i = grave_slot(&g, b->style);
-            if (g.key[i] != nullptr) {
-                g.held[i] = true;
+            if (g.tab[i].gen == g.gen) {
+                g.tab[i].held = true;
             }
         }
         const embi_box *first = embi_box_is_text(b) ? nullptr : b->first;
@@ -668,8 +701,6 @@ static void release_grave_unused(embi_layout_engine *e, embi_lay_doc *ld, embi_d
         }
     }
     (void)embi_style_release_grave_unreferenced(e->style, doc, grave_style_held, &g);
-    embi_free(g.key, (size_t)cap * sizeof *g.key);
-    embi_free(g.held, (size_t)cap * sizeof *g.held);
     ld->grave_left = embi_style_grave_count(e->style, doc);
 }
 

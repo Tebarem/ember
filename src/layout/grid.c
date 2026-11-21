@@ -103,6 +103,7 @@ struct gst {
     gitem *items;
     uint32_t ni, icap;
     float *bf, *bl;     /* root: the largest first and last baseline distance of the baseline group at each row */
+    const gsz *rz;      /* root: what the rows are sized under while their contributions are gathered (row_skip) */
 };
 
 /* The request a parent hands to the layout of one of its subgrid items (embi_lctx.gsub). */
@@ -997,7 +998,10 @@ static void row_contrib(gst *g, gitem *it, gcon *out)
     if (it->subax[1]) {
         c->gsub = &rq;
     }
+    /* (the item's final layout starts from the gutters it had before this one: as it does when it is not measured) */
+    const uint32_t gut = embi_lay_gut_save(c, k);
     bool laid = lay_item(g, it, aw, NAN, false);
+    embi_lay_gut_restore(c, k, gut);
     c->gsub = prev_sub;
     if (!laid || it->fr == nullptr) {
         out->s.mn = out->s.mx = out->s.mi = 0;
@@ -1053,6 +1057,71 @@ static void row_contrib(gst *g, gitem *it, gcon *out)
     }
 }
 
+/* ------------------------------------------------------------------ rows that do not read an item's height */
+
+static bool g_row_skip_on = true;
+
+void embi_lay_set_grid_row_skip_enabled(bool on)
+{
+    g_row_skip_on = on;
+}
+
+/* Whether the row sizing of the root grid g under z reads none of the block-size contributions of the item that only its
+ * measuring layout gives (row_contrib: the item laid out at its column width with an auto height); then the item is not
+ * laid out here and *e gets what the sizing does read. The tracks come out the same, and the item's final layout is what
+ * it was: embi_grid_content lays every item out in its area whether it was measured or not, and from the same scrollbar
+ * gutters (row_contrib puts back the ones the measuring layout leaves in the scroll containers it laid out).
+ *   - Every track the item spans has a fixed minimum and a fixed maximum, or a flexible maximum against a definite size:
+ *     no sub-step of embi_grid_resolve_intrinsic has a track of the item's span in its set (neither a fixed minimum nor a
+ *     fixed or flexible maximum is intrinsic), and the flexible tracks are expanded against the leftover space, not from
+ *     the items (embi_grid_fr_indef). The contributions are NaN, which every sub-step skips.
+ *   - The rows are one auto track that stretches against a definite size: it ends at the larger of the space and its base
+ *     size whatever its growth limit (finish_definite), so the min-content and max-content contributions are never read
+ *     (NaN) and the minimum contributions alone count. An item gives its minimum contribution without a height when its
+ *     used minimum height is its borders and paddings (row_contrib takes the smaller of it and the measured height, and a
+ *     border-box height is never below them), or when it is auto on a scroll container (then it is those edges too).
+ * Items aligned to a baseline (the shims need their measured baselines) and subgrids are measured as before. */
+static bool row_skip(gst *g, gitem *it, const gsz *z, gcon *e)
+{
+    if (!g_row_skip_on || g->parent != nullptr || it->subax[0] || it->subax[1] || z->mode != GSZ_NORMAL ||
+        it->al[0] == AK_BASELINE || it->al[0] == AK_LBASELINE) {
+        return false;
+    }
+    const gax *rx = &g->ax[0];
+    if (it->en[0] > rx->nt || it->st[0] >= it->en[0]) {
+        return false;
+    }
+    bool fixed = true;
+    for (uint32_t j = it->st[0]; j < it->en[0] && fixed; j++) {
+        const gtrack *t = &rx->tr[j];
+        fixed = t->collapsed ||
+                (t->mink == GTK_FIXED && (t->maxk == GTK_FIXED || (t->maxk == GTK_FR && !isnan(z->avail))));
+    }
+    if (fixed) {
+        e->s.mn = e->s.mx = e->s.mi = NAN;
+        return true;
+    }
+    const gtrack *t0 = &rx->tr[0];
+    if (rx->nt != 1 || t0->collapsed || t0->mink != GTK_AUTO || t0->maxk != GTK_AUTO || isnan(z->avail) || !z->stretch) {
+        return false;
+    }
+    embi_lctx *c = g->c;
+    embi_box *k = it->box;
+    if ((k->kind != EMBI_BK_BLOCK && k->kind != EMBI_BK_FLEX && k->kind != EMBI_BK_GRID) || is_replaced(c, k)) {
+        return false;
+    }
+    embi_edges bdr, pad;
+    item_edges(g, it, col_area(g, it), &bdr, &pad);
+    float edv = bdr.t + bdr.b + pad.t + pad.b;
+    float minh = min_len_bb(c, k, false, NAN, edv);
+    if (isnan(minh) ? !scrolls_in(c, k, 0) : minh != edv) {
+        return false;
+    }
+    e->s.mi = edv + it->m[0][0] + it->m[0][1] + it->xm[0][0] + it->xm[0][1];
+    e->s.mn = e->s.mx = NAN;
+    return true;
+}
+
 static gst *ensure_sub(gst *g, gitem *it);
 
 /* Appends the contributions of the items of g to axis a of the root, with g's track 0 at root track
@@ -1093,6 +1162,8 @@ static bool gather_item(gst *g, gitem *it, int a, gcv *out, uint32_t base)
     e.s.b = base + it->en[a];
     if (a == 1) {
         col_contrib(g, it, &e.s.mn, &e.s.mx, &e.s.mi);
+    } else if (g->rz != nullptr && base == 0 && row_skip(g, it, g->rz, &e)) {
+        g->c->ld->grid_row_skips++;
     } else {
         row_contrib(g, it, &e);
     }
@@ -1374,7 +1445,9 @@ static void area_of(const gax *x, uint32_t a, uint32_t b, float *s, float *e)
 static bool size_axis(gst *g, int a, const gsz *z)
 {
     gcv cv = {nullptr, 0, 0};
+    g->rz = a == 0 ? z : nullptr;
     bool ok = gather(g, a, &cv, 0);
+    g->rz = nullptr;
     gsitem *si = ok ? to_items(g, &cv, a) : nullptr;
     if (si == nullptr) {
         embi_free(cv.d, (size_t)cv.cap * sizeof *cv.d);

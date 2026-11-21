@@ -1154,6 +1154,35 @@ static embi_box *gut_box_first(const embi_lctx *c, embi_box *b)
     return (b->tflags & EMBI_TF_LCGUT) != 0 ? gut_box_next(c, b, b) : nullptr;
 }
 
+/* The gutter flags of the scroll containers of b's subtree, pushed on the stack of the layouts in progress (ld->lct) before
+ * a layout of b that only measures it, and put back by embi_lay_gut_restore after it: the layout of b that places it then
+ * starts from the gutters it starts from when the measuring layout does not run (block.c starts an overflow: auto box with
+ * the gutters its last layout needed, and a box whose content fits with a gutter and overflows without one keeps either). */
+uint32_t embi_lay_gut_save(const embi_lctx *c, embi_box *b)
+{
+    embi_lay_doc *ld = c->ld;
+    const uint32_t t0 = ld->lct.len;
+    if (embi_lay_gutter_below(c, b)) {
+        for (embi_box *x = gut_box_first(c, b); x != nullptr; x = gut_box_next(c, b, gut_next(b, x))) {
+            embi_vec_push(&ld->lct, (uint16_t)(x->flags2 & LC_GUT));
+        }
+    }
+    return t0;
+}
+
+void embi_lay_gut_restore(const embi_lctx *c, embi_box *b, uint32_t t0)
+{
+    embi_lay_doc *ld = c->ld;
+    uint32_t i = t0;
+    if (ld->lct.len == t0) {
+        return;
+    }
+    for (embi_box *x = gut_box_first(c, b); x != nullptr && i < ld->lct.len; x = gut_box_next(c, b, gut_next(b, x))) {
+        x->flags2 = (uint16_t)((x->flags2 & ~LC_GUT) | ld->lct.data[i++]);
+    }
+    ld->lct.len = t0;
+}
+
 static bool same_bits(float a, float b)
 {
     return memcmp(&a, &b, sizeof a) == 0;

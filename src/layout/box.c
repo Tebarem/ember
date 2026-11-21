@@ -534,16 +534,52 @@ static void set_replaced(embi_box *b, float w, float h, bool ratio)
     }
 }
 
-/* A length attribute of an svg root: a plain number, optionally with px. False when it is absent
- * or given as a percentage or in another unit. */
-static bool svg_len_attr(embi_element *el, const char *name, float *out)
+/* The text of the unprefixed attribute name of an svg element (what attr_text finds: the name has no colon and is not
+ * folded outside the HTML namespace) as a C string in tmp, when it is there and its UTF-8 text is shorter than cap bytes.
+ * An ASCII value is copied as it is; another goes through the UTF-8 conversion. (Every row of a list with an icon in it
+ * reads three of these when its boxes are built.) */
+static bool svg_attr_small(const embi_element *el, embi_atom name, char *tmp, uint32_t cap)
 {
+    const embi_attr *a = nullptr;
+    for (uint32_t i = 0, n = embi_el_attr_count(el); i < n && a == nullptr; i++) {
+        const embi_attr *x = embi_el_attr_at(el, i);
+        if (x->prefix == 0 && x->name == name) {
+            a = x;
+        }
+    }
+    if (a == nullptr || a->value.len == 0) {
+        return false;
+    }
+    if (!a->value.wide && a->value.len < cap) {
+        const unsigned char *v = a->value.ptr;
+        uint32_t i = 0;
+        while (i < a->value.len && v[i] < 0x80u) {
+            i++;
+        }
+        if (i == a->value.len) {
+            memcpy(tmp, v, i);
+            tmp[i] = '\0';
+            return true;
+        }
+    }
     embi_sb sb = {0};
-    bool ok = false;
-    if (attr_text(el, name, &sb) && sb.len > 0 && sb.len < 64) {
-        char tmp[64];
+    embi_dstr_append_utf8(&sb, a->value);
+    bool ok = sb.len > 0 && sb.len < cap;
+    if (ok) {
         memcpy(tmp, sb.data, sb.len);
         tmp[sb.len] = '\0';
+    }
+    embi_sb_free(&sb);
+    return ok;
+}
+
+/* A length attribute of an svg root: a plain number, optionally with px. False when it is absent
+ * or given as a percentage or in another unit. */
+static bool svg_len_attr(embi_element *el, embi_atom name, float *out)
+{
+    bool ok = false;
+    char tmp[64];
+    if (svg_attr_small(el, name, tmp, sizeof tmp)) {
         char *end = nullptr;
         double v = SDL_strtod(tmp, &end);
         if (end != tmp && v >= 0 && isfinite((float)v)) {
@@ -556,19 +592,15 @@ static bool svg_len_attr(embi_element *el, const char *name, float *out)
             }
         }
     }
-    embi_sb_free(&sb);
     return ok;
 }
 
 /* The viewBox of an svg root: four numbers whose last two (the size) are positive. */
 static bool svg_viewbox(embi_element *el, float *vw, float *vh)
 {
-    embi_sb sb = {0};
     bool ok = false;
-    if (attr_text(el, "viewBox", &sb) && sb.len > 0 && sb.len < 256) {
-        char tmp[256];
-        memcpy(tmp, sb.data, sb.len);
-        tmp[sb.len] = '\0';
+    char tmp[256];
+    if (svg_attr_small(el, EMBI_ATOM_viewBox, tmp, sizeof tmp)) {
         double v[4] = {0, 0, 0, 0};
         const char *p = tmp;
         bool good = true;
@@ -589,7 +621,6 @@ static bool svg_viewbox(embi_element *el, float *vw, float *vh)
             ok = true;
         }
     }
-    embi_sb_free(&sb);
     return ok;
 }
 
@@ -622,8 +653,8 @@ static bool replaced_for(embi_lctx *c, embi_box *b, embi_element *el)
          * ratio when there is one, else from the 300x150 default of replaced elements. */
         float w = 0, h = 0, vw = 0, vh = 0;
         bool nosize = false;
-        bool has_w = svg_len_attr(el, "width", &w);
-        bool has_h = svg_len_attr(el, "height", &h);
+        bool has_w = svg_len_attr(el, EMBI_ATOM_width, &w);
+        bool has_h = svg_len_attr(el, EMBI_ATOM_height, &h);
         bool has_vb = svg_viewbox(el, &vw, &vh);
         if (!has_w || !has_h) {
             if (has_vb) {

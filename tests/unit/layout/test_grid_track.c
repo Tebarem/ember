@@ -429,4 +429,36 @@ EMB_TEST(grid_track_min_content_constraint_has_a_zero_flex_fraction)
     EMB_CHECK(near(t2[1].base, 30.0f));
 }
 
+/* One auto track that stretches against a definite size (the rows of a grid with one auto row and a height) ends at the
+ * size whatever the items' min-content and max-content contributions, or at its base size when the minimum contributions
+ * pass the size, exactly, whether the growth limit is known or not (grid.c row_skip leaves the contributions out: NaN), and
+ * when the limit is a hair below the size (the maximize and stretch steps leave a gap under their tolerance). Without
+ * stretch the growth limit counts. */
+EMB_TEST(grid_track_one_stretched_auto_track_ends_at_the_space_or_its_base)
+{
+    static const struct {
+        float mn, mx, mi, avail;
+        bool stretch;
+        float want;
+    } cases[] = {
+        {30.0f, 60.0f, 10.0f, 100.0f, true, 100.0f},   {NAN, NAN, 10.0f, 100.0f, true, 100.0f},
+        {NAN, NAN, 130.0f, 100.0f, true, 130.0f},      {200.0f, 300.0f, 0.0f, 100.0f, true, 100.0f},
+        {150.0f, 150.0f, 150.0f, 100.0f, true, 150.0f}, {30.0f, 60.0f, 10.0f, 100.0f, false, 60.0f},
+        {0.1f, 0.2f, 0.3f, 0.7f, true, 0.7f},           {NAN, NAN, 0.0f, 33.3f, true, 33.3f},
+        {NAN, NAN, 0.3f, 0.7f, true, 0.7f},            {88.0f, 88.0f, 0.0f, 88.0000076f, true, 88.0000076f},
+        {NAN, NAN, 0.0f, 88.0000076f, true, 88.0000076f},
+    };
+    for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        gtrack t[1] = {auto_track()};
+        gsitem it[1] = {{0, 1, cases[i].mn, cases[i].mx, cases[i].mi}};
+        gsz z = {cases[i].avail, 0.0f, INFINITY, GSZ_NORMAL, cases[i].stretch};
+        (void)embi_grid_size_tracks(t, 1, it, 1, 0.0f, &z);
+        if (cases[i].stretch) {
+            EMB_CHECK(t[0].base == cases[i].want);
+        } else {
+            EMB_CHECK(near(t[0].base, cases[i].want));
+        }
+    }
+}
+
 EMB_TEST_MAIN()
