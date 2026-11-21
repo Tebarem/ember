@@ -354,4 +354,67 @@ EMB_TEST(path_clear_removes_everything)
     embi_path_destroy(p);
 }
 
+/* The hash a path keeps between two asks follows every change: each change gives the hash a fresh path with the same segments
+ * has, and a copy has its source's. */
+static uint64_t fresh_hash(void (*build)(embi_path *p, int step), int step)
+{
+    embi_path *q = embi_path_create(0.0f);
+    if (q == nullptr) {
+        return 0;
+    }
+    build(q, step);
+    const uint64_t h = embi_path_hash(q);
+    embi_path_destroy(q);
+    return h;
+}
+
+static void hash_steps(embi_path *p, int step)
+{
+    embi_path_move_to(p, 1.0f, 2.0f);
+    embi_path_line_to(p, 10.0f, 2.0f);
+    if (step >= 1) {
+        embi_path_quad_to(p, 12.0f, 6.0f, 10.0f, 10.0f);
+    }
+    if (step >= 2) {
+        embi_path_close(p);
+    }
+    if (step >= 3) {
+        embi_path_move_to(p, 20.0f, 20.0f);
+    }
+    if (step >= 4) {
+        embi_path_cubic_to(p, 22.0f, 20.0f, 24.0f, 26.0f, 20.0f, 28.0f);
+    }
+}
+
+EMB_TEST(path_hash_kept_between_asks_follows_every_change)
+{
+    embi_path *p = embi_path_create(0.0f);
+    EMB_REQUIRE(p != nullptr);
+    hash_steps(p, 0);
+    const uint64_t h0 = embi_path_hash(p);
+    EMB_CHECK(embi_path_hash(p) == h0 && h0 == fresh_hash(hash_steps, 0));
+    embi_path_quad_to(p, 12.0f, 6.0f, 10.0f, 10.0f);
+    const uint64_t h1 = embi_path_hash(p);
+    EMB_CHECK(h1 != h0 && h1 == fresh_hash(hash_steps, 1));
+    embi_path_close(p);
+    const uint64_t h2 = embi_path_hash(p);
+    EMB_CHECK(h2 != h1 && h2 == fresh_hash(hash_steps, 2));
+    embi_path_move_to(p, 20.0f, 20.0f);
+    EMB_CHECK(embi_path_hash(p) == fresh_hash(hash_steps, 3));
+    embi_path_cubic_to(p, 22.0f, 20.0f, 24.0f, 26.0f, 20.0f, 28.0f);
+    const uint64_t h4 = embi_path_hash(p);
+    EMB_CHECK(h4 != h2 && h4 == fresh_hash(hash_steps, 4));
+    embi_path *c = embi_path_clone(p);
+    EMB_REQUIRE(c != nullptr);
+    EMB_CHECK(embi_path_hash(c) == h4);
+    embi_path_line_to(c, 30.0f, 30.0f);
+    EMB_CHECK(embi_path_hash(c) != h4 && embi_path_hash(p) == h4);
+    embi_path_clear(p);
+    EMB_CHECK(embi_path_hash(p) != h4);
+    hash_steps(p, 0);
+    EMB_CHECK(embi_path_hash(p) == h0);
+    embi_path_destroy(c);
+    embi_path_destroy(p);
+}
+
 EMB_TEST_MAIN()

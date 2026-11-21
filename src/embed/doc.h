@@ -198,6 +198,10 @@ uint32_t embi_doc_comp_patches(const embi_doc *d);
 /* The damage of the last cached paint as page-px rects (x0, y0, x1, y1) when it built or patched part of the list that was
  * on screen (prev) and left the rest as it was: what it replaced, before and after. False when the lists must be compared. */
 bool embi_doc_paint_damage(const embi_doc *d, const embi_dl *prev, const float (**rects)[4], uint32_t *n);
+/* The runs of items the last paint copied whole from the list it painted before (paint.h, embi_paint_cache_copied_runs), the
+ * hint of the damage compare (damage.h, embi_damage_compute_hinted). False, with none, when it copied none. */
+struct embi_damage_run;
+bool embi_doc_paint_runs(const embi_doc *d, const struct embi_damage_run **runs, uint32_t *n);
 /* Whether the last cached paint changed the list by patches of single elements only, and the items they replaced. */
 bool embi_doc_last_paint_patch(const embi_doc *d, uint32_t *items);
 /* Diagnostics of the paint cache since the last call (see embi_paint_info). */

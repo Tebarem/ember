@@ -134,6 +134,7 @@ typedef struct gchunk {
 struct gverify;
 
 struct embi_gfx {
+    EMBI_VEC(uint32_t) pxmap, pcmap; /* draw_pass: the seg's xmap and cmap, kept from draw to draw */
     embi_svgcache *svgs;               /* R4c: parsed SVG images by URL */
     struct embi_style_engine *svg_se;  /* R4c: the engine they are styled with */
     embi_gpu *g;
@@ -3035,6 +3036,12 @@ embi_scene *embi_gfx_test_scene(embi_gfx *gx)
     return embi_renderer_scene(gx->r);
 }
 
+uint64_t embi_gfx_scene_live_bytes(embi_gfx *gx)
+{
+    const embi_scene *sc = gx != nullptr && gx->r != nullptr ? embi_renderer_scene(gx->r) : nullptr;
+    return sc != nullptr ? embi_scene_get_stats(sc).live_bytes : 0u;
+}
+
 uint64_t embi_gfx_verify_failures(embi_gfx *gx, uint64_t *draws)
 {
     if (draws != nullptr) {
@@ -3122,9 +3129,10 @@ static bool draw_pass(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_ta
     s.group = group;
     s.nx = d->xforms.len;
     s.nc = d->clips.len;
-    s.xmap = SDL_malloc((s.nx > 0 ? s.nx : 1) * sizeof *s.xmap);
-    s.cmap = SDL_malloc((s.nc > 0 ? s.nc : 1) * sizeof *s.cmap);
-    EMBI_ASSERT(s.xmap != nullptr && s.cmap != nullptr);
+    embi_vec_reserve(&gx->pxmap, s.nx > 0 ? s.nx : 1u);
+    embi_vec_reserve(&gx->pcmap, s.nc > 0 ? s.nc : 1u);
+    s.xmap = gx->pxmap.data;
+    s.cmap = gx->pcmap.data;
     bool ok = true;
     /* A region frame needs the replacing pipeline; without it the damage is repainted as a full frame. */
     const bool as_full = dm->full || !embi_renderer_region_ok(gx->r);
@@ -3223,8 +3231,6 @@ static bool draw_pass(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_ta
             s.cull = false;
         }
     }
-    SDL_free(s.xmap);
-    SDL_free(s.cmap);
     embi_vec_free(&s.pending);
     return ok;
 }
@@ -3488,6 +3494,8 @@ void embi_gfx_destroy(embi_gfx *gx)
     anim_clear(gx);
     verify_destroy(gx);
     embi_vec_free(&gx->changed);
+    embi_vec_free(&gx->pxmap);
+    embi_vec_free(&gx->pcmap);
     if (gx->text != nullptr) {
         embi_fonts_set_bitmap_sink(gx->text, nullptr, nullptr);
     }

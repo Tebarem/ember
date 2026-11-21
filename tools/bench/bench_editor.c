@@ -8,6 +8,7 @@
  *
  *   bench_editor [--bundle DIR] [--messages FILE] [--rounds N] [--in-flight N] [--gpu-load N] [--hover N] [--caret N]
  *                [--scroll N] [--drag N] [--gpu-split] [--budget MS] [--system-fonts] [--quiet] [--verbose]
+ *                [--frame-log FILE]
  *
  * --bundle DIR     the editor bundle (index.html and its scripts and styles; default ../falcon-editor-bundle)
  * --messages FILE  the messages (default ../editor_edit_messages.jsonl)
@@ -37,6 +38,13 @@
  * --system-fonts   the runtime indexes and uses the machine's fonts (default off, so the numbers do not depend on them)
  * --quiet          only the summary lines
  * --verbose        the view's stats of each message's last frame
+ * --frame-log FILE one line per frame that recorded something (every message frame and scenario frame), written to FILE: the
+ *                  frame's CPU time (emb_view_stats.frame_cpu_ms) split into the page's scripts (the update's script steps
+ *                  without the layouts they forced: embi_view_split), style and layout (all the layouts of the frame,
+ *                  embi_layout_prof), display list, damage and record (emb_view_stats), and the rest of the frame; the minor
+ *                  and major collections the realm ran during the frame (it reports no GC time); the items, damage
+ *                  area and draws; and the live heap (embi_mem_live) and the retained scene's live chunk bytes after
+ *                  the frame, in KB. A line starting with # names the columns. The bench's own output is unchanged
  *
  * Per message: the wall time from the post to the idle view (all frames: the script, its forced layouts, the frame's own
  * style, layout and paint, the GPU recording; the wait for the GPU is not counted), the number of embi_layout_document calls
@@ -50,10 +58,13 @@
 #include <ember/ember_script.h>
 
 #include "base/base.h"
+#include "bindings/bind.h"
 #include "bench_budget.h"
 #include "embed/doc.h"
 #include "embed/embed_int.h"
+#include "embed/gfx.h"
 #include "embed/script_int.h"
+#include "js/runtime.h"
 #include "layout/layout.h"
 #include "paint/paint.h"
 #include "style/style.h"
@@ -143,6 +154,51 @@ static bool g_budget_failed;
 static bb_scn *g_bb;
 static double g_last_gpu_ms = -1.0;
 
+/* --frame-log: the file (nullptr: none), the scenario the frames belong to ("msg" for the messages) and the frames written. */
+static FILE *g_flog;
+static const char *g_flog_scn = "msg";
+static uint32_t g_flog_n;
+
+/* The collections the realm of v's document has run so far (minor and major). */
+static void gc_counts(emb_view *v, uint64_t *minor, uint64_t *major)
+{
+    *minor = *major = 0;
+    embi_script *sc = v->doc != nullptr ? embi_doc_script(v->doc) : nullptr;
+    embi_bind_ctx *bc = sc != nullptr ? embi_script_bind_if(sc) : nullptr;
+    embi_js_runtime *rt = bc != nullptr ? embi_bind_runtime(bc) : nullptr;
+    if (rt != nullptr) {
+        embi_js_mem_stats ms;
+        embi_js_get_mem_stats(rt, &ms);
+        *minor = ms.minor_count;
+        *major = ms.major_count;
+    }
+}
+
+/* One line of the frame log: the frame that just recorded (vs its stats, l0 and l1 the layout counters around it, minor0 and
+ * major0 the collections before it). */
+static void flog_frame(emb_view *v, const emb_view_stats *vs, const embi_layout_prof *l0, const embi_layout_prof *l1,
+                       uint64_t minor0, uint64_t major0)
+{
+    uint64_t minor1, major1;
+    gc_counts(v, &minor1, &major1);
+    const double style = ticks_ms(l1->style_ticks - l0->style_ticks);
+    const double layout = ticks_ms(l1->ticks - l0->ticks) - style;
+    double script = ticks_ms(v->split.steps_ticks) - ticks_ms(v->split.steps_lay_ticks);
+    script = script > 0.0 ? script : 0.0;
+    const double other = vs->frame_cpu_ms - script - style - layout - vs->display_list_ms - vs->damage_ms - vs->record_ms;
+    const uint64_t scene_kb = v->gfx != nullptr ? embi_gfx_scene_live_bytes(v->gfx) / 1024u : 0u;
+    if (g_flog_n == 0) {
+        fprintf(g_flog, "# scenario frame measured cpu_ms script_ms layout_ms style_ms display_list_ms damage_ms record_ms "
+                        "other_ms gc_minor gc_major layouts items damage_px draws heap_kb scene_kb\n");
+    }
+    fprintf(g_flog,
+            "%s %u %d %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %" PRIu64 " %u %zu %" PRIu64 "\n",
+            g_flog_scn, g_flog_n, g_bb != nullptr ? 1 : 0, vs->frame_cpu_ms, script, layout, style, vs->display_list_ms,
+            vs->damage_ms, vs->record_ms, other, minor1 - minor0, major1 - major0, l1->calls - l0->calls, vs->items,
+            vs->damage_area, vs->gpu_draws, embi_mem_live() / 1024u, scene_kb);
+    g_flog_n++;
+}
+
 static void wait_oldest(SDL_GPUDevice *dev)
 {
     SDL_WaitForGPUFences(dev, true, &g_fences[0], 1);
@@ -195,6 +251,13 @@ static bool frame(SDL_GPUDevice *dev, emb_view *v, uint64_t *ticks)
 {
     gpu_load(dev);
     g_last_gpu_ms = -1.0;
+    embi_layout_prof l0;
+    uint64_t minor0 = 0, major0 = 0;
+    embi_layout_engine *le = g_flog != nullptr && v->doc != nullptr ? embi_doc_layout_engine(v->doc) : nullptr;
+    if (le != nullptr) {
+        embi_layout_prof_get(le, &l0);
+        gc_counts(v, &minor0, &major0);
+    }
     uint64_t t0 = SDL_GetPerformanceCounter();
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(dev);
     if (cmd == nullptr) {
@@ -221,6 +284,11 @@ static bool frame(SDL_GPUDevice *dev, emb_view *v, uint64_t *ticks)
     }
     if (g_bb != nullptr) {
         bb_add_view(g_bb, changed, g_last_gpu_ms, &vs);
+    }
+    if (le != nullptr && changed && v->doc != nullptr && embi_doc_layout_engine(v->doc) == le) {
+        embi_layout_prof l1;
+        embi_layout_prof_get(le, &l1);
+        flog_frame(v, &vs, &l0, &l1, minor0, major0);
     }
     return changed;
 }
@@ -278,6 +346,7 @@ static size_t g_ev_n;
 static void scn_begin(bb_scn *bs, const char *name)
 {
     bb_init(bs, name, g_in_flight == 0);
+    g_flog_scn = name;
     g_ev_n = 0;
     g_bb = nullptr;
 }
@@ -293,6 +362,7 @@ static void scn_event(double ms)
 static void scn_end(bb_scn *bs)
 {
     g_bb = nullptr;
+    g_flog_scn = "msg";
     if (g_ev_n > 0) {
         printf("budget %s: input dispatch (not in the frame CPU) p50/p95/max %.3f / %.3f / %.3f ms over %zu calls\n", bs->name,
                bb_quant(g_ev_ms, g_ev_n, 0.50), bb_quant(g_ev_ms, g_ev_n, 0.95), bb_quant(g_ev_ms, g_ev_n, 1.0), g_ev_n);
@@ -814,6 +884,7 @@ int main(int argc, char **argv)
     const char *bundle = "../falcon-editor-bundle", *msgs_path = "../editor_edit_messages.jsonl";
     int rounds = 1, drag = 0, hover = 0, caret = 0, scroll = 0;
     bool system_fonts = false, quiet = false, verbose = false;
+    const char *flog_path = nullptr;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--bundle") == 0 && i + 1 < argc) {
             bundle = argv[++i];
@@ -840,6 +911,8 @@ int main(int argc, char **argv)
             quiet = true;
         } else if (strcmp(argv[i], "--verbose") == 0) {
             verbose = true;
+        } else if (strcmp(argv[i], "--frame-log") == 0 && i + 1 < argc) {
+            flog_path = argv[++i];
         } else if (strcmp(argv[i], "--in-flight") == 0 && i + 1 < argc) {
             const int n = atoi(argv[++i]);
             g_in_flight = SDL_clamp(n, 0, MAX_IN_FLIGHT);
@@ -848,12 +921,19 @@ int main(int argc, char **argv)
             g_gpu_load = SDL_max(n, 0);
         } else {
             fprintf(stderr, "usage: %s [--bundle DIR] [--messages FILE] [--rounds N] [--in-flight N] [--gpu-load N] [--hover N] [--caret N] "
-                            "[--scroll N] [--drag N] [--gpu-split] [--budget MS] [--system-fonts] [--quiet] [--verbose]\n", argv[0]);
+                            "[--scroll N] [--drag N] [--gpu-split] [--budget MS] [--system-fonts] [--quiet] [--verbose] "
+                            "[--frame-log FILE]\n", argv[0]);
             return 0;
         }
     }
     if (rounds < 1) {
         rounds = 1;
+    }
+    if (flog_path != nullptr) {
+        g_flog = fopen(flog_path, "w");
+        if (g_flog == nullptr) {
+            printf("bench_editor: cannot write %s; no frame log\n", flog_path);
+        }
     }
     size_t mlen = 0;
     char *mdata = SDL_LoadFile(msgs_path, &mlen);
@@ -1060,6 +1140,9 @@ int main(int argc, char **argv)
     }
     emb_view_destroy(v);
     emb_runtime_destroy(rt);
+    if (g_flog != nullptr) {
+        fclose(g_flog);
+    }
     SDL_free(abs_bundle);
     SDL_free(mdata);
     SDL_DestroyGPUDevice(dev);

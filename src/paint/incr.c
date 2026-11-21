@@ -224,6 +224,8 @@ struct embi_paint_cache {
     float k_rem, k_vw, k_vh;      /* the root font size and the root's size the master was built with */
     uint64_t k_root;              /* the root fragment it was built from (the viewport's scroll container) */
     embi_paint_keep_stats kst;
+    EMBI_VEC(embi_damage_run) kruns; /* keep_build: the runs of the master it copied (embi_paint_cache_copied_runs) */
+    uint64_t kruns_gen;              /* ... the gen of the master they are for (0: none) */
 };
 
 embi_paint_cache *embi_paint_cache_create(void)
@@ -255,6 +257,7 @@ void embi_paint_cache_free(embi_paint_cache *c)
     embi_vec_free(&c->sbox);
     embi_vec_free(&c->osbox);
     embi_vec_free(&c->kidx);
+    embi_vec_free(&c->kruns);
     embi_thash_free(&c->thash);
     embi_vec_free(&c->rec);
     embi_vec_free(&c->prec);
@@ -362,6 +365,14 @@ void embi_paint_cache_keep_next(embi_paint_cache *c, bool on)
 {
     c->keep_next = on;
     c->keep_want = c->keep_want || on;
+}
+
+bool embi_paint_cache_copied_runs(const embi_paint_cache *c, const embi_damage_run **runs, uint32_t *n)
+{
+    const bool ok = c->kruns_gen != 0 && c->kruns_gen == c->gen;
+    *runs = ok ? c->kruns.data : nullptr;
+    *n = ok ? c->kruns.len : 0u;
+    return ok;
 }
 
 void embi_paint_cache_keep_stats(const embi_paint_cache *c, embi_paint_keep_stats *out)
@@ -799,14 +810,15 @@ struct embi_pkeep {
     const embi_layout_changes *ch; /* what the layouts changed since it was built */
     uint32_t mask;                 /* of c->sidx */
     uint32_t parts, items, missed, reshaped, rescrolled, empties, bare, laid;
-    /* embi_layout_change_of of the boxes asked last (a box is asked once in each phase of its walk), by box address */
-    const struct embi_box *cb[64];
-    uint8_t cv[64];
+    /* embi_layout_change_of of the boxes asked last (a box is asked once in each phase of its walk), by box address: room for
+     * the boxes of a page's walk, which mostly ask the record about boxes it does not hold (several lookups each) */
+    const struct embi_box *cb[512];
+    uint8_t cv[512];
 };
 
 static uint32_t keep_change_of(embi_pkeep *k, const struct embi_box *b)
 {
-    const uint32_t i = (uint32_t)(((uint64_t)(uintptr_t)b * 0x9E3779B97F4A7C15ull) >> 58);
+    const uint32_t i = (uint32_t)(((uint64_t)(uintptr_t)b * 0x9E3779B97F4A7C15ull) >> 55);
     if (k->cb[i] != b) {
         k->cb[i] = b;
         k->cv[i] = (uint8_t)embi_layout_change_of(k->ch, b);
@@ -1104,16 +1116,27 @@ static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si, const embi_frag
     embi_dl *n = p->d;
     const embi_dl *o = m->o;
     const embi_pseg *s = m->s;
-    for (uint32_t i = s->c0; i < s->c1; i++) {
-        embi_dclip x = o->clips.data[i];
-        (void)map_clip(m, x.parent, &x.parent);
-        (void)map_xf(m, x.xform, &x.xform);
-        embi_vec_push(&n->clips, x);
+    /* each table and the items are copied whole, then the entries they name mapped in place */
+    const uint32_t nc0 = n->clips.len, ncn = s->c1 - s->c0;
+    embi_vec_reserve(&n->clips, nc0 + ncn);
+    if (ncn > 0) {
+        memcpy(n->clips.data + nc0, o->clips.data + s->c0, (size_t)ncn * sizeof *n->clips.data);
     }
-    for (uint32_t i = s->x0; i < s->x1; i++) {
-        embi_dxform x = o->xforms.data[i];
-        (void)map_tag(m, x.scroll, &x.scroll);
-        embi_vec_push(&n->xforms, x);
+    n->clips.len = nc0 + ncn;
+    for (uint32_t i = 0; i < ncn; i++) {
+        embi_dclip *x = &n->clips.data[nc0 + i];
+        (void)map_clip(m, x->parent, &x->parent);
+        (void)map_xf(m, x->xform, &x->xform);
+    }
+    const uint32_t nx0 = n->xforms.len, nxn = s->x1 - s->x0;
+    embi_vec_reserve(&n->xforms, nx0 + nxn);
+    if (nxn > 0) {
+        memcpy(n->xforms.data + nx0, o->xforms.data + s->x0, (size_t)nxn * sizeof *n->xforms.data);
+    }
+    n->xforms.len = nx0 + nxn;
+    for (uint32_t i = 0; i < nxn; i++) {
+        embi_dxform *x = &n->xforms.data[nx0 + i];
+        (void)map_tag(m, x->scroll, &x->scroll);
     }
     for (uint32_t i = s->s0; i < s->s1; i++) {
         embi_dscroll x = o->scrolls.data[i];
@@ -1123,54 +1146,57 @@ static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si, const embi_frag
         embi_vec_push(&n->scrolls, x);
         (void)embi_hashmap_put(&p->scr, x.key, ((uint64_t)x.outer << 32) | x.xform);
     }
-    const uint32_t ni0 = n->items.len;
-    embi_vec_reserve(&n->items, ni0 + (s->i1 - s->i0));
-    for (uint32_t i = s->i0; i < s->i1; i++) {
-        embi_ditem it = o->items.data[i];
-        (void)map_xf(m, it.xform, &it.xform);
-        (void)map_clip(m, it.clip, &it.clip);
-        switch (it.kind) {
+    const uint32_t ni0 = n->items.len, nin = s->i1 - s->i0;
+    embi_vec_reserve(&n->items, ni0 + nin);
+    if (nin > 0) {
+        memcpy(n->items.data + ni0, o->items.data + s->i0, (size_t)nin * sizeof *n->items.data);
+    }
+    n->items.len = ni0 + nin;
+    for (uint32_t i = 0; i < nin; i++) {
+        embi_ditem *it = &n->items.data[ni0 + i];
+        (void)map_xf(m, it->xform, &it->xform);
+        (void)map_clip(m, it->clip, &it->clip);
+        switch (it->kind) {
         case EMBI_DI_TEXT:
-            embi_vec_push(&n->runs, o->runs.data[it.aux]);
-            it.aux = n->runs.len - 1u;
+            embi_vec_push(&n->runs, o->runs.data[it->aux]);
+            it->aux = n->runs.len - 1u;
             break;
         case EMBI_DI_IMAGE:
-            it.aux = embi_pb_url(p, embi_dl_url(o, it.aux));
+            it->aux = embi_pb_url(p, embi_dl_url(o, it->aux));
             break;
         case EMBI_DI_GRADIENT: {
             const uint32_t at = n->stops.len;
-            embi_vec_reserve(&n->stops, at + it.aux2);
-            if (it.aux2 > 0) {
-                memcpy(n->stops.data + at, o->stops.data + it.aux, (size_t)it.aux2 * sizeof *n->stops.data);
+            embi_vec_reserve(&n->stops, at + it->aux2);
+            if (it->aux2 > 0) {
+                memcpy(n->stops.data + at, o->stops.data + it->aux, (size_t)it->aux2 * sizeof *n->stops.data);
             }
-            n->stops.len = at + it.aux2;
-            it.aux = at;
+            n->stops.len = at + it->aux2;
+            it->aux = at;
             break;
         }
         case EMBI_DI_PATH:
-            it.aux = embi_dl_add_path_ref(n, &o->paths.data[it.aux]);
-            if (it.styles[0] != 0) {
+            it->aux = embi_dl_add_path_ref(n, &o->paths.data[it->aux]);
+            if (it->styles[0] != 0) {
                 const uint32_t at = n->stops.len;
-                embi_vec_reserve(&n->stops, at + it.aux3);
-                if (it.aux3 > 0) {
-                    memcpy(n->stops.data + at, o->stops.data + it.aux2, (size_t)it.aux3 * sizeof *n->stops.data);
+                embi_vec_reserve(&n->stops, at + it->aux3);
+                if (it->aux3 > 0) {
+                    memcpy(n->stops.data + at, o->stops.data + it->aux2, (size_t)it->aux3 * sizeof *n->stops.data);
                 }
-                n->stops.len = at + it.aux3;
-                it.aux2 = at;
+                n->stops.len = at + it->aux3;
+                it->aux2 = at;
             }
             break;
         case EMBI_DI_SHADOW:
-            embi_vec_push(&n->shadows, o->shadows.data[it.aux]);
-            it.aux = n->shadows.len - 1u;
+            embi_vec_push(&n->shadows, o->shadows.data[it->aux]);
+            it->aux = n->shadows.len - 1u;
             break;
         case EMBI_DI_LAYER_BEGIN:
         case EMBI_DI_LAYER_END:
-            it.aux = it.aux - s->i0 + ni0;
+            it->aux = it->aux - s->i0 + ni0;
             break;
         default:
             break;
         }
-        embi_vec_push(&n->items, it);
     }
     const uint32_t nr0 = p->prec->len;
     for (uint32_t r = s->r0; r < s->r1; r++) {
@@ -1223,6 +1249,7 @@ static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si, const embi_frag
             continue;
         }
         embi_pseg g = c->osegs.data[j];
+        g.from = j == si ? s->i0 + 1u : 0u;
         g.i0 = g.i0 - s->i0 + ni0;
         g.i1 = g.i1 - s->i0 + ni0;
         g.r0 = g.r0 - s->r0 + nr0;
@@ -1518,6 +1545,19 @@ static bool keep_build(embi_paint_cache *c, embi_layout_engine *e, const embi_do
     c->kst.painted = c->master.items.len - k.items;
     c->w_copied = k.items;
     c->w_painted = c->master.items.len - k.items;
+    /* the runs it copied, for the damage (the parts kept are the ones whose items are where the part says) */
+    c->kruns.len = 0;
+    c->kruns_gen = 0;
+    if (ok && c->segs_ok) {
+        for (uint32_t i = 0; i < c->segs.len; i++) {
+            const embi_pseg *g = &c->segs.data[i];
+            if (g->from != 0 && g->i1 > g->i0) {
+                const embi_damage_run r = {g->i0, g->from - 1u, g->i1 - g->i0};
+                embi_vec_push(&c->kruns, r);
+            }
+        }
+        c->kruns_gen = c->gen;
+    }
     return ok;
 }
 
@@ -5168,6 +5208,7 @@ void embi_paint_document_incr(embi_paint_cache *c, embi_dl *out, embi_layout_eng
     const uint32_t prev_len = c->sync_len;
     const bool chain = c->painted && c->valid && prev_list != nullptr && prev_list != out && c->sync_gen == c->gen;
     c->dmg_ok = false;
+    c->kruns_gen = 0; /* keep_build sets the runs it copied */
     c->rebuilt = 0;
     c->w_painted = 0;
     c->w_copied = 0;

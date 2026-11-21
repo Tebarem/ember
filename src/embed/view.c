@@ -24,6 +24,7 @@
 #include "layout/text_shim.h"
 #include "paint/damage.h"
 #include "paint/paint.h"
+#include "layout/layout.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -1153,6 +1154,12 @@ bool embi_view_update(emb_view *v)
         embi_doc_paint_info_take(v->doc, &m0, &w0, &r0, &i0); /* what an event between the frames did is not this frame's */
     }
     const uint64_t df0 = v->dbg.on ? SDL_GetPerformanceCounter() : 0;
+    const embi_doc *const sdoc = v->doc; /* a script may replace the document (and its layout engine) */
+    embi_layout_engine *const sle = embi_doc_layout_engine(v->doc);
+    embi_layout_prof slp0;
+    embi_layout_prof_get(sle, &slp0);
+    const uint64_t sst0 = SDL_GetPerformanceCounter();
+    v->split.steps_ticks = v->split.steps_lay_ticks = 0;
     embi_doc_frame(v->doc);
     if (v->dbg.on) {
         v->dbg.frame_ms = ticks_to_ms(SDL_GetPerformanceCounter() - df0);
@@ -1186,6 +1193,12 @@ bool embi_view_update(emb_view *v)
      * to the DOM (a test removing its elements when it completes) is laid out before the paint reads the boxes. */
     if (v->doc != nullptr) {
         embi_view_layout(v);
+    }
+    if (v->doc == sdoc) {
+        embi_layout_prof slp1;
+        embi_layout_prof_get(sle, &slp1);
+        v->split.steps_ticks = SDL_GetPerformanceCounter() - sst0;
+        v->split.steps_lay_ticks = slp1.ticks - slp0.ticks;
     }
     /* The pointer's cursor follows the style this frame resolved (a :hover rule or a script may have changed it). */
     embi_input_cursor_refresh(v);
@@ -1444,7 +1457,16 @@ bool embi_view_update(emb_view *v)
             embi_damage_set_page_rects(&v->damage, rr, nr, v->scale, v->dev_w, v->dev_h);
         }
     } else {
-        embi_damage_compute_kept(&v->damage, v->prev_diff ? &v->dl[v->cur] : nullptr, out, v->scale, v->dev_w, v->dev_h, full);
+        /* after a build that copied parts of the list on screen, the runs it copied spare most of the compare */
+        const embi_damage_run *runs = nullptr;
+        uint32_t nruns = 0;
+        if (embi_doc_paint_runs(v->doc, &runs, &nruns)) {
+            embi_damage_compute_hinted(&v->damage, v->prev_diff ? &v->dl[v->cur] : nullptr, out, v->scale, v->dev_w, v->dev_h,
+                                       full, runs, nruns);
+        } else {
+            embi_damage_compute_kept(&v->damage, v->prev_diff ? &v->dl[v->cur] : nullptr, out, v->scale, v->dev_w, v->dev_h,
+                                     full);
+        }
         if (embi_incr_verify_mode() != 0 && v->prev_diff && !full && !v->damage.full) {
             /* the merged rects cover the rects of the items that changed, as they are */
             embi_damage ex;

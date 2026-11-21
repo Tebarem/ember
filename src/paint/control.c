@@ -467,6 +467,12 @@ struct embi_ctlc {
     EMBI_VEC(ctl_ent *) grave; /* entries retired by builds that finished: freed at the start of the next build */
     EMBI_VEC(ctl_ent *) pend;  /* entries retired by the build in progress: the lists still name their runs, and a failed
                                 * attempt (a patch that falls back) leaves the lists as they were; embi_ctlc_commit moves them to grave */
+    /* embi_ctlc_end's scratch, kept across builds: the keys of the entries that go, the entries it did not use that have runs,
+     * and their runs (sorted), with whether the list kept names each */
+    EMBI_VEC(uint64_t) dead;
+    EMBI_VEC(ctl_ent *) cand;
+    EMBI_VEC(uintptr_t) want;
+    EMBI_VEC(uint8_t) hit;
 };
 
 static void ent_free(ctl_ent *e)
@@ -519,6 +525,10 @@ void embi_ctlc_free(embi_ctlc *c)
         ent_free(c->pend.data[i]);
     }
     embi_vec_free(&c->pend);
+    embi_vec_free(&c->dead);
+    embi_vec_free(&c->cand);
+    embi_vec_free(&c->want);
+    embi_vec_free(&c->hit);
     embi_free(c, sizeof *c);
 }
 
@@ -544,60 +554,92 @@ void embi_ctlc_commit(embi_ctlc *c)
     embi_vec_clear(&c->pend);
 }
 
-/* Whether a run of entry e is in the set named (run pointer -> 1). */
-static bool ent_named(const ctl_ent *e, const embi_hashmap *named)
+static int cmp_uptr(const void *a, const void *b)
 {
-    uint64_t v = 0;
-    for (uint32_t i = 0; i < e->npc; i++) {
-        if (e->pc[i].run != nullptr && embi_hashmap_get(named, (uint64_t)(uintptr_t)e->pc[i].run, &v)) {
-            return true;
+    const uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The index of run r in the sorted want of c, or UINT32_MAX. */
+static uint32_t want_find(const embi_ctlc *c, uintptr_t r)
+{
+    uint32_t lo = 0, hi = c->want.len;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        if (c->want.data[mid] < r) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
         }
     }
-    return false;
+    return lo < c->want.len && c->want.data[lo] == r ? lo : UINT32_MAX;
 }
 
 void embi_ctlc_end(embi_ctlc *c, const embi_dl *kept)
 {
     /* After a full build every entry of an element that is still painted was used: the others left the document. A build
      * that copied parts of the list before (kept) did not walk the controls in them: an entry it did not use stays while the
-     * list names one of its runs (the copied items draw them), and goes otherwise. */
+     * list names one of its runs (the copied items draw them), and goes otherwise. The runs of the entries not used are
+     * sorted and the list's runs looked up among them (the list has many more runs than those entries). */
     embi_hashmap_iter it = embi_hashmap_iter_begin(&c->map);
     uint64_t k, v;
-    EMBI_VEC(uint64_t) dead = {0};
-    embi_hashmap named;
-    memset(&named, 0, sizeof named);
-    bool have = false;
+    c->dead.len = 0;
+    c->cand.len = 0;
+    c->want.len = 0;
     while (embi_hashmap_iter_next(&it, &k, &v)) {
         ctl_ent *e = (ctl_ent *)(uintptr_t)v;
         if (e->gen == c->gen) {
             continue;
         }
         if (kept != nullptr && e->npc > 0) {
-            if (!have) {
-                embi_hashmap_init(&named);
-                for (uint32_t i = 0; i < kept->runs.len; i++) {
-                    (void)embi_hashmap_put(&named, (uint64_t)(uintptr_t)kept->runs.data[i], 1);
+            embi_vec_push(&c->cand, e);
+            for (uint32_t i = 0; i < e->npc; i++) {
+                if (e->pc[i].run != nullptr) {
+                    embi_vec_push(&c->want, (uintptr_t)e->pc[i].run);
                 }
-                have = true;
             }
-            if (ent_named(e, &named)) {
-                e->gen = c->gen;
-                continue;
+            continue;
+        }
+        embi_vec_push(&c->dead, k);
+    }
+    if (c->cand.len > 0) {
+        if (c->want.len > 1) {
+            qsort(c->want.data, c->want.len, sizeof c->want.data[0], cmp_uptr);
+        }
+        embi_vec_reserve(&c->hit, c->want.len);
+        c->hit.len = c->want.len;
+        if (c->want.len > 0) {
+            memset(c->hit.data, 0, c->want.len);
+        }
+        for (uint32_t i = 0; i < kept->runs.len && c->want.len > 0; i++) {
+            const uint32_t j = want_find(c, (uintptr_t)kept->runs.data[i]);
+            if (j != UINT32_MAX) {
+                c->hit.data[j] = 1;
             }
         }
-        embi_vec_push(&dead, k);
+        for (uint32_t n = 0; n < c->cand.len; n++) {
+            ctl_ent *e = c->cand.data[n];
+            bool named = false;
+            for (uint32_t i = 0; i < e->npc && !named; i++) {
+                if (e->pc[i].run != nullptr) {
+                    const uint32_t j = want_find(c, (uintptr_t)e->pc[i].run);
+                    named = j != UINT32_MAX && c->hit.data[j] != 0;
+                }
+            }
+            if (named) {
+                e->gen = c->gen;
+            } else {
+                embi_vec_push(&c->dead, e->key);
+            }
+        }
     }
-    if (have) {
-        embi_hashmap_free(&named);
-    }
-    for (uint32_t i = 0; i < dead.len; i++) {
+    for (uint32_t i = 0; i < c->dead.len; i++) {
         uint64_t v2 = 0;
-        if (embi_hashmap_take(&c->map, dead.data[i], &v2)) {
+        if (embi_hashmap_take(&c->map, c->dead.data[i], &v2)) {
             /* the list on screen (built before this one) still borrows its runs while the two are compared */
             embi_vec_push(&c->pend, (ctl_ent *)(uintptr_t)v2);
         }
     }
-    embi_vec_free(&dead);
 }
 
 uint32_t embi_ctlc_count(const embi_ctlc *c)

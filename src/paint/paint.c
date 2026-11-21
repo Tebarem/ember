@@ -1304,20 +1304,25 @@ static int cmp_ordk(const void *a, const void *b)
 /* Whether the children of f are not in paint order as they are: f is a flex or grid container and the order of a child is below
  * that of one before it. The paint order sorts the children by order, stably, so children in non-decreasing order keep their
  * fragment order and are walked as they are, without push_ordered's copy and sort. */
-static bool needs_order(const embi_frag *f)
+static bool needs_order(embi_pst *p, const embi_frag *f)
 {
     if (!is_ordered(f)) {
         return false;
     }
+    const uint32_t h = (uint32_t)(((uint64_t)(uintptr_t)f * 0x9E3779B97F4A7C15ull) >> 59);
+    if (p->ord_f[h] == f && p->ord_v[h] != 0) {
+        return p->ord_v[h] == 2u;
+    }
+    bool out = false;
     int64_t prev = INT64_MIN;
-    for (const embi_frag *k = embi_frag_first(f); k != nullptr; k = k->next) {
+    for (const embi_frag *k = embi_frag_first(f); k != nullptr && !out; k = k->next) {
         const int64_t o = order_of(k);
-        if (o < prev) {
-            return true;
-        }
+        out = o < prev;
         prev = o;
     }
-    return false;
+    p->ord_f[h] = f;
+    p->ord_v[h] = out ? 2u : 1u;
+    return out;
 }
 
 /* Pushes the children of the flex or grid container f onto p->ord in paint order, and returns the index of the first
@@ -1563,7 +1568,7 @@ static void gather_child(embi_pst *p, const embi_frag *k, float ox, float oy, ui
 /* The units of the children of f (origin ox, oy), in fragment order (order-modified for flex and grid). */
 static void gather_scope(embi_pst *p, const embi_frag *f, float ox, float oy, uint32_t xf, uint32_t clip)
 {
-    bool ord = needs_order(f);
+    bool ord = needs_order(p, f);
     uint32_t start = ord ? push_ordered(p, f) : 0;
     uint32_t end = ord ? p->ord.len : 0;
     const embi_frag *k = ord ? nullptr : embi_frag_first(f);
@@ -2143,7 +2148,7 @@ static void walk(embi_pst *p, const embi_frag *f, float ox, float oy, uint32_t x
         float zero[4] = {0, 0, 0, 0};
         p->clamp_clip = embi_pb_clip(p, pbx, zero, xf, clip);
     }
-    bool ord = needs_order(f);
+    bool ord = needs_order(p, f);
     uint32_t start = ord ? push_ordered(p, f) : 0;
     uint32_t end = ord ? p->ord.len : 0;
     const embi_frag *k = ord ? nullptr : embi_frag_first(f);
@@ -2378,7 +2383,7 @@ static void collect_child(embi_pst *p, const embi_frag *k, float ox, float oy, u
  * entered: their own children belong to them. */
 static void collect(embi_pst *p, const embi_frag *f, float ox, float oy, uint32_t xf, uint32_t clip)
 {
-    bool ord = needs_order(f);
+    bool ord = needs_order(p, f);
     uint32_t start = ord ? push_ordered(p, f) : 0;
     uint32_t end = ord ? p->ord.len : 0;
     const embi_frag *k = ord ? nullptr : embi_frag_first(f);
