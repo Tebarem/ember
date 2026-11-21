@@ -1344,4 +1344,91 @@ EMB_TEST(units_that_paint_by_their_size_are_painted_again)
     ph_free(&h);
 }
 
+/* ------------------------------------------------------------------ units copied under a clip that changed */
+
+/* Units (the rows of unit_rows_page: absolutely positioned, kept or only laid out again) under clips that change while
+ * the units do not: #dock, between the rows and their stacking context, clips them (overflow auto, hidden or clip, or
+ * contain: paint) and is resized, moved, rounded, given another overflow-clip-margin, scrolled; #wrap clips around it
+ * (nested clips: only the outer one changes); clipped boxes inserted before them; rows with the legacy clip property. A
+ * copied part names the clip it was given, which the copy maps to the clip of the walk now (clip_fits, map_clip): every
+ * list equals a full build and the library's check of records finds nothing. (A build that keeps parts starts under the
+ * viewport's clip, so every part is given a clip: one given none before and one now is not a case a page can make.) */
+EMB_TEST(units_under_a_changed_clip_equal_a_full_build)
+{
+    static const struct {
+        const char *name, *css;
+        const char *id[4], *style[4];
+        float scroll; /* a scroll of #dock before the changes */
+    } cases[] = {
+        {"auto, resized", "", {"side", "dock", "dock", "side"}, {"--w:340px", "height:200px", "height:260px", "--w:280px"}, 0},
+        {"auto, scrolled and resized", "#sp{height:600px}", {"side", "dock", "side", "dock"},
+         {"--w:330px", "height:150px", "--w:310px", "height:280px"}, 37.5f},
+        {"hidden, resized and moved", "#dock{overflow:hidden}", {"side", "wrap", "dock", "wrap"},
+         {"--w:350px", "margin-top:13px", "height:120px", "margin-left:9px"}, 0},
+        {"hidden, rounded", "#dock{overflow:hidden}", {"dock", "side", "dock", "side"},
+         {"border-radius:24px", "--w:320px", "border-radius:6px 30px", "--w:360px"}, 0},
+        {"clip with a margin", "#dock{overflow:clip}", {"dock", "side", "dock", "side"},
+         {"overflow-clip-margin:12px", "--w:330px", "overflow-clip-margin:3px", "--w:290px"}, 0},
+        {"contain: paint", "#dock{overflow:visible;contain:paint}", {"side", "dock", "side", "dock"},
+         {"--w:340px", "height:140px", "--w:300px", "contain:none"}, 0},
+        {"nested, the outer one changes", "#wrap{overflow:hidden;height:280px}", {"wrap", "wrap", "side", "wrap"},
+         {"height:150px", "height:220px;border-radius:12px", "--w:345px", "height:90px;width:600px"}, 0},
+        {"a clip inserted before them", "", {"+", "side", "+", "dock"},
+         {"position:absolute;left:720px;top:2px;width:40px;height:10px;overflow:hidden", "--w:330px",
+          "position:absolute;left:760px;top:2px;width:30px;height:8px;overflow:clip;border-radius:2px", "height:180px"}, 0},
+        {"rows with the legacy clip", "#dock{overflow:hidden} .row{clip:rect(2px,120px,18px,4px)}", {"dock", "side", "wrap", "side"},
+         {"height:150px", "--w:330px", "margin-top:7px", "--w:300px"}, 0},
+    };
+    uint32_t copied_all = 0;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        embi_incr_set_verify(2);
+        const uint32_t fails0 = embi_incr_verify_failures();
+        char page[16384];
+        unit_rows_page(page, sizeof page, 12);
+        ph h = ph_make(page, cases[i].css);
+        set_attr(&h, "r3", "class", "row sel");
+        set_attr(&h, "r6", "class", "row out");
+        embi_paint_cache *c = embi_paint_cache_create();
+        embi_paint_cache_keep_next(c, true);
+        embi_dl out;
+        embi_dl_init(&out);
+        keep_paint(&h, c, &out, false);
+        if (cases[i].scroll > 0.0f) {
+            embi_frag *f = (embi_frag *)frag_of(embi_layout_root(h.eng, h.doc), ph_id(&h, "dock"));
+            EMB_REQUIRE(f != nullptr);
+            embi_layout_frag_set_scroll(h.eng, h.doc, f, 0.0f, cases[i].scroll);
+            keep_paint(&h, c, &out, true);
+            EMB_CHECK(equals_full_scrolls(&h, &out));
+        }
+        uint32_t copied = 0;
+        for (int s = 0; s < 4; s++) {
+            if (strcmp(cases[i].id[s], "+") == 0) {
+                /* a clipped box before the rows, out of their way */
+                embi_element *nd = nullptr;
+                EMB_REQUIRE(embi_dom_create_element(h.doc, S("div"), &nd) == EMBI_DOM_OK);
+                (void)embi_el_set_attribute(nd, S("style"), embi_dstr_from_utf8(h.doc->slab, S(cases[i].style[s])));
+                (void)embi_append_child(&nd->base, &embi_new_text_utf8(h.doc, S("before"))->base);
+                embi_node *wrap = &ph_id(&h, "wrap")->base;
+                (void)embi_pre_insert(wrap->parent, &nd->base, wrap);
+            } else {
+                set_attr(&h, cases[i].id[s], "style", cases[i].style[s]);
+            }
+            embi_paint_keep_stats st = keep_once(&h, c, &out);
+            copied += st.items;
+            if (!equals_full_scrolls(&h, &out)) {
+                SDL_Log("  %s: differs after step %d (#%s %s)", cases[i].name, s, cases[i].id[s], cases[i].style[s]);
+                EMB_CHECK(false);
+            }
+        }
+        SDL_Log("%s: %u items copied", cases[i].name, copied);
+        copied_all += copied;
+        EMB_CHECK_EQ_INT((int)(embi_incr_verify_failures() - fails0), 0);
+        embi_incr_set_verify(0);
+        embi_dl_free(&out);
+        embi_paint_cache_free(c);
+        ph_free(&h);
+    }
+    EMB_CHECK(copied_all > 0u);
+}
+
 EMB_TEST_MAIN()
