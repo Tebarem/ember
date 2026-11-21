@@ -376,6 +376,7 @@ typedef struct embi_docstate {
     bool verifying;             /* the full pass of EMBER_VERIFY_INCREMENTAL: a changed style is a mismatch */
     bool pseudo_changed;        /* scratch of enter_element: a pseudo-element style of the element changed */
     uint8_t pseudo_cls;         /* CF1: and the worst class (EMBI_SCH_*) of those changes */
+    bool pseudo_differs;        /* scratch of enter_element in the verifying pass: one of them differs by content */
     embi_ivset iv;              /* the invalidation info of the author sheets */
     embi_hashmap ancattr;       /* attribute atom -> 1 when it can change what rules match below the element, else 2
                                    (embi_inval_attr_reaches_below), valid while anc_gen is the engine's iv_gen */

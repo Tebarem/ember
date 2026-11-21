@@ -399,8 +399,10 @@ uint64_t embi_tshim_content_hash(const embi_lay_shaped *s, uint32_t lo, uint32_t
         }
         h = hash_float(h, run->size);
         h = embi_hash64(h ^ run->inst);
-        /* The face itself is not hashed: its address differs between two text systems that load the same font, and the
-         * glyph ids, advances and the content key (the font request) identify the glyphs. */
+        /* The face, by its process-wide id (not its address, which a face loaded later may take again): two faces that match
+         * the same font request may give the same glyph ids, advances and offsets for other glyphs (a web font that replaced
+         * a fallback, or the faces of two text systems). */
+        h = embi_hash64(h ^ (run->face != nullptr ? embi_face_uid(run->face) : 0u));
         for (uint32_t g = run->glyph_begin; g < run->glyph_end && g < s->lay.glyphs.len; g++) {
             const embi_text_glyph *gl = &s->lay.glyphs.data[g];
             if (gl->cluster < lo || gl->cluster >= hi) {

@@ -154,6 +154,38 @@ EMB_TEST(text_shim_shapes_a_run_with_a_line_feed)
     embi_tshim_destroy(t);
 }
 
+/* The content hash of a run (what the damage and the layer caches compare) sees the face: two runs of the same text, font
+ * request and glyphs, shaped by two text systems that each load their own face, hash differently; the same run shaped
+ * again by one text system hashes the same. */
+EMB_TEST(text_shim_content_hash_tells_two_faces_apart)
+{
+    embi_text *t1 = embi_tshim_create(), *t2 = embi_tshim_create();
+    embi_str fams[1] = {{"Ahem", 4}};
+    embi_lay_tstyle ts;
+    memset(&ts, 0, sizeof ts);
+    ts.families = fams;
+    ts.family_count = 1;
+    ts.size = 20.0f;
+    ts.weight = 400.0f;
+    ts.stretch = 100.0f;
+    ts.optical_sizing = true;
+    embi_lay_shaped *a = embi_tshim_shape(t1, "10 px", 5, &ts);
+    embi_lay_shaped *b = embi_tshim_shape(t1, "10 px", 5, &ts);
+    embi_lay_shaped *c = embi_tshim_shape(t2, "10 px", 5, &ts);
+    EMB_REQUIRE(a != nullptr && b != nullptr && c != nullptr);
+    /* the same glyphs, advances and offsets (the same font file) */
+    EMB_CHECK(embi_tshim_measure(a, 0, 5) > 0.0f);
+    EMB_CHECK(embi_tshim_measure(a, 0, 5) == embi_tshim_measure(c, 0, 5));
+    EMB_CHECK(embi_tshim_content_hash(a, 0, 5) == embi_tshim_content_hash(b, 0, 5));
+    EMB_CHECK(embi_tshim_content_hash(a, 0, 5) != embi_tshim_content_hash(c, 0, 5));
+    EMB_CHECK(embi_tshim_content_hash(a, 1, 3) != embi_tshim_content_hash(c, 1, 3));
+    embi_tshim_free(a);
+    embi_tshim_free(b);
+    embi_tshim_free(c);
+    embi_tshim_destroy(t1);
+    embi_tshim_destroy(t2);
+}
+
 /* A wide line before a br: width 60, XX XX XX takes three lines, then YY after the br: four lines. */
 EMB_TEST(inline_wide_line_before_br)
 {
