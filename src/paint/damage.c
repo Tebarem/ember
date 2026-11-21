@@ -1937,17 +1937,17 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
         dgroup_seg(&gp, np, &sa, &na);
         dgroup_seg(&gc, nc, &sb, &nb);
         diff_group(&c, &sc, tp, hp.data, sa, na, tc, hc.data, sb, nb);
-        /* a large match table is not kept between computes */
-        if (sc.lcs.dp.cap > 32768u) {
-            embi_vec_free(&sc.lcs.dp);
-        }
-        if (sc.lcs.ht.cap > 8192u) {
-            embi_vec_free(&sc.lcs.ht);
-        }
-        if (sc.lcs.pairs.cap > 16384u) {
-            embi_vec_free(&sc.lcs.pairs);
-        }
         *scp = sc; /* the vectors it grew */
+    }
+    /* a large match table is not kept between computes (the hinted compare grows it too, in its gaps) */
+    if (scp->lcs.dp.cap > 32768u) {
+        embi_vec_free(&scp->lcs.dp);
+    }
+    if (scp->lcs.ht.cap > 8192u) {
+        embi_vec_free(&scp->lcs.ht);
+    }
+    if (scp->lcs.pairs.cap > 16384u) {
+        embi_vec_free(&scp->lcs.pairs);
     }
     /* the hashes of cur are those of the next compare's prev (exact hashes are not: they hold the chain of layers); the vector
      * of prev's goes back to the scratch */
