@@ -265,7 +265,7 @@ typedef struct embi_lay_doc {
     embi_box *free_box, *free_tbox;
     uint64_t boxes_recycled, boxes_reused; /* boxes given back, and boxes built from them, since the state was made */
     /* The size of the style grave the last walk of release_grave_unused (layout.c) left, and the walks made and skipped
-     * because the grave had not grown by GRAVE_SLACK entries since */
+     * because the grave had not grown by its slack (grave_slack) since */
     uint32_t grave_left;
     uint64_t grave_walks, grave_skips;
     embi_arena fa;   /* fragments */

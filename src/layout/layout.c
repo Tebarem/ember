@@ -601,10 +601,22 @@ static bool grave_style_held(void *user, const embi_style *s)
 
 /* The entries the grave may gain after a walk before the next update walks again. A list made again on every frame adds the
  * styles of its old rows on every frame, and each walk is a pass over the whole box tree: the walk runs every few frames
- * instead, and the styles no box holds live that much longer. A grave past this many entries beyond the boxes is walked
+ * instead, and the styles no box holds live that much longer. A grave past GRAVE_SLACK entries beyond the boxes is walked
  * whatever it was after the last walk: the bound that builds the tree again (incr.c EMBI_INCR_GRAVE_MAX entries past the
- * boxes) is twice that. */
+ * boxes) is twice that.
+ *
+ * The walk is cheap next to what it releases: freeing a style that nothing else holds costs about as much as visiting
+ * thirty boxes. So the slack follows the tree: a quarter of its boxes, between GRAVE_SLACK_MIN and GRAVE_SLACK. A small tree
+ * whose rows all restyle on every frame (a transition on a list) walks every few frames and frees a few hundred styles
+ * each time, rather than a thousand at once in one frame. A large tree keeps the full slack, which spares it walks. */
 #define GRAVE_SLACK 1024u
+#define GRAVE_SLACK_MIN 128u
+
+static uint32_t grave_slack(const embi_lay_doc *ld)
+{
+    const uint32_t s = ld->nb_base / 4u;
+    return s < GRAVE_SLACK_MIN ? GRAVE_SLACK_MIN : s > GRAVE_SLACK ? GRAVE_SLACK : s;
+}
 
 /* Releases the styles of the grave that no box holds any more; the ones some box still holds stay until a later update (or
  * the next full build) lets them go. The walk costs one pass over the box tree, which is what the full build it replaces
@@ -616,7 +628,7 @@ static void release_grave_unused(embi_layout_engine *e, embi_lay_doc *ld, embi_d
         ld->grave_left = 0;
         return;
     }
-    if (n >= ld->grave_left && n - ld->grave_left < GRAVE_SLACK && n < GRAVE_SLACK + ld->nb_base) {
+    if (n >= ld->grave_left && n - ld->grave_left < grave_slack(ld) && n < GRAVE_SLACK + ld->nb_base) {
         ld->grave_skips++;
         return;
     }
