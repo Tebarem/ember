@@ -347,4 +347,59 @@ EMB_TEST(gc_chunks_double_from_64kb_to_256kb_and_lookup_works)
     scrub();
 }
 
+/* ------------------------------------------------------------------ free cells of kept pages */
+
+/* Pages in use by size classes (not in the pool). */
+static uint32_t pages_in_use(embi_js_runtime *rt)
+{
+    uint32_t n = 0;
+    for (uint32_t ci = 0; ci < rt->heap.chunks.len; ci++) {
+        uintptr_t base;
+        uint32_t np;
+        uint32_t pooled;
+        embi_js_heap_chunk_info(&rt->heap, ci, &base, &np, &pooled);
+        n += np - pooled;
+    }
+    return n;
+}
+
+/* Every other node kept: the pages are half live. */
+static EMB_TEST_NOIPA uint32_t striped_chain(embi_js_runtime *rt, uint32_t count)
+{
+    embi_js_value head = EMBI_JS_UNDEFINED;
+    for (uint32_t i = 0; i < count; i++) {
+        head = lazy_new(rt, head, embi_js_from_int32((int32_t)i));
+        (void)lazy_new(rt, EMBI_JS_UNDEFINED, EMBI_JS_UNDEFINED);
+    }
+    return embi_js_persistent_new(rt, head);
+}
+
+static EMB_TEST_NOIPA void kept_pages_body(void)
+{
+    embi_js_runtime *rt = embi_js_runtime_new();
+    install_lazy_type(rt);
+    uint32_t id = striped_chain(rt, 4000);
+    scrub();
+    /* The first collection frees the dead half; the second sweeps pages whose free cells were free before it, and the
+     * free lists it links must hold all of them, across all the pages. */
+    embi_js_gc(rt);
+    embi_js_gc(rt);
+    uint32_t used = pages_in_use(rt);
+    uint32_t id2 = rooted_chain(rt, 3500);
+    EMB_CHECK(pages_in_use(rt) == used);
+    bool ok = true;
+    EMB_CHECK(walk_chain(rt, id2, 3500u, &ok) == 3500u);
+    EMB_CHECK(ok);
+    embi_js_persistent_free(rt, id2);
+    embi_js_persistent_free(rt, id);
+    embi_js_runtime_free(rt);
+}
+
+EMB_TEST(gc_sweep_links_every_free_cell_of_the_pages_it_keeps)
+{
+    scrub();
+    kept_pages_body();
+    scrub();
+}
+
 EMB_TEST_MAIN()

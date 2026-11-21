@@ -186,10 +186,19 @@ static size_t elems_block_bytes(uint32_t cap)
     return cap ? ((size_t)cap + 1u) * sizeof(embi_js_value) : 0;
 }
 
+/* Bytes of the dense block outside the cell: none when it lies in the cell (EMBI_JS_OBJ_INLINE_ELEMS). */
+static size_t elems_heap_bytes(const embi_js_object *o)
+{
+    return (o->hdr.flags & EMBI_JS_OBJ_INLINE_ELEMS) ? 0 : elems_block_bytes(elems_cap(o));
+}
+
 static void elems_release(embi_js_object *o)
 {
     if (o->elements) {
-        embi_free(o->elements - 1, elems_block_bytes(elems_cap(o)));
+        if (!(o->hdr.flags & EMBI_JS_OBJ_INLINE_ELEMS)) {
+            embi_free(o->elements - 1, elems_block_bytes(elems_cap(o)));
+        }
+        o->hdr.flags &= (uint16_t)~EMBI_JS_OBJ_INLINE_ELEMS;
         o->elements = nullptr;
     }
 }
@@ -217,7 +226,7 @@ static void object_trace(embi_js_cell *c, embi_js_tracer *t)
                                                                   : &o->slots[i - EMBI_JS_OBJ_INLINE_SLOTS]));
         }
     }
-    t->external += ((size_t)o->slot_cap * sizeof(embi_js_value)) + elems_block_bytes(elems_cap(o));
+    t->external += ((size_t)o->slot_cap * sizeof(embi_js_value)) + elems_heap_bytes(o);
     if (o->rare) {
         t->external += sizeof *o->rare;
     }
@@ -319,8 +328,18 @@ static void reserve_elements(embi_js_runtime *rt, embi_js_object *o, uint32_t n)
      * eight slots (72 bytes with the capacity word) under the generic vector policy. Later growth is
      * the vector policy (1.5x). */
     uint32_t ncap = cap == 0 ? (n < 4u ? 4u : n) : embi_vec_grow_to(cap, n);
-    size_t old_bytes = elems_block_bytes(cap);
     size_t new_bytes = elems_block_bytes(ncap);
+    if (o->hdr.flags & EMBI_JS_OBJ_INLINE_ELEMS) {
+        /* The block in the cell is full: the elements move out to the heap. */
+        embi_js_value *base = embi_alloc(new_bytes);
+        memcpy(base + 1, o->elements, (size_t)o->elements_len * sizeof(embi_js_value));
+        base[0] = ncap;
+        o->elements = base + 1;
+        o->hdr.flags &= (uint16_t)~EMBI_JS_OBJ_INLINE_ELEMS;
+        embi_js_heap_note_external(&rt->heap, new_bytes);
+        return;
+    }
+    size_t old_bytes = elems_block_bytes(cap);
     embi_js_value *base = embi_realloc(o->elements ? o->elements - 1 : nullptr, old_bytes, new_bytes);
     base[0] = ncap;
     o->elements = base + 1;
@@ -1961,16 +1980,30 @@ const embi_js_class embi_js_class_bound = {
 
 /* ------------------------------------------------------------------ creation */
 
-static embi_js_object *alloc_object(embi_js_runtime *rt, embi_js_value proto,
-                                    const embi_js_class *klass)
+/* An object whose cell has room for a dense block of cap elements after the struct (EMBI_JS_OBJ_INLINE_ELEMS), or none
+ * when cap is 0. The block is in place but empty (elements_len 0); the capacity word in front of it is set. */
+static embi_js_object *alloc_object_cap(embi_js_runtime *rt, embi_js_value proto, const embi_js_class *klass,
+                                        uint32_t cap)
 {
-    embi_js_object *o = (embi_js_object *)embi_js_alloc_cell(rt, sizeof *o, EMBI_JS_CELL_OBJECT);
+    size_t bytes = sizeof(embi_js_object) + (cap ? ((size_t)cap + 1u) * sizeof(embi_js_value) : 0);
+    embi_js_object *o = (embi_js_object *)embi_js_alloc_cell(rt, bytes, EMBI_JS_CELL_OBJECT);
     o->hdr.flags = EMBI_JS_OBJ_EXTENSIBLE;
     o->klass = klass;
+    if (cap) {
+        embi_js_value *base = (embi_js_value *)(o + 1);
+        base[0] = cap;
+        o->elements = base + 1;
+        o->hdr.flags |= EMBI_JS_OBJ_INLINE_ELEMS;
+    }
     embi_js_shape *s = root_shape(rt, proto);
     EMBI_JS_WB(o, embi_js_from_cell(s));
     o->shape = s;
     return o;
+}
+
+static embi_js_object *alloc_object(embi_js_runtime *rt, embi_js_value proto, const embi_js_class *klass)
+{
+    return alloc_object_cap(rt, proto, klass, 0);
 }
 
 /* An intrinsic prototype, or null when the realm has not set it yet. */
@@ -1998,11 +2031,16 @@ embi_js_object *embi_js_object_new_plain(embi_js_runtime *rt)
 
 embi_js_object *embi_js_array_create(embi_js_runtime *rt, double len, embi_js_value proto)
 {
+    return embi_js_array_create_cap(rt, len, proto, 0);
+}
+
+embi_js_object *embi_js_array_create_cap(embi_js_runtime *rt, double len, embi_js_value proto, uint32_t cap)
+{
     if (!(len >= 0.0 && len <= 4294967295.0)) {
         (void)embi_js_throw_range_error(rt, "Invalid array length");
         return nullptr;
     }
-    embi_js_object *a = alloc_object(rt, proto, &embi_js_class_array);
+    embi_js_object *a = alloc_object_cap(rt, proto, &embi_js_class_array, cap <= EMBI_JS_ARRAY_INLINE_MAX ? cap : 0);
     /* PACKED means elements_len == length with no hole, so only the empty array starts packed. */
     if (len == 0.0) {
         a->hdr.flags |= EMBI_JS_OBJ_PACKED;
@@ -2014,6 +2052,11 @@ embi_js_object *embi_js_array_create(embi_js_runtime *rt, double len, embi_js_va
 embi_js_object *embi_js_array_create_default(embi_js_runtime *rt, double len)
 {
     return embi_js_array_create(rt, len, intrinsic_proto(rt, EMBI_JS_PROTO_ARRAY));
+}
+
+embi_js_object *embi_js_array_create_default_cap(embi_js_runtime *rt, double len, uint32_t cap)
+{
+    return embi_js_array_create_cap(rt, len, intrinsic_proto(rt, EMBI_JS_PROTO_ARRAY), cap);
 }
 
 embi_js_object *embi_js_primitive_wrapper_new(embi_js_runtime *rt, embi_js_value prim)

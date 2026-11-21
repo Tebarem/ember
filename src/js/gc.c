@@ -911,7 +911,8 @@ static void verify_minor(embi_js_runtime *rt, uintptr_t lo)
  * their marks in a generational heap (sticky) and lose them otherwise. A page left with no live
  * cell goes back to the pool. Otherwise its free cells are linked onto the class free list (the
  * lists were emptied when the collection started, so every free cell of the page is linked here)
- * and the page is recorded as young, because the allocator can take cells from it. */
+ * and the page is recorded as young, because the allocator can take cells from it. One pass from
+ * the page's end links the free cells as it goes, so the list starts at the lowest address. */
 static void sweep_page(embi_js_heap *h, embi_js_chunk *c, uint32_t p, uint8_t cls)
 {
     c->page_unswept[p] = 0;
@@ -919,46 +920,46 @@ static void sweep_page(embi_js_heap *h, embi_js_chunk *c, uint32_t p, uint8_t cl
     uint8_t *page = c->base + (size_t)p * EMBI_JS_PAGE_BYTES;
     uint32_t n = (uint32_t)(EMBI_JS_PAGE_BYTES / sz);
     uint32_t live_n = 0;
-    uint32_t free_n = 0;
+    size_t freed = 0;
+    embi_js_free_cell *head = nullptr;
+    embi_js_free_cell *tail = nullptr;
 
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = n; i-- > 0;) {
         embi_js_cell *cell = (embi_js_cell *)(page + (size_t)i * sz);
-        if (cell->type == EMBI_JS_CELL_FREE) {
-            free_n++;
-            continue;
-        }
-        if (cell->mark) {
-            if (!h->generational) {
-                cell->mark = 0;
+        if (cell->type != EMBI_JS_CELL_FREE) {
+            if (cell->mark) {
+                if (!h->generational) {
+                    cell->mark = 0;
+                }
+                live_n++;
+                continue;
             }
-            live_n++;
-            continue;
+            if (h->ops[cell->type].finalize) {
+                h->ops[cell->type].finalize(cell);
+            }
+            cell->type = EMBI_JS_CELL_FREE;
+            cell->flags = 0;
+            cell->aux = 0;
+            freed += sz;
         }
-        if (h->ops[cell->type].finalize) {
-            h->ops[cell->type].finalize(cell);
+        embi_js_free_cell *fc = (embi_js_free_cell *)cell;
+        fc->next = head;
+        head = fc;
+        if (!tail) {
+            tail = fc;
         }
-        cell->type = EMBI_JS_CELL_FREE;
-        cell->flags = 0;
-        cell->aux = 0;
-        h->live_bytes -= sz;
-        free_n++;
     }
+    h->live_bytes -= freed;
 
     if (live_n == 0) {
         pool_push(h, c, p);
         return;
     }
-    if (free_n == 0) {
+    if (!head) {
         return;
     }
-    for (uint32_t i = n; i-- > 0;) {
-        embi_js_cell *cell = (embi_js_cell *)(page + (size_t)i * sz);
-        if (cell->type == EMBI_JS_CELL_FREE) {
-            embi_js_free_cell *fc = (embi_js_free_cell *)cell;
-            fc->next = h->free_lists[cls];
-            h->free_lists[cls] = fc;
-        }
-    }
+    tail->next = h->free_lists[cls];
+    h->free_lists[cls] = head;
     page_set_young(h, c, p);
 }
 

@@ -565,6 +565,12 @@ static EMB_TEST_NOIPA void small_allocs(embi_js_runtime *rt, uint32_t n)
     }
 }
 
+/* True while the disguised cell is one a collection found dead and its page waits for the sweep. */
+static EMB_TEST_NOIPA bool hidden_dead_unswept(embi_js_runtime *rt, uintptr_t hidden)
+{
+    return embi_js_cell_dead(rt, (const embi_js_cell *)(hidden ^ (uintptr_t)HIDE));
+}
+
 /* Puts the dead cell's address back on the stack while an allocation runs a minor collection. */
 static EMB_TEST_NOIPA uint8_t stale_word_minor(embi_js_runtime *rt, uintptr_t hidden)
 {
@@ -584,9 +590,15 @@ static EMB_TEST_NOIPA void stale_body(void)
     embi_js_gc(rt);
     embi_js_gc_set_stress(rt, 3);
     uintptr_t hidden = hidden_garbage(rt); /* allocation 1 */
-    small_allocs(rt, 2);                   /* 2, and 3: a minor collection finds it dead and queues its page */
+    /* The frame hidden_garbage leaves below this one can still hold the cell's address (an unoptimized build keeps its
+     * locals in stack slots, and the next call's frame may not overwrite them), and the minor collection below scans
+     * that stack: it would find the cell live and promote it, and the case under test would never arise. */
+    scrub();
+    small_allocs(rt, 2); /* 2, and 3: a minor collection finds it dead and queues its page */
     scrub();
     EMB_CHECK(rt->heap.unswept_total > 0u);
+    EMB_CHECK(hidden_dead_unswept(rt, hidden));
+    scrub();
     /* The next minor collection keeps the queued pages; a stack word naming the dead cell must not bring it back. */
     size_t minors = rt->heap.minor_count;
     EMB_CHECK(stale_word_minor(rt, hidden) == 0);

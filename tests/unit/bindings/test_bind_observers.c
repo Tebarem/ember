@@ -399,4 +399,26 @@ EMB_TEST(bind_mo_attribute_filter_reads_any_array_like_the_ordinary_get)
     env_free(e);
 }
 
+/* A detached tree whose wrappers all die while a pending record names one of its nodes: the collection that finalizes
+ * the wrappers leaves the tree allocated (the record holds the node), so the record's target, read after the elements made
+ * since then reused freed node memory, is the same node in the same tree. */
+EMB_TEST(bind_mo_record_keeps_a_detached_tree_whose_wrappers_died)
+{
+    env e = env_new();
+    EMB_CHECK(js_true(e, "var mo = new MutationObserver(function () {});"
+                         "(function () { var d = document.createElement('div'); var s = document.createElement('span');"
+                         "  d.appendChild(s); d.appendChild(document.createElement('b'));"
+                         "  mo.observe(d, {attributes: true, subtree: true}); s.setAttribute('x', '1'); })(); true"));
+    for (int i = 0; i < 3; i++) {
+        embi_js_gc(e.rt);
+    }
+    EMB_CHECK(js_true(e, "var keep = []; for (var i = 0; i < 200; i++) { var n = document.createElement('i');"
+                         "  n.setAttribute('x', 'y' + i); n.appendChild(document.createElement('u')); keep.push(n); } true"));
+    EMB_CHECK(js_true(e, "var r = mo.takeRecords(); var t = r.length === 1 ? r[0].target : null;"
+                         "t !== null && t.tagName === 'SPAN' && t.getAttribute('x') === '1' && t.parentNode.tagName === 'DIV' &&"
+                         "t.parentNode.firstChild === t && t.nextSibling.tagName === 'B' && t.parentNode.parentNode === null"));
+    EMB_CHECK(js_true(e, "mo.disconnect(); keep = null; true"));
+    env_free(e);
+}
+
 EMB_TEST_MAIN()

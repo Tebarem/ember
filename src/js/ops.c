@@ -1199,12 +1199,18 @@ embi_js_value embi_js_species_constructor(embi_js_runtime *rt, embi_js_object *o
 embi_js_object *embi_js_array_species_create(embi_js_runtime *rt, embi_js_object *original,
                                              double len)
 {
+    return embi_js_array_species_create_cap(rt, original, len, len <= EMBI_JS_ARRAY_INLINE_MAX ? (uint32_t)len : 0);
+}
+
+embi_js_object *embi_js_array_species_create_cap(embi_js_runtime *rt, embi_js_object *original, double len,
+                                                 uint32_t cap)
+{
     int orig_is_arr = embi_js_is_array_checked(rt, embi_js_from_object(original));
     if (orig_is_arr == EMBI_JS_THREW) {
         return nullptr;
     }
     if (orig_is_arr == EMBI_JS_NO) {
-        return embi_js_array_create_default(rt, len);
+        return embi_js_array_create_default_cap(rt, len, cap);
     }
     /* J5e: an Array that inherits its constructor from the intrinsic Array.prototype, with the
      * ARRAY_SPECIES protector intact, gets C = %Array% and %Array%[@@species] = %Array%, so the
@@ -1215,7 +1221,7 @@ embi_js_object *embi_js_array_species_create(embi_js_runtime *rt, embi_js_object
         uint8_t own_attrs = 0;
         if (!embi_js_obj_ic_own(original, embi_js_name_val(rt, EMBI_JS_NAME_CONSTRUCTOR), &own_slot,
                                 &own_attrs)) {
-            return embi_js_array_create_default(rt, len);
+            return embi_js_array_create_default_cap(rt, len, cap);
         }
     }
     embi_js_value c = embi_js_get(rt, original, embi_js_name_val(rt, EMBI_JS_NAME_CONSTRUCTOR));
@@ -1232,7 +1238,7 @@ embi_js_object *embi_js_array_species_create(embi_js_runtime *rt, embi_js_object
         }
     }
     if (embi_js_is_undefined(c)) {
-        return embi_js_array_create_default(rt, len);
+        return embi_js_array_create_default_cap(rt, len, cap);
     }
     if (!embi_js_is_constructor(c)) {
         (void)embi_js_throw_type_error(rt, "species is not a constructor");
