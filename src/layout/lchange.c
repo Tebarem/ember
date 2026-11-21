@@ -11,7 +11,8 @@
  *     containing block, the overflow they add). The pass logs a fragment before it first changes it (lcache.c, the undo log),
  *     and the next run puts the logged ones back first. Both places keep a copy of the fragment's record (or of its side
  *     record) the first time they see it after a clear, which is the record it had then; when the record is read, the copies
- *     are compared with the fragments as they are now, and the box of one that differs goes in;
+ *     are compared with the fragments as they are now (but for the links to the parent and the next sibling, which the placing
+ *     by a parent sets: see below), and the box of one that differs goes in;
  *   - a change of an element's style that is more than custom properties, or of its children, text or attributes (the style
  *     engine's change set, taken by the layout's plan): the element's box and every box below it, since the style of a box is
  *     inherited by the text and anonymous boxes below it. A surgery builds the boxes of most of them again, which are then laid
@@ -178,12 +179,16 @@ static uint8_t rec_bytes(const embi_frag *f)
     return (uint8_t)(f->inl != 0 ? EMBI_FSZ_INLINE : EMBI_FSZ_FULL);
 }
 
-/* Copies the record of f into out with the fields that are the layout cache's bookkeeping, not layout, cleared. */
+/* Copies the record of f into out with the fields that are the layout cache's bookkeeping, not layout, cleared, and the links
+ * that the layout of the parent sets when it places the fragment (parent, next sibling): a fragment the cache gave back is
+ * linked into the new fragment of a parent laid out again, which is the placing the record leaves out (see above). */
 static void rec_copy(const embi_frag *f, uint8_t n, unsigned char *out)
 {
     memcpy(out, f, n);
+    embi_frag *g = (embi_frag *)(void *)out;
+    g->parent = nullptr;
+    g->next = nullptr;
     if (f->kind != EMBI_FK_TEXT) {
-        embi_frag *g = (embi_frag *)(void *)out;
         g->logged = 0;
         g->lcmark = 0;
     }

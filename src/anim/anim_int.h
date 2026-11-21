@@ -179,6 +179,10 @@ struct embi_animator {
      * the last pass that was a full resolve (EMBI_OWN_ALL: every element's inputs may have changed). */
     embi_hashmap decl;
     uint64_t decl_pass;
+    /* ... the elements of decl_pass in the order they were noted; those from decl_ix on are not in decl yet (it is only read
+     * when an element's transition asks, and most passes never do) */
+    EMBI_VEC(const embi_element *) declv;
+    uint32_t decl_ix;
     uint64_t decl_all_pass;
     embi_hashmap pstyle;        /* embi_element* -> the parent style (a reference) of its last restyle; elements that declare transitions */
     uint32_t debug_poison_reads; /* tests, poison mode: values in poisoned memory that restyles read (hook_apply) */

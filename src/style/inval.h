@@ -73,6 +73,11 @@ void embi_inval_user_state(embi_docstate *ds, embi_element *el, int which);
  * it: a change of one marks nothing below the element (embi_inval_attr), and the identity of an ancestor in the sharing key
  * leaves it out (embi_style_identities). */
 bool embi_inval_attr_reaches_below(embi_docstate *ds, embi_atom local);
+/* What an attribute named local of el can change: EMBI_REACH_SELF the style of el (it is not neutral, a selector that can
+ * match el names it, it is the class, the id or the style attribute, or a declaration uses attr()), EMBI_REACH_BELOW what
+ * rules match below el (it implies SELF). el nullptr: an element of any type. */
+enum { EMBI_REACH_SELF = 1u, EMBI_REACH_BELOW = 2u };
+uint32_t embi_inval_attr_reach(embi_docstate *ds, const embi_element *el, embi_atom local);
 /* The bits of the dirty map for el (0 when none). */
 uint16_t embi_inval_get(const embi_docstate *ds, const embi_element *el);
 

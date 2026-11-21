@@ -1488,6 +1488,11 @@ void embi_lay_set_text_max(uint32_t max)
     g_text_max = max == 0 || max > EMBI_TEXT_MAX ? EMBI_TEXT_MAX : max;
 }
 
+uint32_t embi_lay_text_max(void)
+{
+    return g_text_max;
+}
+
 /* Adds the text box (several for a text longer than EMBI_TEXT_MAX bytes: the byte ranges of its fragments have
  * 24 bits) for the processed UTF-8 text [text, text + len), len > 0. stable: the bytes live as long as the box
  * tree (the boxes point at them); else they are copied into the box arena. */
@@ -3287,7 +3292,7 @@ static bool subtree_has_abspos(const embi_box *b)
  * quotes, no numbered marker), that state is not observable and a subtree with list items or counter properties may be
  * rebuilt as long as its new boxes read none either; otherwise the old subtree and the new one must not take part in the
  * counters at all. */
-bool embi_lay_rebuild_element(embi_lctx *c, embi_element *el, embi_box *old)
+bool embi_lay_rebuild_pre(embi_lctx *c, embi_element *el, embi_box *old)
 {
     embi_box *par = old->parent;
     if (par == nullptr || par->kind != EMBI_BK_BLOCK || (par->flags & EMBI_BF_IFC) != 0) {
@@ -3317,6 +3322,16 @@ bool embi_lay_rebuild_element(embi_lctx *c, embi_element *el, embi_box *old)
     if (subtree_has_abspos(old)) {
         c->ld->abs_gone = true; /* the fragments of its out-of-flow boxes are not in the subtree: no partial relayout */
     }
+    return true;
+}
+
+bool embi_lay_rebuild_element(embi_lctx *c, embi_element *el, embi_box *old)
+{
+    if (!embi_lay_rebuild_pre(c, el, old)) {
+        return false;
+    }
+    embi_box *par = old->parent;
+    const bool reads = c->ld->ctr_read;
     /* the slots of the elements below point into boxes that are about to be unlinked */
     {
         embi_node *top = &el->base;
@@ -3388,6 +3403,49 @@ bool embi_lay_rebuild_element(embi_lctx *c, embi_element *el, embi_box *old)
     return true;
 }
 
+/* The pseudo-elements the build makes boxes of (pseudo_box, marker_box, first_letter). */
+#define BUILT_PSEUDOS ((1u << EMBI_PE_BEFORE) | (1u << EMBI_PE_AFTER) | (1u << EMBI_PE_MARKER) | (1u << EMBI_PE_FIRST_LETTER))
+
+int embi_lay_build_plain(embi_lctx *c, embi_element *el)
+{
+    const embi_style *s = el->style;
+    if (s == nullptr) {
+        return -1;
+    }
+    const embi_lay_ssum *sm = embi_lay_ssum_of(c, s);
+    if (sm->disp == EMBI_KW_none) {
+        return 1;
+    }
+    if ((tag_flags(c, el) & (uint8_t)~TAG_REPLACED) != 0 || sm->disp == EMBI_KW_contents || !sm->ctr_none ||
+        embi_lay_disp_is_li(sm->disp)) {
+        return -1;
+    }
+    const embi_value *cv = embi_style_value(s, EMBI_PROP_content);
+    if (cv != nullptr && (cv->kind != EMBI_V_KEYWORD || (cv->kw != EMBI_KW_none && cv->kw != EMBI_KW_normal))) {
+        return -1; /* (content: an image replaces the element once the image is known) */
+    }
+    if (!c->no_pseudo && (embi_style_generated_kinds(c->style, el) & BUILT_PSEUDOS) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+bool embi_lay_build_fo(const embi_element *el)
+{
+    return el->base.extra == EMBI_NS_SVG && is_lit(embi_atom_str(el->base.name), "foreignobject");
+}
+
+bool embi_lay_oof_fast_host(embi_lctx *c, embi_element *el, const embi_box *old)
+{
+    if (embi_lay_build_plain(c, el) != 0 || el->style != old->style || tag_flags(c, el) != 0 || old->kind != EMBI_BK_BLOCK ||
+        (old->flags & (EMBI_BF_IFC | EMBI_BF_ANON)) != EMBI_BF_IFC || (old->flags2 & EMBI_BF2_LSTRIM) != 0) {
+        return false;
+    }
+    /* the body of the root carries the viewport's overflow (embi_lay_rebuild_element) */
+    const embi_element *rootel = embi_document_element(el->base.doc);
+    return rootel == nullptr || el->base.parent != &rootel->base || !is_lit(embi_atom_str(el->base.name), "body");
+}
+
 int embi_lay_rebuild_oof(embi_lctx *c, embi_element *el, embi_box *old)
 {
     /* old was a host when it was last laid out: the entries that hold it (made since its children last changed) have its
@@ -3397,6 +3455,10 @@ int embi_lay_rebuild_oof(embi_lctx *c, embi_element *el, embi_box *old)
         return EMBI_OOF_NONE; /* (lc_oof_skip: an entry may hold records of its children, linecl.c) */
     }
     embi_box *par = old->parent;
+    const int fast = embi_lay_oof_fast(c, el, old);
+    if (fast != EMBI_OOF_NONE) {
+        return fast;
+    }
     if (!embi_lay_rebuild_element(c, el, old)) {
         return EMBI_OOF_FAILED;
     }
@@ -3413,7 +3475,7 @@ int embi_lay_rebuild_oof(embi_lctx *c, embi_element *el, embi_box *old)
     /* The same host: old takes the new children, and its place and its element back. The layouts of old and of the boxes
      * above it read nothing of its children (they are placed after, from the host's record), so only the entries of the
      * children that went end, and new children equal to old ones take the old ones' boxes (adopt.c). */
-    old->first = embi_lay_oof_adopt(c->ld, old->first, nb->first);
+    old->first = embi_lay_oof_adopt(c, old->first, nb->first);
     for (embi_box *k = old->first; k != nullptr; k = k->next) {
         k->parent = old;
     }

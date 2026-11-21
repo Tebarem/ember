@@ -427,12 +427,15 @@ typedef struct pframe {
      * (ds->csens) and the marked ones carry EMBI_NF_STYLE_PATH with their ancestors: a child without it is not looked at (its
      * subtree follows the change as it is). */
     bool cmode;
+    bool sout; /* the element contains no element in a user-action state (embi_style_enter_element found it) */
 } pframe;
 
-/* The frames of the walk are the ancestors of the element being looked at. The first nlit of them are lit: they are in the
- * bloom and their child_anc is known. The others were pushed by restyles that did not match selectors (the custom-only ones)
- * or by elements only passed through; they are lit (in order) when a restyle below them needs the bloom and the ancestor
- * chain (light_up), so a subtree whose restyles take their parent's custom properties alone hashes no identity. */
+/* The frames of the walk are the ancestors of the element being looked at. The first nlit of them are lit: their child_anc
+ * is known. The others were pushed by restyles that did not match selectors (the custom-only ones) or by elements only passed
+ * through; they are lit (in order) when a restyle below them needs the ancestor chain (anc_up), so a subtree whose restyles
+ * take their parent's custom properties alone hashes no identity. The first nbloom frames (nbloom <= nlit) are in the bloom:
+ * the others go in when a selector is matched with it (light_up, through e->bloom_fill), so a subtree whose elements all take
+ * a shared style (embi_style_enter_element) puts none of them in. */
 /* A frame under which the elements of ds->csens whose bloom meets mask carry EMBI_NF_STYLE_PATH, with their ancestors up to
  * it: the frames below with a change of names in mask alone skip the others. */
 typedef struct pcover {
@@ -447,6 +450,7 @@ typedef struct pwalk {
     pframe *st;
     uint32_t n, cap;
     uint32_t nlit;
+    uint32_t nbloom;
     pcover cover[PCOVER_MAX];
     uint32_t ncover;
     embi_node **marked; /* the nodes given EMBI_NF_STYLE_PATH (cleared when the pass ends) */
@@ -519,17 +523,25 @@ static bool cover_build(pwalk *w, embi_element *el, uint32_t level, uint64_t mas
     return ok;
 }
 
-static void light_up(pwalk *w)
+static void anc_up(pwalk *w)
 {
     for (uint32_t i = w->nlit; i < w->n; i++) {
         pframe *f = &w->st[i];
         uint64_t fanc = 0;
         (void)embi_style_identities(w->ds, f->el, &fanc);
         f->child_anc = embi_style_mix(i > 0 ? w->st[i - 1].child_anc : 0, fanc);
-        embi_bloom_push(&w->e->bloom, f->el);
         w->ds->lit++;
     }
     w->nlit = w->n;
+}
+
+static void light_up(pwalk *w)
+{
+    anc_up(w);
+    for (uint32_t i = w->nbloom; i < w->n; i++) {
+        embi_bloom_push(&w->e->bloom, w->st[i].el);
+    }
+    w->nbloom = w->n;
 }
 
 static void light_up_cb(void *user)
@@ -537,7 +549,7 @@ static void light_up_cb(void *user)
     light_up(user);
 }
 
-/* lit: child_anc is the element's chain (the frames below are lit) and the element goes into the bloom now. */
+/* lit: child_anc is the element's chain (the frames below are lit). */
 static void push_frame(pwalk *w, embi_element *el, const embi_style *style, const embi_custom_map *map,
                        const embi_custom_map *omap, bool lit, uint64_t child_anc, bool kids_force, bool kids_all, bool kids_inval,
                        bool kids_custom, uint64_t cmask)
@@ -560,6 +572,7 @@ static void push_frame(pwalk *w, embi_element *el, const embi_style *style, cons
     f->map = map;
     f->omap = omap;
     f->cmode = false;
+    f->sout = false;
     if (kids_custom && kids_force && !kids_inval && !kids_all) {
         bool covered = false;
         for (uint32_t i = 0; i < w->ncover && !covered; i++) {
@@ -573,7 +586,6 @@ static void push_frame(pwalk *w, embi_element *el, const embi_style *style, cons
     f->next_deep = false;
     if (lit) {
         EMBI_ASSERT(w->nlit == w->n - 1);
-        embi_bloom_push(&w->e->bloom, el);
         w->nlit = w->n;
     }
 }
@@ -583,8 +595,11 @@ static void pop_frame(pwalk *w)
     if (w->ncover > 0 && w->cover[w->ncover - 1].level == w->n - 1) {
         w->ncover--;
     }
-    if (w->nlit == w->n) {
+    if (w->nbloom == w->n) {
         embi_bloom_pop(&w->e->bloom, w->st[w->n - 1].el);
+        w->nbloom--;
+    }
+    if (w->nlit == w->n) {
         w->nlit--;
     }
     w->n--;
@@ -669,6 +684,7 @@ static void walk_root(pwalk *w, embi_element *root)
     }
     w->n = 0;
     w->nlit = 0;
+    w->nbloom = 0;
     w->ncover = 0;
     push_frame(w, root, rs, rmap, romap, true, embi_style_mix(0, rootanc), kids, all, kinval, rcustom,
                rmask);
@@ -715,7 +731,7 @@ static void walk_root(pwalk *w, embi_element *root)
         uint64_t anc = 0, cident = 0, canc = 0;
         const embi_style *cs = (const embi_style *)ce->style;
         const embi_custom_map *pmap = top->map, *comap = embi_style_map_of(cs, top->omap), *cmap = comap;
-        bool cchanged = false, ccustom = false;
+        bool cchanged = false, ccustom = false, csout = false;
         uint64_t cmask = 0;
         if (cforce && !cown && top->kids_custom && (cf & EMBI_IVD_ANIM) == 0 && embi_style_custom_follows(e, ce, top->cmask)) {
             /* Only custom properties of the parent changed, and the element's style passes them on and reads none of the
@@ -737,14 +753,23 @@ static void walk_root(pwalk *w, embi_element *root)
                                          ? embi_style_enter_custom_only(e, ds, ce, parent, pmap, top->omap, top->cmask)
                                          : nullptr;
             if (kept == nullptr) {
-                light_up(w);
+                anc_up(w);
                 top = &w->st[w->n - 1];
                 lit = true;
                 anc = top->child_anc;
                 cident = embi_style_identities(ds, ce, &canc);
                 ds->lit++;
             }
-            cs = kept != nullptr ? kept : embi_style_enter_element(e, ds, ce, parent, pmap, top->omap, false, anc, cident);
+            bool sout = false;
+            if (kept == nullptr) {
+                e->state_out_parent = top->sout;
+                cs = embi_style_enter_element(e, ds, ce, parent, pmap, top->omap, false, anc, cident);
+                e->state_out_parent = false;
+                sout = e->state_out_el;
+            } else {
+                cs = kept;
+            }
+            csout = sout;
             e->own_change = EMBI_OWN_ALL;
             cmap = embi_style_map_of(cs, pmap);
             cchanged = cs != old || cmap != comap;
@@ -765,6 +790,7 @@ static void walk_root(pwalk *w, embi_element *root)
         }
         push_frame(w, ce, cs, cmap, comap, lit, lit ? embi_style_mix(anc, canc) : 0, ckids, call,
                    ckinval, ccustom, cmask);
+        w->st[w->n - 1].sout = csout;
     }
 }
 
@@ -781,6 +807,7 @@ void embi_style_partial_pass(embi_style_engine *e, embi_docstate *ds, embi_docum
     w.ds = ds;
     w.n = 0;
     w.nlit = 0;
+    w.nbloom = 0;
     w.ncover = 0;
     w.marked = nullptr;
     w.nmarked = w.capmarked = 0;
