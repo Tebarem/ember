@@ -982,13 +982,13 @@ static bool recordable(const embi_frag *k)
 
 /* A write to the set of unrecorded elements (an entry is made with 1, then the bits clr are cleared and set are set), logged for
  * the part of the walk that makes it (embi_pseg). */
-static void unrec_write(embi_pst *p, const embi_element *el, uint8_t clr, uint8_t set)
+static void unrec_write(embi_pst *p, const embi_element *el, const embi_frag *f, uint8_t clr, uint8_t set)
 {
     bool added = false;
     uint64_t *v = embi_hashmap_ref(p->unrec, (uint64_t)(uintptr_t)el, 1, &added);
     *v = (*v & ~(uint64_t)clr) | set;
     if (p->ulog != nullptr) {
-        embi_punrec u = {el, clr, set};
+        embi_punrec u = {el, f, clr, set};
         embi_vec_push(p->ulog, u);
     }
 }
@@ -1045,7 +1045,7 @@ static void self_paint(embi_pst *p, const embi_frag *k, const float bb[4], uint3
             /* a form control painted here has no record to repaint: the flags tell a blink or a value change to build its
              * context again (a control inside a group, or with an opacity or a filter of its own) */
             const uint8_t cf = track ? (uint8_t)(p->ctl_flags & (EMBI_PRF_CTL | EMBI_PRF_FOCUSED)) : 0u;
-            unrec_write(p, uel, (uint8_t)(EMBI_PRF_CTL | EMBI_PRF_FOCUSED), (uint8_t)(1u | cf));
+            unrec_write(p, uel, k, (uint8_t)(EMBI_PRF_CTL | EMBI_PRF_FOCUSED), (uint8_t)(1u | cf));
         }
         if (track) {
             p->ctl_flags = 0;
@@ -1757,6 +1757,11 @@ static void seg_open(embi_pst *p, const embi_frag *k, int ph, float kx, float ky
     g.x0 = d->xforms.len;
     g.s0 = d->scrolls.len;
     g.u0 = p->ulog != nullptr ? p->ulog->len : 0u;
+    g.k0 = UINT32_MAX;
+    g.k1 = UINT32_MAX;
+    g.bflags = k->box->flags;
+    g.bkind = k->box->kind;
+    g.bpe = k->box->pe;
     g.ph = (uint8_t)ph;
     m->si = p->segs->len;
     embi_vec_push(p->segs, g);
@@ -1771,6 +1776,29 @@ static void seg_open(embi_pst *p, const embi_frag *k, int ph, float kx, float ky
     m->nrigid = p->nrigid;
     m->nblend = p->nblend;
     m->nbackdrop = p->nbackdrop;
+}
+
+/* Notes the children of the root of unit part g (embi_pkid) when they are a few box fragments, each the one of its box. */
+static void note_kids(embi_pst *p, embi_pseg *g)
+{
+    const uint32_t k0 = p->kids->len;
+    uint32_t n = 0;
+    for (const embi_frag *c = embi_frag_first(g->f); c != nullptr; c = c->next) {
+        if (n == EMBI_PKID_MAX || c->kind != EMBI_FK_BOX || c->box == nullptr || embi_box_is_text(c->box) || c->box->frag != c) {
+            p->kids->len = k0;
+            return;
+        }
+        embi_pkid kd;
+        kd.f = c;
+        kd.box = c->box;
+        kd.x = c->x;
+        kd.y = c->y;
+        embi_pshape_of(c, &kd.sh);
+        embi_vec_push(p->kids, kd);
+        n++;
+    }
+    g->k0 = k0;
+    g->k1 = k0 + n;
 }
 
 static void seg_close(embi_pst *p, const seg_mark *m)
@@ -1802,6 +1830,65 @@ static void seg_close(embi_pst *p, const seg_mark *m)
         return;
     }
     embi_pshape_of(g->f, &g->sh);
+    if (g->ph == EMBI_SEG_UNIT && ok && p->kids != nullptr) {
+        note_kids(p, g);
+        g->bfree = g->k0 != UINT32_MAX && embi_pb_size_free(p, g->f) ? 1u : 0u;
+    }
+}
+
+bool embi_pb_self_rec(const embi_pst *p, const embi_frag *k, uint8_t *flags)
+{
+    *flags = 0;
+    if (p->prec == nullptr || p->no_rec != 0 || p->in_rec || k->kind != EMBI_FK_BOX || k->box == nullptr ||
+        k->box->style == nullptr || (k->box->flags & EMBI_BF_ANON) != 0 || embi_pb_hidden(k->box->style) || !recordable(k)) {
+        return false;
+    }
+    if (risky_own(p, k)) {
+        *flags = EMBI_PRF_UNSAFE;
+    } else if (risky_more(k)) {
+        *flags = EMBI_PRF_OWN;
+    }
+    return true;
+}
+
+static bool has_background(const embi_style *s);
+
+bool embi_pb_size_free(const embi_pst *p, const embi_frag *k)
+{
+    const embi_box *b = k->box;
+    if (k->kind != EMBI_FK_BOX || b == nullptr || b->style == nullptr || k->inl != 0 || k->cut != 0 || k == p->html ||
+        k == p->root || (k->flags & (EMBI_FF_CLIP | EMBI_FF_SCROLL | EMBI_FF_TABLE)) != 0 || b->kind == EMBI_BK_REPLACED ||
+        b->tr != EMBI_TR_NONE || embi_frag_coll(k) != nullptr || embi_frag_mc(k) != nullptr || is_stacking(p, k)) {
+        return false;
+    }
+    const embi_style *s = b->style;
+    /* the clips of enter and abs_clip */
+    const embi_value *cv = embi_style_value(s, EMBI_PROP_clip);
+    if (contains_paint(s) || (cv != nullptr && cv->kind == EMBI_V_LIST)) {
+        return false;
+    }
+    /* self_paint_body */
+    if ((b->flags & EMBI_BF_ANON) != 0 || embi_pb_hidden(s)) {
+        return true;
+    }
+    float ct = 0.0f, cb = 0.0f;
+    embi_frag_caps(k, &ct, &cb);
+    if ((b->flags2 & (EMBI_BF2_CONTROL | EMBI_BF2_CHROME)) != 0 || ct != 0.0f || cb != 0.0f || has_background(s)) {
+        return false;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (embi_frag_bdr(k, i) != 0.0f) {
+            return false;
+        }
+    }
+    const embi_value *sh = embi_style_value(s, EMBI_PROP_box_shadow);
+    const embi_value *bi = embi_style_value(s, EMBI_PROP_border_image_source);
+    const embi_value *bf = embi_style_value(s, EMBI_PROP_backdrop_filter);
+    const uint16_t ol = embi_pb_kw(s, EMBI_PROP_outline_style);
+    return !(sh != nullptr && sh->kind == EMBI_V_SHADOWS && sh->shadows.n > 0) &&
+           !(bi != nullptr && bi->kind == EMBI_V_IMAGE && bi->image != nullptr) &&
+           !(bf != nullptr && !(bf->kind == EMBI_V_KEYWORD && bf->kw == EMBI_KW_none)) &&
+           (ol == 0 || ol == EMBI_KW_none || ol == EMBI_KW_hidden);
 }
 
 static void paint_unit_body(embi_pst *p, embi_pent u);
@@ -2109,7 +2196,7 @@ static void paint_text_frag(embi_pst *p, const embi_frag *c, float lx, float ly,
         if (p->prec != nullptr && p->unrec != nullptr && c->box != nullptr) {
             const embi_element *el = embi_pb_frag_element(c);
             if (el != nullptr) {
-                unrec_write(p, el, 0, 0); /* keeps the control bits it may have */
+                unrec_write(p, el, c, 0, 0); /* keeps the control bits it may have */
             }
         }
         paint_text_frag_body(p, c, lx, ly, baseline, xf, clip);
@@ -2800,6 +2887,7 @@ bool embi_paint_begin(embi_pst *pp, embi_dl *d, const embi_layout_engine *e, con
     p.ctl_phase_replay = pp->ctl_phase_replay;
     p.segs = pp->segs;
     p.ulog = pp->ulog;
+    p.kids = pp->kids;
     p.keep = pp->keep;
     p.bare = pp->bare;
     p.obare = pp->obare;

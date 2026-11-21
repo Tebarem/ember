@@ -171,6 +171,7 @@ typedef struct embi_paint_keep_stats {
     uint32_t empties;    /* ... the parts that hold nothing it found again, without walking them */
     uint32_t bare;       /* ... the walks below kept boxes, for their contexts or step 6 units, that it left out: the build
                           * before found nothing there */
+    uint32_t laid;       /* ... the parts it copied of step 6 units whose box was only laid out again (EMBI_LCH_LAID) */
 } embi_paint_keep_stats;
 void embi_paint_cache_keep_stats(const embi_paint_cache *c, embi_paint_keep_stats *out);
 

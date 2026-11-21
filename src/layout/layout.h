@@ -277,15 +277,16 @@ void embi_layout_paint_clean(embi_layout_engine *e, const embi_document *doc);
 /* What the layout runs of a document changed since the paint module last cleared the record (lchange.c), for a paint that keeps
  * the items of what did not change across layouts. A box is in the record when it was laid out (its fragments may be new or
  * different), when a fragment of it was changed in place (the final pass of a run: relative offsets, out-of-flow children, the
- * overflow they add) and differs from what it was when the record was cleared, or when a change of its element's style or
- * attributes may reach paint (the box and its subtree; for a change of only the geometry the element gives its content, the
- * boxes that hold the element's style, as a box below whose style or layout changed is in the record for that). Every box above one in the record is in it too (EMBI_LCH_BELOW). A box
- * that is not in it was not laid out: it has the fragment it had then, with the same fragments below it, or the layout cache
- * gave back another layout of it (another fragment, with that layout's fragments below it). Its own fragment may have been
- * placed again by the layout of its parent, which does not always lay a child out again: moved, or given another size,
- * margins or flags (a flex or grid item stretched in place, the height an absolutely positioned box fills). A user that keeps
- * what it made from a fragment compares those itself (paint: embi_pshape). The record is conservative: a box that might have
- * changed otherwise is in it. */
+ * overflow they add) and differs from what it was when the record was cleared, or when a change of its element's style,
+ * attributes or children may reach paint (the box and its subtree; for a change of only the geometry the element gives its
+ * content, or of only its children outside a ::first-line or ::first-letter, the boxes that hold the element's style, as a box
+ * below whose style or layout changed is in the record for that). Every box above one in the record is in it too
+ * (EMBI_LCH_BELOW). A box that is not in it was not laid out: it has the fragment it had then, with the same fragments below
+ * it, or the layout cache gave back another layout of it (another fragment, with that layout's fragments below it). Its own
+ * fragment may have been placed again by the layout of its parent, which does not always lay a child out again: moved, or
+ * given another size, margins or flags (a flex or grid item stretched in place, the height an absolutely positioned box
+ * fills). A user that keeps what it made from a fragment compares those itself (paint: embi_pshape). The record is
+ * conservative: a box that might have changed otherwise is in it. */
 typedef struct embi_lay_chg embi_layout_changes;
 enum {
     EMBI_LCH_KEPT = 0,  /* not in the record */
@@ -293,6 +294,12 @@ enum {
     EMBI_LCH_BELOW = 2, /* a box below it is in the record */
     EMBI_LCH_MOVED = 4, /* (embi_layout_change_of only) not in the record, but its parent was laid out: it may have been placed
                          * again (moved or resized) */
+    EMBI_LCH_LAID = 8,  /* (embi_layout_change_of only, with SELF) in the record only because it was laid out: its style did not
+                         * change, nor its element's attributes or children, and its fragment is the one that layout made (a
+                         * new one, whose children may be fragments the layout cache gave back: boxes not in the record). A box
+                         * the layout built again is new and laid out, so it is LAID too: a user that keeps what it made by box
+                         * address checks that it is the box it was. The box may hold another element than before (a box the
+                         * tree kept for an equal new element): a user reads the element from the box. */
 };
 /* The record of doc, or nullptr when everything may have changed (no record yet, a layout that made all the fragments again, or
  * a record that grew past its bound). *serial is the record's serial: it moves with every clear, so the caller that cleared it
