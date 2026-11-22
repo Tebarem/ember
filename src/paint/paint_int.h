@@ -213,6 +213,7 @@ typedef struct embi_pseg {
     uint32_t u0, u1; /* its writes to the set of unrecorded elements (embi_punrec) */
     uint32_t end;    /* the index after the last part nested in it */
     uint32_t k0, k1; /* a step 6 unit: the children of its root (embi_pkid), k0 == k1 for none; UINT32_MAX when not noted */
+    uint32_t from;   /* a part copied whole from the list before (part_copy): 1 + the index of its first item there; else 0 */
     /* the box as the part was made (its address may be another box's now: a box the layouts built again is laid out), and
      * for a unit with its children noted whether it painted nothing itself whatever its size (embi_pb_size_free) */
     uint16_t bflags;
@@ -320,6 +321,10 @@ typedef struct embi_pst {
     uint32_t bare_side;           /* the scroll containers and sticky boxes collect and gather met so far */
     uint32_t bare_visit;          /* the children collect and gather visited so far */
     uint32_t bare_skips;          /* the walks below a fragment left out (obare) */
+    /* paint.c, needs_order: the flex and grid containers asked last (each is asked in several phases of its walk), by
+     * fragment address, with the answer + 1 (0: none) */
+    const embi_frag *ord_f[32];
+    uint8_t ord_v[32];
 } embi_pst;
 
 /* W6b: the setup of embi_paint_document, split so that paint/incr.c can build one stacking context again. begin fills p

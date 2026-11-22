@@ -1523,6 +1523,13 @@ bool embi_doc_paint_damage(const embi_doc *d, const embi_dl *prev, const float (
     return d->pcache != nullptr && embi_paint_cache_damage(d->pcache, prev, rects, n);
 }
 
+bool embi_doc_paint_runs(const embi_doc *d, const struct embi_damage_run **runs, uint32_t *n)
+{
+    *runs = nullptr;
+    *n = 0;
+    return d->pcache != nullptr && embi_paint_cache_copied_runs(d->pcache, runs, n);
+}
+
 bool embi_doc_last_paint_patch(const embi_doc *d, uint32_t *items)
 {
     return d->pcache != nullptr && embi_paint_cache_last_patch(d->pcache, items);

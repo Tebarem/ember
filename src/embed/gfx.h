@@ -157,6 +157,8 @@ void embi_gfx_test_fail_bitmaps(embi_gfx *gx, bool fail);
 void embi_gfx_test_slug_limit(embi_gfx *gx, uint32_t bytes);
 struct embi_scene;
 struct embi_scene *embi_gfx_test_scene(embi_gfx *gx);
+/* The bytes of the retained scene's live chunks (embi_scene_stats.live_bytes; 0 without a scene). */
+uint64_t embi_gfx_scene_live_bytes(embi_gfx *gx);
 
 /* What the cache of opacity-group layers holds. used: the entries the last draw used; max_w, max_h: the largest content
  * of those, max_tex_*: the largest texture; hits and misses count the layers found in the cache and the ones rendered; moving:

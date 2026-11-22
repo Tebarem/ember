@@ -50,6 +50,7 @@ typedef struct embi_damage {
      * old one. Valid only until anything but a compare of lists sets the damage (a patch, a full redraw), which drops them. */
     embi_hashvec item_hash;
     bool hash_valid;
+    uint32_t hinted; /* items of the last compare matched through its runs without a hash (embi_damage_compute_hinted) */
     struct embi_damage_scratch *scratch; /* the work arrays of a compute, kept for the next one (embi_damage_free frees them) */
 } embi_damage;
 
@@ -67,6 +68,21 @@ void embi_damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *c
  * the damage in between drops them. A caller that cannot promise it uses embi_damage_compute. */
 void embi_damage_compute_kept(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
                               uint32_t view_h, bool force_full);
+
+/* A run of items the new list copied from the old one: cur's items [c0, c0 + n) were prev's [p0, p0 + n). */
+typedef struct embi_damage_run {
+    uint32_t c0, p0, n;
+} embi_damage_run;
+
+/* As embi_damage_compute_kept, with the runs of cur that a build copied from prev (in the order of both lists), as a hint. An
+ * item of a run that is the same as the old item (the same record but for the table indices, the same matrix, clip chain and
+ * table entries) takes the old item's hash and is matched with it, so it is neither hashed nor aligned; an item of a run that
+ * is not the same is hashed and matched when its hash is the old one's. The other items, between two matched ones, are compared
+ * as the items of a context are. The matches keep the order of both lists, so the damage covers every pixel that changed, as
+ * the compare without runs does (it may pair a few items otherwise and so give other rects). A run that crosses another or
+ * leaves the lists is not taken. Without the hashes of prev kept from the call before, it is embi_damage_compute_kept. */
+void embi_damage_compute_hinted(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
+                                uint32_t view_h, bool force_full, const embi_damage_run *runs, uint32_t nruns);
 
 /* As embi_damage_compute, with the rects of the items that changed as they are: not merged, not joined into one bounding box
  * when there are many or they cover much of the view (full only for planes and filters), and a layer whose content grew or

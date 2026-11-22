@@ -615,5 +615,32 @@ EMB_TEST(paint_order_builds_leave_no_live_memory)
     EMB_CHECK(embi_mem_live() == before);
 }
 
+/* Many flex containers in one list, every other one with its children out of order: each is sorted (or walked as it is) by its
+ * own order values, whatever the containers asked before it said (needs_order keeps its answers for the build). */
+EMB_TEST(many_flex_containers_each_follow_their_own_order)
+{
+    enum { N = 48 };
+    static char page[N * 220 + 64];
+    size_t k = 0;
+    for (int i = 0; i < N; i++) {
+        /* a: rgb(i, 0, 1), b: rgb(i, 0, 2); b comes first in the odd containers */
+        k += (size_t)snprintf(page + k, sizeof page - k,
+                              "<div style=\"display:flex;height:4px\"><div style=\"width:5px;background:rgb(%d,0,1)\"></div>"
+                              "<div style=\"width:5px;background:rgb(%d,0,2);order:%d\"></div></div>",
+                              i, i, (i & 1) != 0 ? -1 : 0);
+    }
+    ph h = ph_make(page, "");
+    for (int i = 0; i < N; i++) {
+        const uint32_t a = 0xFF000000u | ((uint32_t)i << 0) | (1u << 16), b = 0xFF000000u | ((uint32_t)i << 0) | (2u << 16);
+        const int ia = ph_fill_of(&h.dl, a), ib = ph_fill_of(&h.dl, b);
+        EMB_CHECK(ia >= 0 && ib >= 0);
+        if ((i & 1) != 0 ? !(ib < ia) : !(ia < ib)) {
+            EMB_CHECK(false);
+            SDL_Log("container %d: a at %d, b at %d", i, ia, ib);
+        }
+    }
+    ph_free(&h);
+}
+
 EMB_TEST_MAIN()
 

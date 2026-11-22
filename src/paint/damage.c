@@ -424,6 +424,8 @@ typedef struct dctx {
     embi_damage *out;
     float scale;
     int32_t vw, vh;
+    /* a rect inside the last one pushed is dropped, and the last ones inside a rect pushed go (not for the exact damage) */
+    bool merge;
 } dctx;
 
 static void push_rect(dctx *c, float x0, float y0, float x1, float y1)
@@ -439,6 +441,19 @@ static void push_rect(dctx *c, float x0, float y0, float x1, float y1)
     r.x1 = fx1 > (float)c->vw ? c->vw : (fx1 < 0.0f ? 0 : (int32_t)fx1);
     r.y1 = fy1 > (float)c->vh ? c->vh : (fy1 < 0.0f ? 0 : (int32_t)fy1);
     if (r.x1 > r.x0 && r.y1 > r.y0) {
+        if (c->merge) {
+            /* the rects of one item's parts, or of an item and the box it is in, often come in a row: a rect inside the last
+             * one adds nothing, and the last ones inside it go (the merge would join them first) */
+            embi_drect *v = c->out->rects.data;
+            uint32_t n = c->out->rects.len;
+            if (n > 0 && v[n - 1].x0 <= r.x0 && v[n - 1].y0 <= r.y0 && r.x1 <= v[n - 1].x1 && r.y1 <= v[n - 1].y1) {
+                return;
+            }
+            while (n > 0 && r.x0 <= v[n - 1].x0 && r.y0 <= v[n - 1].y0 && v[n - 1].x1 <= r.x1 && v[n - 1].y1 <= r.y1) {
+                n--;
+            }
+            c->out->rects.len = n;
+        }
         embi_vec_push(&c->out->rects, r);
     }
 }
@@ -628,6 +643,14 @@ static int64_t join_cost(const embi_drect *a, const embi_drect *b)
     return (int64_t)rect_area(&j) - (int64_t)rect_area(a) - (int64_t)rect_area(b);
 }
 
+/* join_cost of a and b, with their areas known */
+static int64_t pair_cost(const embi_drect *a, int64_t aa, const embi_drect *b, int64_t ab)
+{
+    const int64_t x0 = a->x0 < b->x0 ? a->x0 : b->x0, y0 = a->y0 < b->y0 ? a->y0 : b->y0;
+    const int64_t x1 = a->x1 > b->x1 ? a->x1 : b->x1, y1 = a->y1 > b->y1 ? a->y1 : b->y1;
+    return (x1 - x0) * (y1 - y0) - aa - ab;
+}
+
 /* Sorts the rects by x0 (a shell sort: there are at most DAMAGE_RECTS_MAX). */
 static void sort_x0(embi_drect *r, uint32_t n)
 {
@@ -707,13 +730,23 @@ static uint32_t join_to(embi_drect *r, uint32_t n, uint32_t max)
             return n;
         }
     }
-    /* the best partner of each rect, kept up to date as pairs join */
+    /* the cost of joining each pair (m, made once and kept up to date as pairs join: the joined rect's row and column are made
+     * again), and the best partner of each rect */
+    int64_t area[CAP], m[CAP][CAP];
     uint32_t best[CAP];
     int64_t cost[CAP];
     for (uint32_t i = 0; i < n; i++) {
+        area[i] = (int64_t)rect_area(&r[i]);
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t j = i + 1; j < n; j++) {
+            m[i][j] = m[j][i] = pair_cost(&r[i], area[i], &r[j], area[j]);
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
         cost[i] = INT64_MAX;
         for (uint32_t j = 0; j < n; j++) {
-            const int64_t c = j != i ? join_cost(&r[i], &r[j]) : INT64_MAX;
+            const int64_t c = j != i ? m[i][j] : INT64_MAX;
             if (c < cost[i]) {
                 cost[i] = c;
                 best[i] = j;
@@ -729,12 +762,18 @@ static uint32_t join_to(embi_drect *r, uint32_t n, uint32_t max)
         }
         uint32_t b = best[a];
         r[a] = rect_join(&r[a], &r[b]);
+        area[a] = (int64_t)rect_area(&r[a]);
         /* b goes: the last rect takes its place */
         n--;
         if (b != n) {
             r[b] = r[n];
+            area[b] = area[n];
             cost[b] = cost[n];
             best[b] = best[n];
+            for (uint32_t k = 0; k < n; k++) {
+                m[b][k] = m[n][k];
+                m[k][b] = m[k][n];
+            }
             for (uint32_t i = 0; i < n; i++) {
                 if (best[i] == n) {
                     best[i] = b;
@@ -744,19 +783,24 @@ static uint32_t join_to(embi_drect *r, uint32_t n, uint32_t max)
                 a = b;
             }
         }
+        for (uint32_t k = 0; k < n; k++) {
+            if (k != a) {
+                m[a][k] = m[k][a] = pair_cost(&r[a], area[a], &r[k], area[k]);
+            }
+        }
         for (uint32_t i = 0; i < n; i++) {
             if (i == a || best[i] == a || best[i] == b) {
                 /* its partner changed or went: looked for again */
                 cost[i] = INT64_MAX;
                 for (uint32_t j = 0; j < n; j++) {
-                    const int64_t c = j != i ? join_cost(&r[i], &r[j]) : INT64_MAX;
+                    const int64_t c = j != i ? m[i][j] : INT64_MAX;
                     if (c < cost[i]) {
                         cost[i] = c;
                         best[i] = j;
                     }
                 }
             } else {
-                const int64_t c = join_cost(&r[i], &r[a]);
+                const int64_t c = m[i][a];
                 if (c < cost[i]) {
                     cost[i] = c;
                     best[i] = a;
@@ -845,6 +889,11 @@ struct embi_damage_scratch {
     dscratch sc;
     dtab tp, tc;
     u64vec h; /* the hashes of a list whose kept hashes are not taken */
+    /* a compare with runs (hint_diff): per new item the old one it is matched with (-1 for none), the indices 0, 1, 2, ... (the
+     * stretches between two matches, as groups), and per new clip the old clip (+ 1) its chain was found the same as / not the
+     * same as */
+    i32vec mate;
+    u32vec iota, ceq, cne;
 };
 
 static void u64_fill(u64vec *v, uint32_t n)
@@ -1475,7 +1524,7 @@ void embi_damage_set_page_rects(embi_damage *out, const float (*r)[4], uint32_t 
     out->full = false;
     out->any = false;
     out->area = 0;
-    dctx c = {out, scale, (int32_t)view_w, (int32_t)view_h};
+    dctx c = {out, scale, (int32_t)view_w, (int32_t)view_h, false};
     for (uint32_t i = 0; i < n; i++) {
         push_rect(&c, r[i][0] - 1.0f / scale, r[i][1] - 1.0f / scale, r[i][2] + 1.0f / scale, r[i][3] + 1.0f / scale);
     }
@@ -1516,6 +1565,10 @@ void embi_damage_free(embi_damage *d)
         dtab_free(&w->tp);
         dtab_free(&w->tc);
         embi_vec_free(&w->h);
+        embi_vec_free(&w->mate);
+        embi_vec_free(&w->iota);
+        embi_vec_free(&w->ceq);
+        embi_vec_free(&w->cne);
         embi_free(w, sizeof *w);
         d->scratch = nullptr;
     }
@@ -1528,11 +1581,234 @@ void embi_damage_free(embi_damage *d)
     d->changed = 0;
 }
 
+/* ------------------------------------------------------------------ the runs a build copied (embi_damage_compute_hinted) */
+
+static_assert(offsetof(embi_dclip, radii) == offsetof(embi_dclip, rect) + sizeof(((embi_dclip *)0)->rect),
+              "a clip's rect and radii are compared as one");
+
+/* Whether clip chain pc of p and clip chain cc of c are the same rounded rects in the same matrices, out to the root. w->ceq
+ * and w->cne remember per clip of c the clip of p (+ 1) its chain was last found the same as, or not the same as. */
+static bool hint_clips_same(struct embi_damage_scratch *w, const embi_dl *p, uint32_t pc, const embi_dl *c, uint32_t cc,
+                            uint32_t depth)
+{
+    if (pc == 0 || cc == 0) {
+        return pc == cc;
+    }
+    if (pc >= p->clips.len || cc >= c->clips.len || depth >= 64u) {
+        return false;
+    }
+    if (w->ceq.data[cc] == pc + 1u) {
+        return true;
+    }
+    if (w->cne.data[cc] == pc + 1u) {
+        return false;
+    }
+    const embi_dclip *x = &p->clips.data[pc], *y = &c->clips.data[cc];
+    const bool same = memcmp(x->rect, y->rect, sizeof x->rect + sizeof x->radii) == 0 &&
+                      memcmp(xform_m(p, x->xform), xform_m(c, y->xform), sizeof k_identity) == 0 &&
+                      hint_clips_same(w, p, x->parent, c, y->parent, depth + 1u);
+    if (same) {
+        w->ceq.data[cc] = pc + 1u;
+    } else {
+        w->cne.data[cc] = pc + 1u;
+    }
+    return same;
+}
+
+/* Whether the n stops at a of p and the n stops at b of c are there and the same (m stops at b: no stop is the same as none). */
+static bool hint_stops_same(const embi_dl *p, uint32_t a, uint32_t n, const embi_dl *c, uint32_t b, uint32_t m)
+{
+    if (n != m) {
+        return false;
+    }
+    if (n == 0) {
+        return true;
+    }
+    return a <= p->stops.len && n <= p->stops.len - a && b <= c->stops.len && n <= c->stops.len - b &&
+           memcmp(&p->stops.data[a], &c->stops.data[b], (size_t)n * sizeof *p->stops.data) == 0;
+}
+
+/* Whether the clip chains pc of tp's list and cc of tc's list cut an item with the box u (cut_hash: its mapped box grown by its
+ * margin and a device px) alike: out from the item, level by level, the same clip, or two clips neither of which cuts u. Then
+ * the item has the same cut_hash in both lists. */
+static bool hint_cuts_same(struct embi_damage_scratch *w, dtab *tp, uint32_t pc, dtab *tc, uint32_t cc, const float u[4])
+{
+    const embi_dl *p = tp->d, *c = tc->d;
+    for (uint32_t depth = 0; depth < 64u; depth++) {
+        if (pc == 0 || cc == 0) {
+            return pc == cc;
+        }
+        if (pc >= p->clips.len || cc >= c->clips.len) {
+            return false;
+        }
+        if (w->ceq.data[cc] == pc + 1u) {
+            return true; /* the rest of the chains is the same */
+        }
+        const embi_dclip *x = &p->clips.data[pc], *y = &c->clips.data[cc];
+        if (memcmp(x->rect, y->rect, sizeof x->rect + sizeof x->radii) != 0 ||
+            memcmp(xform_m(p, x->xform), xform_m(c, y->xform), sizeof k_identity) != 0) {
+            if (clip_cuts(p, pc, clip_of(tp, pc), u) || clip_cuts(c, cc, clip_of(tc, cc), u)) {
+                return false;
+            }
+        }
+        pc = x->parent;
+        cc = y->parent;
+    }
+    return false;
+}
+
+/* Whether item pi of p and item ci of c have the same hash for what they are, without hashing them (item_hash_fast): the same
+ * record but for the table indices, the same matrix, the same clip chain or one that cuts the item alike (hint_cuts_same), and
+ * the same entries of the tables they name. The kinds whose hash reads the shadow, filter or clip path tables
+ * (embi_layer_item_hash) are not compared. */
+static bool hint_pair_same(struct embi_damage_scratch *w, dtab *tp, uint32_t pi, dtab *tc, uint32_t ci)
+{
+    const embi_dl *p = tp->d, *c = tc->d;
+    const embi_ditem *a = &p->items.data[pi], *b = &c->items.data[ci];
+    const size_t head = offsetof(embi_ditem, styles) + sizeof a->styles; /* then the padding byte, the transform and the clip */
+    const size_t r0 = offsetof(embi_ditem, rect), r1 = offsetof(embi_ditem, aux), f0 = offsetof(embi_ditem, f);
+    static_assert(offsetof(embi_ditem, xform) >= offsetof(embi_ditem, styles) + sizeof(((embi_ditem *)0)->styles) &&
+                      offsetof(embi_ditem, clip) < offsetof(embi_ditem, rect) &&
+                      offsetof(embi_ditem, aux3) < offsetof(embi_ditem, f),
+                  "the fields compared and the ones that are table indices");
+    const unsigned char *pa = (const unsigned char *)a, *pb = (const unsigned char *)b;
+    if (memcmp(pa, pb, head) != 0 || memcmp(pa + r0, pb + r0, r1 - r0) != 0 || memcmp(pa + f0, pb + f0, sizeof *a - f0) != 0) {
+        return false;
+    }
+    switch (a->kind) {
+    case EMBI_DI_SHADOW:
+    case EMBI_DI_BACKDROP:
+        return false;
+    case EMBI_DI_LAYER_BEGIN:
+        if (a->aux3 > 0 || a->sub == EMBI_LS_COMPOSITE) {
+            return false;
+        }
+        break;
+    case EMBI_DI_LAYER_END:
+        if ((int64_t)a->aux - (int64_t)pi != (int64_t)b->aux - (int64_t)ci) {
+            return false;
+        }
+        break;
+    case EMBI_DI_IMAGE: {
+        const embi_str u = embi_dl_url(p, a->aux), v = embi_dl_url(c, b->aux);
+        if (a->aux2 != b->aux2 || u.len != v.len || (u.len > 0 && memcmp(u.ptr, v.ptr, u.len) != 0)) {
+            return false;
+        }
+        break;
+    }
+    case EMBI_DI_PATH:
+        if (a->aux >= p->paths.len || b->aux >= c->paths.len || p->paths.data[a->aux].hash != c->paths.data[b->aux].hash ||
+            !hint_stops_same(p, a->aux2, a->aux3, c, b->aux2, b->aux3)) {
+            return false;
+        }
+        break;
+    case EMBI_DI_GRADIENT:
+        if (!hint_stops_same(p, a->aux, a->aux2, c, b->aux, b->aux2)) {
+            return false;
+        }
+        break;
+    default:
+        break;
+    }
+    if (memcmp(xform_m(p, a->xform), xform_m(c, b->xform), sizeof k_identity) != 0) {
+        return false;
+    }
+    if (hint_clips_same(w, p, a->clip, c, b->clip, 0)) {
+        return true;
+    }
+    /* the chains differ (a scroller or panel resized around the item): the same where they cut it */
+    if (!embi_layer_drawable(b->kind) || !(b->rect[2] > 0.0f) || !(b->rect[3] > 0.0f)) {
+        return false; /* every clip is in its hash */
+    }
+    const float r[4] = {b->rect[0], b->rect[1], b->rect[0] + b->rect[2], b->rect[1] + b->rect[3]};
+    float u[4];
+    map_bbox(xform_m(c, b->xform), r, u);
+    const float pad = item_pad_t(tc, b) + tc->fringe;
+    u[0] -= pad;
+    u[1] -= pad;
+    u[2] += pad;
+    u[3] += pad;
+    return hint_cuts_same(w, tp, a->clip, tc, b->clip, u);
+}
+
+/* The compare of embi_damage_compute_hinted: hashes cur into hc (an item of a run that is the same as its old item takes that
+ * item's hash, hp), matches the items of the runs with the old ones, and compares each stretch between two matches as a pair of
+ * groups (diff_group), which aligns what is in it by hash. */
+static void hint_diff(dctx *c, struct embi_damage_scratch *w, dtab *tp, const uint64_t *hp, dtab *tc, u64vec *hc,
+                      const embi_damage_run *runs, uint32_t nruns)
+{
+    const embi_dl *p = tp->d, *d = tc->d;
+    const uint32_t np = p->items.len, nc = d->items.len;
+    u64_fill(hc, nc);
+    i32_fill(&w->mate, nc);
+    const uint32_t ncl = d->clips.len;
+    embi_vec_reserve(&w->ceq, ncl);
+    embi_vec_reserve(&w->cne, ncl);
+    if (ncl > 0) {
+        memset(w->ceq.data, 0, (size_t)ncl * sizeof *w->ceq.data);
+        memset(w->cne.data, 0, (size_t)ncl * sizeof *w->cne.data);
+    }
+    w->ceq.len = w->cne.len = ncl;
+    uint32_t ci = 0, nextp = 0;
+    for (uint32_t r = 0; r <= nruns; r++) {
+        uint32_t c0 = nc, p0 = nextp, n = 0;
+        if (r < nruns) {
+            c0 = runs[r].c0;
+            p0 = runs[r].p0;
+            n = runs[r].n;
+            if (c0 < ci || p0 < nextp || c0 > nc || n > nc - c0 || p0 > np || n > np - p0) {
+                continue; /* it crosses a run taken, or leaves a list */
+            }
+        }
+        for (; ci < c0; ci++) {
+            hc->data[ci] = item_hash_fast(tc, ci);
+        }
+        for (uint32_t k = 0; k < n; k++, ci++) {
+            const uint32_t pi = p0 + k;
+            if (hint_pair_same(w, tp, pi, tc, ci)) {
+                hc->data[ci] = hp[pi];
+                w->mate.data[ci] = (int32_t)pi;
+                c->out->hinted++;
+            } else {
+                hc->data[ci] = item_hash_fast(tc, ci);
+                if (hc->data[ci] == hp[pi]) {
+                    w->mate.data[ci] = (int32_t)pi;
+                }
+            }
+        }
+        nextp = p0 + n;
+    }
+    const uint32_t most = np > nc ? np : nc;
+    if (w->iota.len < most) {
+        embi_vec_reserve(&w->iota, most);
+        for (uint32_t k = w->iota.len; k < most; k++) {
+            w->iota.data[k] = k;
+        }
+        w->iota.len = most;
+    }
+    w->sc.exact = false;
+    uint32_t pa = 0, ca = 0;
+    for (uint32_t i = 0; i <= nc; i++) {
+        if (i < nc && w->mate.data[i] < 0) {
+            continue;
+        }
+        const uint32_t pe = i < nc ? (uint32_t)w->mate.data[i] : np;
+        if (pe > pa || i > ca) {
+            diff_group(c, &w->sc, tp, hp, pe > pa ? w->iota.data + pa : nullptr, pe - pa, tc, hc->data,
+                       i > ca ? w->iota.data + ca : nullptr, i - ca);
+        }
+        pa = pe + 1u;
+        ca = i + 1u;
+    }
+}
+
 static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
-                           uint32_t view_h, bool force_full, bool exact, bool kept)
+                           uint32_t view_h, bool force_full, bool exact, bool kept,
+                           const embi_damage_run *runs, uint32_t nruns)
 {
     out->rects.len = 0;
     out->changed = 0;
+    out->hinted = 0;
     out->full = false;
     out->any = false;
     out->area = 0;
@@ -1555,14 +1831,17 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
         out->area = view_area;
         return;
     }
-    dctx c = {out, scale, vw, vh};
+    dctx c = {out, scale, vw, vh, !exact};
     if (out->scratch == nullptr) {
         out->scratch = embi_calloc(1, sizeof *out->scratch);
     }
     struct embi_damage_scratch *w = out->scratch;
+    const bool hinted = runs != nullptr && !exact && had_hashes && out->item_hash.len == prev->items.len;
     dgroups *gpp = &w->gp, *gcp = &w->gc;
-    dgroups_build(gpp, prev);
-    dgroups_build(gcp, cur);
+    if (!hinted) {
+        dgroups_build(gpp, prev);
+        dgroups_build(gcp, cur);
+    }
     dscratch *scp = &w->sc;
     scp->exact = exact;
     dtab *tp = &w->tp, *tc = &w->tc;
@@ -1580,7 +1859,11 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
         list_hashes(tp, &w->h);
         hp = w->h;
     }
-    list_hashes(tc, &hc);
+    if (hinted) {
+        hint_diff(&c, w, tp, hp.data, tc, &hc, runs, nruns);
+    } else {
+        list_hashes(tc, &hc);
+    }
     if (exact) {
         exact_hashes(prev, &hp);
         exact_hashes(cur, &hc);
@@ -1589,81 +1872,83 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
      * indices of the rest, which must not damage them. Contexts that differ between two anchors are paired by position
      * and compared item by item (items aligned by hash too); the leftovers are damaged whole. The last group of each
      * list (the items no context covers) pairs with its counterpart. */
-    const dgroups gp = *gpp, gc = *gcp;
-    dscratch sc = *scp;
-    uint32_t np = gp.groups - 1, nc = gc.groups - 1;
-    u64_fill(&sc.sp, np);
-    u64_fill(&sc.sc, nc);
-    i32_fill(&sc.cp, np);
-    i32_fill(&sc.cc, nc);
-    for (uint32_t k = 0; k < np; k++) {
-        const uint32_t *seg;
-        uint32_t n;
-        dgroup_seg(&gp, k, &seg, &n);
-        sc.sp.data[k] = group_signature(hp.data, seg, n);
-    }
-    for (uint32_t k = 0; k < nc; k++) {
-        const uint32_t *seg;
-        uint32_t n;
-        dgroup_seg(&gc, k, &seg, &n);
-        sc.sc.data[k] = group_signature(hc.data, seg, n);
-    }
-    lcs_match(&sc, sc.sp.data, np, sc.sc.data, nc, sc.cp.data, sc.cc.data);
-    uint32_t i = 0, j = 0;
-    while (i < np || j < nc) {
-        uint32_t i0 = i, j0 = j;
-        while (i < np && sc.cp.data[i] < 0) {
-            i++;
+    if (!hinted) {
+        const dgroups gp = *gpp, gc = *gcp;
+        dscratch sc = *scp;
+        uint32_t np = gp.groups - 1, nc = gc.groups - 1;
+        u64_fill(&sc.sp, np);
+        u64_fill(&sc.sc, nc);
+        i32_fill(&sc.cp, np);
+        i32_fill(&sc.cc, nc);
+        for (uint32_t k = 0; k < np; k++) {
+            const uint32_t *seg;
+            uint32_t n;
+            dgroup_seg(&gp, k, &seg, &n);
+            sc.sp.data[k] = group_signature(hp.data, seg, n);
         }
-        while (j < nc && sc.cc.data[j] < 0) {
-            j++;
+        for (uint32_t k = 0; k < nc; k++) {
+            const uint32_t *seg;
+            uint32_t n;
+            dgroup_seg(&gc, k, &seg, &n);
+            sc.sc.data[k] = group_signature(hc.data, seg, n);
         }
-        uint32_t rp = i - i0, rc = j - j0;
-        uint32_t both = rp < rc ? rp : rc;
-        for (uint32_t k = 0; k < both; k++) {
-            const uint32_t *sa, *sb;
-            uint32_t na, nb;
-            dgroup_seg(&gp, i0 + k, &sa, &na);
-            dgroup_seg(&gc, j0 + k, &sb, &nb);
-            diff_group(&c, &sc, tp, hp.data, sa, na, tc, hc.data, sb, nb);
+        lcs_match(&sc, sc.sp.data, np, sc.sc.data, nc, sc.cp.data, sc.cc.data);
+        uint32_t i = 0, j = 0;
+        while (i < np || j < nc) {
+            uint32_t i0 = i, j0 = j;
+            while (i < np && sc.cp.data[i] < 0) {
+                i++;
+            }
+            while (j < nc && sc.cc.data[j] < 0) {
+                j++;
+            }
+            uint32_t rp = i - i0, rc = j - j0;
+            uint32_t both = rp < rc ? rp : rc;
+            for (uint32_t k = 0; k < both; k++) {
+                const uint32_t *sa, *sb;
+                uint32_t na, nb;
+                dgroup_seg(&gp, i0 + k, &sa, &na);
+                dgroup_seg(&gc, j0 + k, &sb, &nb);
+                diff_group(&c, &sc, tp, hp.data, sa, na, tc, hc.data, sb, nb);
+            }
+            for (uint32_t k = both; k < rp; k++) {
+                const uint32_t *sa;
+                uint32_t na;
+                dgroup_seg(&gp, i0 + k, &sa, &na);
+                out->changed += na;
+                add_group_all(&c, tp, sa, na);
+            }
+            for (uint32_t k = both; k < rc; k++) {
+                const uint32_t *sb;
+                uint32_t nb;
+                dgroup_seg(&gc, j0 + k, &sb, &nb);
+                out->changed += nb;
+                add_group_all(&c, tc, sb, nb);
+            }
+            if (i < np && j < nc) { /* an anchor: two identical contexts */
+                i++;
+                j++;
+            } else if (i == i0 && j == j0) {
+                break;
+            }
         }
-        for (uint32_t k = both; k < rp; k++) {
-            const uint32_t *sa;
-            uint32_t na;
-            dgroup_seg(&gp, i0 + k, &sa, &na);
-            out->changed += na;
-            add_group_all(&c, tp, sa, na);
-        }
-        for (uint32_t k = both; k < rc; k++) {
-            const uint32_t *sb;
-            uint32_t nb;
-            dgroup_seg(&gc, j0 + k, &sb, &nb);
-            out->changed += nb;
-            add_group_all(&c, tc, sb, nb);
-        }
-        if (i < np && j < nc) { /* an anchor: two identical contexts */
-            i++;
-            j++;
-        } else if (i == i0 && j == j0) {
-            break;
-        }
+        const uint32_t *sa, *sb;
+        uint32_t na, nb;
+        dgroup_seg(&gp, np, &sa, &na);
+        dgroup_seg(&gc, nc, &sb, &nb);
+        diff_group(&c, &sc, tp, hp.data, sa, na, tc, hc.data, sb, nb);
+        *scp = sc; /* the vectors it grew */
     }
-    const uint32_t *sa, *sb;
-    uint32_t na, nb;
-    dgroup_seg(&gp, np, &sa, &na);
-    dgroup_seg(&gc, nc, &sb, &nb);
-    diff_group(&c, &sc, tp, hp.data, sa, na, tc, hc.data, sb, nb);
-    /* a large match table is not kept between computes */
-    if (sc.lcs.dp.cap > 32768u) {
-        embi_vec_free(&sc.lcs.dp);
+    /* a large match table is not kept between computes (the hinted compare grows it too, in its gaps) */
+    if (scp->lcs.dp.cap > 32768u) {
+        embi_vec_free(&scp->lcs.dp);
     }
-    if (sc.lcs.ht.cap > 8192u) {
-        embi_vec_free(&sc.lcs.ht);
+    if (scp->lcs.ht.cap > 8192u) {
+        embi_vec_free(&scp->lcs.ht);
     }
-    if (sc.lcs.pairs.cap > 16384u) {
-        embi_vec_free(&sc.lcs.pairs);
+    if (scp->lcs.pairs.cap > 16384u) {
+        embi_vec_free(&scp->lcs.pairs);
     }
-    *scp = sc; /* the vectors it grew */
     /* the hashes of cur are those of the next compare's prev (exact hashes are not: they hold the chain of layers); the vector
      * of prev's goes back to the scratch */
     if (reuse) {
@@ -1685,19 +1970,25 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
 void embi_damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
                          uint32_t view_h, bool force_full)
 {
-    damage_compute(out, prev, cur, scale, view_w, view_h, force_full, false, false);
+    damage_compute(out, prev, cur, scale, view_w, view_h, force_full, false, false, nullptr, 0);
 }
 
 void embi_damage_compute_kept(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
                               uint32_t view_h, bool force_full)
 {
-    damage_compute(out, prev, cur, scale, view_w, view_h, force_full, false, true);
+    damage_compute(out, prev, cur, scale, view_w, view_h, force_full, false, true, nullptr, 0);
+}
+
+void embi_damage_compute_hinted(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
+                                uint32_t view_h, bool force_full, const embi_damage_run *runs, uint32_t nruns)
+{
+    damage_compute(out, prev, cur, scale, view_w, view_h, force_full, false, true, runs, nruns);
 }
 
 void embi_damage_compute_exact(embi_damage *out, const embi_dl *prev, const embi_dl *cur, float scale, uint32_t view_w,
                                uint32_t view_h)
 {
-    damage_compute(out, prev, cur, scale, view_w, view_h, false, true, false);
+    damage_compute(out, prev, cur, scale, view_w, view_h, false, true, false, nullptr, 0);
 }
 
 void embi_damage_add_images(embi_damage *d, const embi_dl *cur, float scale, uint32_t view_w, uint32_t view_h,
@@ -1706,7 +1997,7 @@ void embi_damage_add_images(embi_damage *d, const embi_dl *cur, float scale, uin
     if (d->full || cur == nullptr || match == nullptr) {
         return;
     }
-    dctx c = {d, scale, (int32_t)view_w, (int32_t)view_h};
+    dctx c = {d, scale, (int32_t)view_w, (int32_t)view_h, false};
     uint32_t before = d->rects.len;
     dtab t;
     memset(&t, 0, sizeof t);

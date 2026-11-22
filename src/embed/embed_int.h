@@ -74,8 +74,16 @@ typedef struct embi_view_dbg {
     uint32_t pmode, pwhy, prebuilt, pitems; /* the paint cache: how the list was made (EMBI_PM_*), the refusals (EMBI_PW_* bits) */
 } embi_view_dbg;
 
+/* The steps of the last embi_view_update that run the page's scripts (embi_doc_frame, the observers, the frame end events, and
+ * the embi_view_layout calls between them, which fire the due timers): their wall time, and the part of it the layouts took
+ * (embi_layout_prof ticks). Kept for every update, so that a bench can split a frame's CPU without the diagnostics of dbg. */
+typedef struct embi_view_split {
+    uint64_t steps_ticks, steps_lay_ticks;
+} embi_view_split;
+
 struct emb_view {
     embi_view_dbg dbg;
+    embi_view_split split;
     emb_runtime *rt;
     emb_view_mode mode;
     emb_color_scheme scheme;

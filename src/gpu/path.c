@@ -36,6 +36,8 @@ struct embi_path {
     uint32_t id;
     uint32_t version;
     uint64_t fill_hash; /* of fill, made with it */
+    uint64_t hash;      /* embi_path_hash, made when it is asked for while hash_ok (a change clears it) */
+    bool hash_ok;
 };
 
 static SDL_AtomicInt embi_path_ids;
@@ -56,6 +58,7 @@ embi_path *embi_path_create(float tolerance)
     p->tol = (embi_path_finite(tolerance) && tolerance > 0.0f) ? tolerance : EMBI_PATH_TOL_DEFAULT;
     p->id = (uint32_t)SDL_AddAtomicInt(&embi_path_ids, 1) + 1u;
     p->fill_dirty = true;
+    p->hash_ok = false;
     return p;
 }
 
@@ -92,6 +95,7 @@ embi_path *embi_path_clone(const embi_path *p)
     q->open = p->open;
     q->moved = p->moved;
     q->fill_dirty = true; /* the fill list is made again when it is asked for */
+    q->hash_ok = false;
     return q;
 }
 
@@ -107,6 +111,7 @@ void embi_path_clear(embi_path *p)
     p->moved = false;
     p->version++;
     p->fill_dirty = true;
+    p->hash_ok = false;
 }
 
 bool embi_path_is_empty(const embi_path *p)
@@ -152,6 +157,7 @@ static void embi_path_changed(embi_path *p)
 {
     p->version++;
     p->fill_dirty = true;
+    p->hash_ok = false;
 }
 
 /* Appends one quadratic from (x0, y0) through the control point to (x1, y1), which becomes the
@@ -429,6 +435,9 @@ uint64_t embi_path_hash(const embi_path *p)
     if (p == nullptr) {
         return 0;
     }
+    if (p->hash_ok) {
+        return p->hash; /* a stroked icon is drawn frame after frame from the same path */
+    }
     uint64_t h = embi_hash_bytes(p->curves.data, (size_t)p->curves.len * sizeof(embi_qcurve), 0x51ed2701a1b2c3d4ull);
     for (uint32_t k = 0; k < p->contours.len; k++) {
         const embi_path_contour *c = &embi_vec_at(&p->contours, k);
@@ -438,6 +447,9 @@ uint64_t embi_path_hash(const embi_path *p)
         h = embi_hash64(h ^ (((uint64_t)c->first << 1) | (c->closed ? 1u : 0u)));
         h = embi_hash64(h ^ (((uint64_t)sx << 32) | sy));
     }
+    embi_path *m = (embi_path *)(uintptr_t)p; /* the cache is not part of what the path is */
+    m->hash = h;
+    m->hash_ok = true;
     return h;
 }
 
