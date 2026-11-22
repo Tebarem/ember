@@ -124,6 +124,7 @@ struct VSOut {
     nointerpolation uint prim : TEXCOORD2;
     nointerpolation float2 foot : TEXCOORD3;   // outline only: device px per em unit, along em x, y
     nointerpolation uint tex : TEXCOORD4;      // image prims: the bound slot (0..11) of the prim's texture
+    nointerpolation float2 origin : TEXCOORD5; // the frame's top-left in its target (0, 0 for a whole target)
 };
 
 // The slot of the batch's lookup table that holds texture id `id` (the id a prim carries, see
@@ -201,6 +202,7 @@ VSOut vsMain(uint vid : SV_VertexID, uint iid : SV_InstanceID)
                                  (c == 2u || c == 3u || c == 5u) ? 1.0 : 0.0);
 
     VSOut o;
+    o.origin = fr.pad;
     o.prim = pi;
     o.em = float2(0.0, 0.0);
     o.foot = float2(0.0, 0.0);
@@ -576,6 +578,9 @@ float textContrast(float cov, float4 col, float boost)
 
 float4 fsMain(VSOut i) : SV_Target
 {
+    // The prims, clips and glyph cells are in the frame's device px; i.pos is in the target's, so the frame's origin is taken
+    // away (a frame drawn into a rectangle of its target, embi_frame_set_target_offset).
+    const float2 fpos = i.pos.xy - i.origin;
     Prim p = loadPrim(fsPrims(), i.prim);
     Xform px = loadXform(fsXforms(), p.xform);
     if (px.padX <= 0.0) {
@@ -589,7 +594,7 @@ float4 fsMain(VSOut i) : SV_Target
     // own (devToLocal), not the one interpolated over the quad: the coverage near an edge then depends on that edge and
     // the pixel only. Gradients and images sample at the interpolated point.
     const bool boxPrim = !outline && kind != KIND_PLANE && kind != KIND_GLYPH;
-    const float2 pix = boxPrim ? devToLocal(px, i.pos.xy) : i.local;
+    const float2 pix = boxPrim ? devToLocal(px, fpos) : i.local;
     float cov;
     if (outline) {
         if (kind == KIND_FILL && (index & TEXT_BIT) != 0u) {
@@ -609,7 +614,7 @@ float4 fsMain(VSOut i) : SV_Target
         cov = 1.0;
     } else if (kind == KIND_GLYPH) {
         const float boost = float((index >> 2) & 255u) * (DARKEN_BOOST / 512.0);
-        cov = textContrast(glyphCoverage(p, i.pos.xy), embiUnpackRGBA8(p.color), boost);
+        cov = textContrast(glyphCoverage(p, fpos), embiUnpackRGBA8(p.color), boost);
     } else {
         cov = devCoverage(sdRRectG(pix, p.rect, p.radii), px);
     }
@@ -752,7 +757,7 @@ float4 fsMain(VSOut i) : SV_Target
     uint ci = p.clip;
     for (uint k = 0u; k < MAX_CLIP_DEPTH && ci != 0u; k++) {
         const Clip cl = loadClip(fsClips(), ci);
-        cov *= clipCoverage(cl, i.pos.xy);
+        cov *= clipCoverage(cl, fpos);
         ci = cl.parent;
     }
 

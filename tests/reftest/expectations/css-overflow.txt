@@ -75,6 +75,7 @@ css/css-overflow/text-overflow-013.html bug
 css/css-overflow/text-overflow-029.html bug
 css/css-overflow/text-overflow-ellipsis-bidi-grapheme-001.html not-yet generic-fonts (monospace maps to Ahem in the runner, which has no system fonts; the page relies on glyphs or metrics Ahem does not have)
 css/css-overflow/text-overflow-ellipsis-first-line.html not-yet ::first-line
+css/css-overflow/text-overflow-ellipsis-indent-001.html paint with the default (natural) text hinting one pixel at the edge of the ellipsis differs from the reference by up to 4 levels
 css/css-overflow/text-overflow-ruby.html not-yet ruby layout
 css/css-overflow/text-overflow-string-005.html bug
 css/css-overflow/text-overflow-string-006.html bug

@@ -130,8 +130,11 @@ struct embi_frame {
     uint32_t degenerate_xform; /* index of a zero transform, or 0 when not created yet */
     bool overflow;             /* a cap was hit during recording; the frame draws nothing */
     bool region;              /* a partial redraw (embi_frame_begin_region) */
+    int32_t tx, ty;           /* the frame's rectangle in its target (embi_frame_set_target_offset) */
+    uint32_t tex_w, tex_h;    /* the target's size; the frame's own size when it draws the whole target */
     bool region_clear;        /* set at embi_frame_end: the damage is cleared first */
     embi_text_aa text_aa;     /* text antialiasing of the frame */
+    embi_text_hinting text_hinting; /* text hinting of the frame (embi_frame_set_text_hinting) */
     bool animating;           /* a transform animation runs: text under transforms is gray, unfitted */
     EMBI_VEC(uint8_t) xstill; /* per transform: 1 for a translation that no animation moves (a scroll offset): text keeps its fit */
     bool opaque_backdrop;     /* text may use LCD: the target is opaque under everything drawn */
@@ -897,6 +900,7 @@ static void embi_frame_reset(embi_frame *f)
     f->overflow = false;
     f->region_clear = false;
     f->text_aa = EMBI_TEXT_AA_GRAY;
+    f->text_hinting = EMBI_TEXT_HINTING_NATURAL;
     f->animating = false;
     embi_vec_clear(&f->xstill);
     f->opaque_backdrop = false;
@@ -968,6 +972,10 @@ static embi_frame *embi_frame_open(embi_renderer *r, uint32_t width_px, uint32_t
     f->nrects = 0;
     f->scene = scene;
     f->cap_x = 0; /* no dedup floor while the sentinels are pushed */
+    f->tx = 0;
+    f->ty = 0;
+    f->tex_w = width_px;
+    f->tex_h = height_px;
     embi_frame_reset(f);
     if (scene != nullptr) {
         embi_scene_set_identity(scene, &embi_vec_at(&f->xforms, 0));
@@ -1032,6 +1040,17 @@ void embi_frame_region_rects(embi_frame *f, const embi_dev_rect *rects, uint32_t
         f->rects[i] = rects[i];
     }
     f->nrects = n;
+}
+
+void embi_frame_set_target_offset(embi_frame *f, int32_t x, int32_t y, uint32_t tex_w, uint32_t tex_h)
+{
+    if (f == nullptr) {
+        return;
+    }
+    f->tx = x;
+    f->ty = y;
+    f->tex_w = tex_w;
+    f->tex_h = tex_h;
 }
 
 uint32_t embi_frame_xform(embi_frame *f, const float m[6])
@@ -2048,6 +2067,18 @@ void embi_frame_set_text_aa(embi_frame *f, embi_text_aa mode, bool transforms_an
     f->animating = transforms_animating;
 }
 
+void embi_frame_set_text_hinting(embi_frame *f, embi_text_hinting mode)
+{
+    if (f != nullptr) {
+        f->text_hinting = (mode == EMBI_TEXT_HINTING_SHARP || mode == EMBI_TEXT_HINTING_NONE) ? mode : EMBI_TEXT_HINTING_NATURAL;
+    }
+}
+
+embi_text_hinting embi_frame_text_hinting(const embi_frame *f)
+{
+    return f != nullptr ? f->text_hinting : EMBI_TEXT_HINTING_NATURAL;
+}
+
 void embi_frame_set_opaque_backdrop(embi_frame *f, bool opaque)
 {
     if (f != nullptr) {
@@ -2431,9 +2462,10 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
     if (ns > 0) {
         SDL_memcpy(mapped + off_stops, f->stops.data, (size_t)ns * sizeof(embi_stop));
     }
+    /* pad carries the frame's origin in its target: the clip test of the fragment shader is in frame px. */
     const embi_frame_params fp = {
         .viewport = {(float)f->w, (float)f->h},
-        .pad = {0.0f, 0.0f},
+        .pad = {(float)f->tx, (float)f->ty},
     };
     SDL_memcpy(mapped + off_frame, &fp, sizeof fp);
     {
@@ -2548,6 +2580,15 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
     }
 
     /* Render pass: one draw per batch, in order. The storage slots match shaders/lib/bind.slang. */
+    /* A frame that covers the whole target has no offset; any other frame draws into a rectangle of it. */
+    const bool whole = f->tx == 0 && f->ty == 0 && f->tex_w == f->w && f->tex_h == f->h;
+    if (clear && !f->region && !whole) {
+        static bool logged_clear;
+        if (!logged_clear) {
+            logged_clear = true;
+            embi_log_warn("render: a full frame in a rectangle of a target is drawn without clearing it");
+        }
+    }
     const float a = (float)((clear_rgba >> 24) & 255u) / 255.0f;
     const SDL_GPUColorTargetInfo color = {
         .texture = target,
@@ -2559,7 +2600,7 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
                 .a = a,
             },
         /* A region frame never clears the target: its clear is the CLEAR prim, inside the damage. */
-        .load_op = (clear && !f->region) ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
+        .load_op = (clear && !f->region && whole) ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
         .store_op = SDL_GPU_STOREOP_STORE,
     };
     SDL_GPURenderPass *pass = embi_gpu_begin_render_pass(cmd, &color, 1, nullptr);
@@ -2568,8 +2609,15 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
         r->last_draws = 0;
         return;
     }
+    if (!whole) {
+        const SDL_GPUViewport vp = {(float)f->tx, (float)f->ty, (float)f->w, (float)f->h, 0.0f, 1.0f};
+        SDL_SetGPUViewport(pass, &vp);
+    }
     if (f->region) {
-        const SDL_Rect sr = {f->damage.x, f->damage.y, f->damage.w, f->damage.h};
+        const SDL_Rect sr = {f->tx + f->damage.x, f->ty + f->damage.y, f->damage.w, f->damage.h};
+        SDL_SetGPUScissor(pass, &sr);
+    } else if (!whole) {
+        const SDL_Rect sr = {f->tx, f->ty, (int)f->w, (int)f->h};
         SDL_SetGPUScissor(pass, &sr);
     }
     const uint32_t nscissor = f->region && f->nrects >= 2u ? f->nrects : 1u; /* the draws of each batch */
@@ -2620,7 +2668,7 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
             SDL_BindGPUFragmentStorageBuffers(pass, 0, fs_bufs, 8);
             for (uint32_t k = 0; k < nscissor; k++) {
                 if (nscissor > 1u) {
-                    const SDL_Rect sr = {f->rects[k].x, f->rects[k].y, f->rects[k].w, f->rects[k].h};
+                    const SDL_Rect sr = {f->tx + f->rects[k].x, f->ty + f->rects[k].y, f->rects[k].w, f->rects[k].h};
                     SDL_SetGPUScissor(pass, &sr);
                 }
                 embi_gpu_draw(pass, 6, b->count, 0, 0);
@@ -2998,7 +3046,8 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
     if (run_bytes > 0) {
         SDL_memcpy(mapped + off_runs, r->runs.data, run_bytes);
     }
-    const embi_frame_params fp = {.viewport = {(float)f->w, (float)f->h}, .pad = {0.0f, 0.0f}};
+    /* pad carries the frame's origin in its target: the clip test of the fragment shader is in frame px. */
+    const embi_frame_params fp = {.viewport = {(float)f->w, (float)f->h}, .pad = {(float)f->tx, (float)f->ty}};
     SDL_memcpy(mapped + off_frame, &fp, sizeof fp);
     {
         const float side = f->text_aa == EMBI_TEXT_AA_LCD_BGR ? -1.0f : 1.0f;
@@ -3087,6 +3136,8 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         }
     }
 
+    /* A frame that covers the whole target has no offset; any other frame draws into a rectangle of it (as embi_frame_end). */
+    const bool whole = f->tx == 0 && f->ty == 0 && f->tex_w == f->w && f->tex_h == f->h;
     const float a = (float)((clear_rgba >> 24) & 255u) / 255.0f;
     const SDL_GPUColorTargetInfo color = {
         .texture = target,
@@ -3094,7 +3145,7 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
                         .g = (float)((clear_rgba >> 8) & 255u) / 255.0f * a,
                         .b = (float)((clear_rgba >> 16) & 255u) / 255.0f * a,
                         .a = a},
-        .load_op = (clear && !f->region) ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
+        .load_op = (clear && !f->region && whole) ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
         .store_op = SDL_GPU_STOREOP_STORE,
     };
     SDL_GPURenderPass *pass = embi_gpu_begin_render_pass(cmd, &color, 1, nullptr);
@@ -3102,8 +3153,15 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         embi_log_error("render: SDL_BeginGPURenderPass failed: %s", SDL_GetError());
         return;
     }
+    if (!whole) {
+        const SDL_GPUViewport vp = {(float)f->tx, (float)f->ty, (float)f->w, (float)f->h, 0.0f, 1.0f};
+        SDL_SetGPUViewport(pass, &vp);
+    }
     if (f->region) {
-        const SDL_Rect sr = {f->damage.x, f->damage.y, f->damage.w, f->damage.h};
+        const SDL_Rect sr = {f->tx + f->damage.x, f->ty + f->damage.y, f->damage.w, f->damage.h};
+        SDL_SetGPUScissor(pass, &sr);
+    } else if (!whole) {
+        const SDL_Rect sr = {f->tx, f->ty, (int)f->w, (int)f->h};
         SDL_SetGPUScissor(pass, &sr);
     }
     const uint32_t nscissor = f->region && f->nrects >= 2u ? f->nrects : 1u; /* the draws of each batch */
@@ -3155,7 +3213,7 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
             SDL_BindGPUFragmentStorageBuffers(pass, 0, fs_bufs, 8);
             for (uint32_t k = 0; k < nscissor; k++) {
                 if (nscissor > 1u) {
-                    const SDL_Rect sr = {f->rects[k].x, f->rects[k].y, f->rects[k].w, f->rects[k].h};
+                    const SDL_Rect sr = {f->tx + f->rects[k].x, f->ty + f->rects[k].y, f->rects[k].w, f->rects[k].h};
                     SDL_SetGPUScissor(pass, &sr);
                 }
                 embi_gpu_draw(pass, 6, b->count, 0, 0);
