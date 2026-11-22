@@ -122,6 +122,9 @@ enum {
 #define EMBI_TF_LCSKIP 0x40u
 /* The box's last layout recorded its children as a host of out-of-flow boxes (embi_lay_oof_host). */
 #define EMBI_TF_OOFHOST 0x80u
+/* tflags of a text box the layout made in the fragment arena (an ellipsis, a hyphen), as a part of the text of its
+ * parent; no box tree holds it (embi_lay_doc.ltb). A text box is never a table box, so it shares FILL's bit. */
+#define EMBI_TF_LTB 0x01u
 
 /* The box record is 72 bytes, and a text box 64 (W3p). The fields of a text run (text, lt, text_len, in
  * TEXT and MARKER boxes) share the bytes of the fields of the other boxes (first, frag, min_c, max_c), which

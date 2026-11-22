@@ -1350,18 +1350,30 @@ static float hyphen_w(ifc_st *x, const embi_style *s)
     return w;
 }
 
-/* The style of the text that holds the byte before pos (the root's when none does). */
-static const embi_style *style_before(const ifc_st *x, uint32_t pos)
+/* The box of the text that holds the byte before pos (the root when none does). */
+static const embi_box *box_before(const ifc_st *x, uint32_t pos)
 {
     uint32_t j = split_of(x, pos);
     while (j > 0) {
         j--;
         const ifc_item *t = &x->it.data[j];
         if (t->kind == IK_TEXT && t->n > 0 && t->p < pos && pos <= t->p + t->n) {
-            return t->box->style;
+            return t->box;
         }
     }
-    return x->rs;
+    return x->root;
+}
+
+/* The style of the text that holds the byte before pos (the root's when none does). */
+static const embi_style *style_before(const ifc_st *x, uint32_t pos)
+{
+    return box_before(x, pos)->style;
+}
+
+/* Box b, made in the fragment arena with the style of owner, is kept where the style refresh of a kept tree finds it. */
+static void ltb_note(ifc_st *x, embi_box *b, const embi_box *owner)
+{
+    embi_vec_push(&x->c->ld->ltb, ((typeof(*x->c->ld->ltb.data)){b, owner}));
 }
 
 static void add_space_breaks(ifc_st *x);
@@ -3910,7 +3922,10 @@ static embi_lay_text *ellipsis_text_of(ifc_st *x, const embi_value *ev, embi_box
         memset(b, 0, sizeof *b);
         b->kind = EMBI_BK_TEXT;
         b->flags = EMBI_BF_INLINE_LEVEL;
+        b->tflags = EMBI_TF_LTB;
         b->style = x->rs;
+        b->parent = x->root; /* the element it paints for (a part of the root's painted with it) */
+        ltb_note(x, b, x->root);
         if (ev != nullptr && ev->kind == EMBI_V_STRING) {
             /* A line feed in the string is a collapsible segment break (CSS Overflow 4 section 3.1, CSS Text 3 section 4.1.2):
              * it becomes a space, or goes when it sits between two wide characters. */
@@ -4036,6 +4051,7 @@ static embi_box *bell_prefix(ifc_st *x, const embi_box *src, uint32_t nb)
 {
     embi_box *b = (embi_box *)embi_lay_alloc(&x->c->ld->fa, sizeof(embi_box), alignof(embi_box));
     *b = *src;
+    ltb_note(x, b, x->root);
     b->text_len = nb;
     b->lt = nullptr; /* the run is the prefix's own */
     b->adv = 0.0f;
@@ -4380,15 +4396,18 @@ static uint8_t justify_mode(const ifc_st *x, uint32_t s, uint32_t e)
     return ideo ? JS_CHARS : JS_NONE;
 }
 
-/* A hyphen unit's box: the synthetic run "-" in style s (made once per line that ends at a soft
+/* A hyphen unit's box: the synthetic run "-" in style s, the style of the box owner (made once per line that ends at a soft
  * hyphen). */
-static embi_lay_text *hyphen_text(ifc_st *x, const embi_style *s, embi_box **out)
+static embi_lay_text *hyphen_text(ifc_st *x, const embi_style *s, const embi_box *owner, embi_box **out)
 {
     embi_box *b = (embi_box *)embi_lay_alloc(&x->c->ld->fa, sizeof(embi_box), alignof(embi_box));
     memset(b, 0, sizeof *b);
     b->kind = EMBI_BK_TEXT;
     b->flags = EMBI_BF_INLINE_LEVEL;
+    b->tflags = EMBI_TF_LTB;
     b->style = s;
+    b->parent = owner != x->root && embi_box_is_text(owner) ? owner->parent : x->root; /* as the text it ends */
+    ltb_note(x, b, owner);
     char *t = embi_lay_alloc(&x->c->ld->fa, 1, 1);
     t[0] = '-';
     b->text = t;
@@ -4697,7 +4716,7 @@ static void lay_line(ifc_st *x, uint32_t s, uint32_t j0, bool first, float *Yp,
         if (ce.hw > 0 && ce.hs != nullptr) {
             /* A line that ends at a soft hyphen shows the hyphen (CSS Text 3 section 5.3). */
             embi_box *hb = nullptr;
-            embi_lay_text *lt = hyphen_text(x, ce.hs, &hb);
+            embi_lay_text *lt = hyphen_text(x, ce.hs, box_before(x, ce.e), &hb);
             if (lt != nullptr) {
                 ifc_unit u;
                 memset(&u, 0, sizeof u);

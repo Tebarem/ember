@@ -2714,6 +2714,18 @@ static bool in_chain(const embi_dl *d, uint32_t from, uint32_t k)
     }
 }
 
+/* Whether context k, which starts where items are inserted into record rec (of context ctx), comes after the record in paint
+ * order, so that it moves with the items after the insertion. Its marker record says so: an empty context painted just before
+ * the record (a sticky inline, whose items its line painted) starts there too and keeps its place. Without the index, the
+ * contexts that hold the record keep their start and the others move. */
+static bool ctx_after_record(const embi_paint_cache *c, const embi_dl *d, uint32_t ctx, uint32_t k, uint32_t rec)
+{
+    if (c->idx_valid && k < c->crec.len && c->crec.data[k] < c->prec.len) {
+        return c->crec.data[k] > rec;
+    }
+    return !in_chain(d, ctx, k);
+}
+
 /* One edit of the items of d (the master or the list handed out): the context table and the layer links follow it. The layer
  * markers are those of c->layer_pos (their positions before the edit). */
 static void op_apply(embi_paint_cache *c, embi_dl *d, uint32_t ctx, const patch_op *op)
@@ -2746,7 +2758,7 @@ static void op_apply(embi_paint_cache *c, embi_dl *d, uint32_t ctx, const patch_
     }
     for (uint32_t k = 0; k < d->ctxs.len; k++) {
         embi_dctx *x = &d->ctxs.data[k];
-        if (x->first >= q && (x->first > q || op->old_n > 0 || !in_chain(d, ctx, k))) {
+        if (x->first >= q && (x->first > q || op->old_n > 0 || ctx_after_record(c, d, ctx, k, op->rec))) {
             x->first = (uint32_t)((int64_t)x->first + delta);
             x->end = (uint32_t)((int64_t)x->end + delta);
         }

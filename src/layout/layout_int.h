@@ -277,6 +277,10 @@ typedef struct embi_lay_doc {
     } *grave_tab;
     uint32_t grave_cap, grave_gen;
     embi_arena fa;   /* fragments */
+    /* The boxes a layout makes in fa (the ellipses of text-overflow and of a line clamp, the hyphens at soft hyphens), each
+     * with the box of the tree whose style it took: no box tree holds them, so the style refresh of a kept tree (incr.c) finds
+     * them here. Emptied when fa is rewound. */
+    EMBI_VEC(struct { struct embi_box *box; const struct embi_box *owner; }) ltb;
     embi_frag *free_frag;  /* recycled fragments (block.c): an intrusive list through `next` */
     embi_frag *free_inl, *free_line, *free_text; /* ... of the smaller tiers (the layout cache recycles them) */
     const embi_fmet *mtab[EMBI_MET_SLOTS]; /* interned metrics records of the fragments (embi_lay_met), emptied per layout */

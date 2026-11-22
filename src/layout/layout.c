@@ -257,6 +257,7 @@ static void doc_reset(embi_lay_doc *ld, bool keep_frags)
         ld->free_text = nullptr;
         ld->free_ext = nullptr;
         memset(ld->mtab, 0, sizeof ld->mtab);
+        embi_vec_clear(&ld->ltb);
     }
     ld->icb = nullptr;
     ld->tgen++;
@@ -285,6 +286,7 @@ static void doc_destroy(embi_lay_doc *ld)
     embi_hashmap_free(&ld->pmap);
     embi_vec_free(&ld->preps);
     embi_vec_free(&ld->tents);
+    embi_vec_free(&ld->ltb);
     embi_vec_free(&ld->pdirty);
     embi_vec_free(&ld->pdirty_colors);
     embi_vec_free(&ld->pstack);

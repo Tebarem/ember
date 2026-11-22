@@ -1431,6 +1431,146 @@ static void diff_group(dctx *c, dscratch *sc, dtab *tp, const uint64_t *hp, cons
     c->out->changed += ua > ub ? ua : ub;
 }
 
+static int cmp_u64(const void *a, const void *b)
+{
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* The size of the multiset intersection of the sorted hashes a (na) and b (nb). */
+static uint32_t common_count(const uint64_t *a, uint32_t na, const uint64_t *b, uint32_t nb)
+{
+    uint32_t i = 0, j = 0, n = 0;
+    while (i < na && j < nb) {
+        if (a[i] == b[j]) {
+            n++;
+            i++;
+            j++;
+        } else if (a[i] < b[j]) {
+            i++;
+        } else {
+            j++;
+        }
+    }
+    return n;
+}
+
+/* Bounds of the pairing by content: the pairs scored, and the items of the run sorted. */
+#define PAIR_CELLS_MAX 4096u
+#define PAIR_ITEMS_MAX (1u << 16)
+
+/* The rp groups of prev from gi and the rc groups of cur from gj paired by position and compared item by item; the ones over
+ * are damaged whole. */
+static void gap_by_position(dctx *c, dscratch *sc, const dgroups *gp, dtab *tp, const uint64_t *hp, uint32_t gi, uint32_t rp,
+                            const dgroups *gc, dtab *tc, const uint64_t *hc, uint32_t gj, uint32_t rc)
+{
+    const uint32_t both = rp < rc ? rp : rc;
+    for (uint32_t k = 0; k < rp || k < rc; k++) {
+        const uint32_t *s, *t;
+        uint32_t n, m;
+        if (k < both) {
+            dgroup_seg(gp, gi + k, &s, &n);
+            dgroup_seg(gc, gj + k, &t, &m);
+            diff_group(c, sc, tp, hp, s, n, tc, hc, t, m);
+        } else if (k < rp) {
+            dgroup_seg(gp, gi + k, &s, &n);
+            c->out->changed += n;
+            add_group_all(c, tp, s, n);
+        } else {
+            dgroup_seg(gc, gj + k, &s, &n);
+            c->out->changed += n;
+            add_group_all(c, tc, s, n);
+        }
+    }
+}
+
+/* Exact damage: the rp groups of prev from gi and the rc groups of cur from gj (the contexts that differ between two anchors)
+ * are paired in order by the items they share, the most in all (a weighted common subsequence), and the pairs compared item by
+ * item; the groups between two pairs are paired by position. Pairing them all by position damages what did not change when a
+ * context came or went between them: the context after it is compared with the one before. False when the run is too large (the
+ * caller pairs them by position). */
+static bool pair_by_content(dctx *c, dscratch *sc, const dgroups *gp, dtab *tp, const uint64_t *hp, uint32_t gi,
+                            uint32_t rp, const dgroups *gc, dtab *tc, const uint64_t *hc, uint32_t gj, uint32_t rc)
+{
+    const uint32_t ia = gp->start.data[gi], ib = gc->start.data[gj];
+    const uint32_t na = gp->start.data[gi + rp] - ia, nb = gc->start.data[gj + rc] - ib;
+    if ((uint64_t)rp * rc > PAIR_CELLS_MAX || (uint64_t)na + nb > PAIR_ITEMS_MAX) {
+        return false;
+    }
+    const size_t w = (size_t)rc + 1u;
+    const size_t bytes = (size_t)(na + nb) * sizeof(uint64_t) + ((size_t)rp * rc + (size_t)(rp + 1) * w) * sizeof(uint32_t);
+    unsigned char *mem = embi_calloc(bytes, 1);
+    if (mem == nullptr) {
+        return false;
+    }
+    uint64_t *sa = (uint64_t *)mem, *sb = sa + na;
+    uint32_t *score = (uint32_t *)(sb + nb), *best = score + (size_t)rp * rc;
+    for (uint32_t k = 0; k < na; k++) {
+        sa[k] = hp[gp->order.data[ia + k]];
+    }
+    for (uint32_t k = 0; k < nb; k++) {
+        sb[k] = hc[gc->order.data[ib + k]];
+    }
+    for (uint32_t i = 0; i < rp; i++) {
+        qsort(sa + gp->start.data[gi + i] - ia, gp->start.data[gi + i + 1] - gp->start.data[gi + i], sizeof *sa, cmp_u64);
+    }
+    for (uint32_t j = 0; j < rc; j++) {
+        qsort(sb + gc->start.data[gj + j] - ib, gc->start.data[gj + j + 1] - gc->start.data[gj + j], sizeof *sb, cmp_u64);
+    }
+    for (uint32_t i = 0; i < rp; i++) {
+        const uint64_t *x = sa + gp->start.data[gi + i] - ia;
+        const uint32_t nx = gp->start.data[gi + i + 1] - gp->start.data[gi + i];
+        for (uint32_t j = 0; j < rc; j++) {
+            const uint64_t *y = sb + gc->start.data[gj + j] - ib;
+            score[(size_t)i * rc + j] = common_count(x, nx, y, gc->start.data[gj + j + 1] - gc->start.data[gj + j]);
+        }
+    }
+    /* best[i][j]: the most items shared by pairs of the groups from i and from j */
+    for (uint32_t i = rp + 1; i-- > 0;) {
+        for (uint32_t j = rc + 1; j-- > 0;) {
+            uint32_t v = 0;
+            if (i < rp && j < rc) {
+                const uint32_t s = score[(size_t)i * rc + j];
+                const uint32_t p = s > 0 ? s + best[(size_t)(i + 1) * w + j + 1] : 0;
+                const uint32_t x = best[(size_t)(i + 1) * w + j], y = best[(size_t)i * w + j + 1];
+                v = p > x ? p : x;
+                v = v > y ? v : y;
+            }
+            best[(size_t)i * w + j] = v;
+        }
+    }
+    /* the groups left between two pairs are paired by position, as without the pairing (diff_group finds what stayed the same
+     * in them, a moved box's overlap with its old place for one); only the ones over are damaged whole */
+    uint32_t i = 0, j = 0, pi = 0, pj = 0;
+    for (;;) {
+        bool pair = false;
+        if (i < rp && j < rc) {
+            const uint32_t sij = score[(size_t)i * rc + j];
+            pair = sij > 0 && best[(size_t)i * w + j] == sij + best[(size_t)(i + 1) * w + j + 1];
+        }
+        const bool end = i >= rp && j >= rc;
+        if (pair || end) {
+            gap_by_position(c, sc, gp, tp, hp, gi + pi, i - pi, gc, tc, hc, gj + pj, j - pj);
+            if (end) {
+                break;
+            }
+            const uint32_t *s, *t;
+            uint32_t n, m;
+            dgroup_seg(gp, gi + i, &s, &n);
+            dgroup_seg(gc, gj + j, &t, &m);
+            diff_group(c, sc, tp, hp, s, n, tc, hc, t, m);
+            pi = ++i;
+            pj = ++j;
+        } else if (j >= rc || (i < rp && best[(size_t)(i + 1) * w + j] >= best[(size_t)i * w + j + 1])) {
+            i++;
+        } else {
+            j++;
+        }
+    }
+    embi_free(mem, bytes);
+    return true;
+}
+
 static void list_hashes(dtab *t, u64vec *h)
 {
     u64_fill(h, t->d->items.len);
@@ -1903,6 +2043,9 @@ static void damage_compute(embi_damage *out, const embi_dl *prev, const embi_dl 
                 j++;
             }
             uint32_t rp = i - i0, rc = j - j0;
+            if (exact && rp > 0 && rc > 0 && pair_by_content(&c, &sc, &gp, tp, hp.data, i0, rp, &gc, tc, hc.data, j0, rc)) {
+                rp = rc = 0; /* all compared */
+            }
             uint32_t both = rp < rc ? rp : rc;
             for (uint32_t k = 0; k < both; k++) {
                 const uint32_t *sa, *sb;

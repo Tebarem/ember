@@ -1072,9 +1072,26 @@ static void self_paint(embi_pst *p, const embi_frag *k, const float bb[4], uint3
     rec_push(p, k, EMBI_PR_SELF, first, xf, clip, raw, 0.0f, 0.0f, 0.0f, flags);
 }
 
+/* Whether the fragments of element el below f hold a text box the layout made (an ellipsis, a hyphen): its decoration joins
+ * the line of the text before it (text_paint.c deco_overlap_prev), which a repeat of one call alone does not do. */
+static bool has_layout_text(const embi_frag *f, const embi_element *el)
+{
+    for (const embi_frag *c = embi_frag_first(f); c != nullptr; c = c->next) {
+        if (c->kind == EMBI_FK_TEXT) {
+            if (c->box != nullptr && (c->box->tflags & EMBI_TF_LTB) != 0) {
+                return true;
+            }
+        } else if ((c->kind != EMBI_FK_BOX || c->box == nullptr || c->box->el == nullptr || c->box->el == el) &&
+                   has_layout_text(c, el)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Whether the text decoration of the box of k reaches anything but the text of the element itself: it propagates to the text of
  * the descendant elements (and of its generated content), which a repaint of the element alone does not repeat. An element
- * whose only content is its own text is repainted alone. */
+ * whose only content is its own text is repainted alone, unless the layout added to it (has_layout_text). */
 static bool deco_spreads(const embi_pst *p, const embi_frag *k)
 {
     if (!embi_pb_has_deco(k->box->style)) {
@@ -1088,6 +1105,9 @@ static bool deco_spreads(const embi_pst *p, const embi_frag *k)
         if (c->type == EMBI_NODE_ELEMENT) {
             return true;
         }
+    }
+    if (has_layout_text(k, el)) {
+        return true;
     }
     if (p->se != nullptr) {
         embi_element *m = (embi_element *)(uintptr_t)el;
