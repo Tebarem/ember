@@ -235,8 +235,9 @@ struct embi_js_tracer {
     /* A check tracer marks nothing: it only notes whether a traced cell holds a young one (gc.c holds_young). */
     bool check;
     bool found;
-    /* A minor collection in which every cell that survived an earlier collection still carries its mark (sticky), so a
-     * root tracer may skip roots that are old: marking them again would change nothing. False in a major collection, and
+    /* A minor collection in which every old cell (promoted by an earlier collection) still carries its mark (sticky), so a
+     * root tracer may skip roots that are old: marking them again would change nothing. A cell that survived one minor
+     * only is aged, not old, and carries no mark (gc.c age_survivors). False in a major collection, and
      * in the first collection after the marks were cleared (generational mode switched on). */
     bool minor;
     /* Only the atoms interned since the last collection are marked: the others are marked already (a minor collection,

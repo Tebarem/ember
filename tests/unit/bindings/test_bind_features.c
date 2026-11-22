@@ -1278,6 +1278,31 @@ EMB_TEST(bind_node_and_view_records_live_in_their_cells)
     env_done(&e);
 }
 
+/* Generational mode switched off and on again: the first collection after it reaches every wrapper and ages the survivors
+ * without promoting them, so the records of the wrappers that were old before are young again, and the next minor
+ * collections keep the connected ones with their expandos. */
+EMB_TEST(bind_connected_wrappers_survive_minors_after_generational_is_switched_again)
+{
+    env e;
+    env_init(&e, false);
+    embi_js_gc_set_generational(e.rt, true);
+    embi_js_gc_set_incremental(e.rt, 0, 1.0);
+    EMB_CHECK(js_true(&e, "for (var i = 0; i < 20; i++) { var o = document.body.appendChild(document.createElement('p')); o.x = i; }"
+                          " o = null; true"));
+    embi_js_gc(e.rt);
+    embi_js_gc(e.rt);
+    EMB_CHECK(e.c->young_from > 0u);
+    embi_js_gc_set_generational(e.rt, false);
+    embi_js_gc_set_generational(e.rt, true);
+    scrub_stack();
+    for (int i = 0; i < 3; i++) {
+        one_minor(&e);
+    }
+    EMB_CHECK(js_true(&e, "var ps = document.body.children, ok = ps.length === 20;"
+                          " for (var i = 0; i < ps.length; i++) ok = ok && ps[i].x === i; ok"));
+    env_done(&e);
+}
+
 /* A detached tree all of whose wrappers are young (made since the last collection), held by one of them: a minor
  * collection keeps the others and their expandos, also when older wrappers exist elsewhere. */
 EMB_TEST(bind_young_tree_held_by_a_young_wrapper_survives_a_minor)

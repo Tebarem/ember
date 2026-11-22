@@ -259,6 +259,10 @@ struct embi_bind_ctx {
     /* wrapped[young_from..nwrapped) are the records listed since the last collection; the ones before it survived a
      * collection, so in a generational heap their wrappers are old (bind.c bind_root). */
     uint32_t young_from;
+    /* The last collection's root pass listed every record (not a minor one's young pass): its survivors are partitioned
+     * again from the first record (bind.c young_partition), since those before young_from need not be old any more (a
+     * collection that follows a switch to generational mode ages the survivors it reaches without promoting them). */
+    bool roots_listed_all;
     /* The wrappers of detached nodes with the root of their tree, listed by each collection's root pass and kept
      * between collections for reuse (bind.c tree_mark); group_sorts counts the groupings by root, one per collection that
      * has them. */

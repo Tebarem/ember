@@ -804,7 +804,7 @@ static bool tree_mark(embi_js_tracer *t, void *data)
  * dead ones'), which the young root pass of a minor collection lists (root_young_wrapped). */
 static void young_partition(embi_bind_ctx *c)
 {
-    uint32_t lo = c->young_from;
+    uint32_t lo = c->roots_listed_all ? 0 : c->young_from;
     for (uint32_t i = lo; i < c->nwrapped; i++) {
         embi_bind_obj *bo = c->wrapped[i];
         if (!obj_marked(bo) || !embi_js_gc_promotes(c->rt, &bo->obj->hdr)) {
@@ -1075,8 +1075,10 @@ static void bind_root(embi_js_tracer *t, void *user)
     c->groups_sorted = false;
     if (embi_js_tracer_minor(t) && c->young_from <= c->nwrapped) {
         c->young_passes++;
+        c->roots_listed_all = false;
         root_young_wrapped(t, c);
     } else {
+        c->roots_listed_all = true;
         root_wrapped(t, c, 0, c->nwrapped);
     }
     if (c->nwrapped || c->nxdocs) {
