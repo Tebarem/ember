@@ -391,6 +391,9 @@ void embi_chardata_adopt(embi_chardata *cd, embi_dstr fresh);
 uint16_t embi_compare_position(const embi_node *a, const embi_node *b);
 /* Inclusive descendant test. */
 bool embi_contains(const embi_node *a, const embi_node *b);
+/* Whether node is a host-including inclusive ancestor of p: an inclusive ancestor, or one of the
+ * template element whose contents hold p (and so on up). Insertion checks use it. */
+bool embi_is_host_including_ancestor(const embi_node *node, const embi_node *p);
 bool embi_is_equal_node(const embi_node *a, const embi_node *b);
 embi_node *embi_get_root(embi_node *node);
 /* Next node in tree order under root (pre-order), or nullptr after the last descendant. */

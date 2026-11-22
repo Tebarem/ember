@@ -85,7 +85,7 @@ void embi_tree_append_raw(embi_node *parent, embi_node *child)
 /* A host-including inclusive ancestor test (DOM Standard). The template contents fragment of a
  * template counts the template as its host, so walking from p goes up to the root and, at a
  * template contents fragment, continues from its host. The walk ends at a root that has no host. */
-static bool is_host_including_ancestor(const embi_node *node, const embi_node *p)
+bool embi_is_host_including_ancestor(const embi_node *node, const embi_node *p)
 {
     const embi_node *x = p;
     while (x) {
@@ -141,7 +141,7 @@ static embi_dom_err ensure_validity(const embi_node *parent, const embi_node *no
         parent->type != EMBI_NODE_ELEMENT) {
         return EMBI_DOM_ERR_HIERARCHY;
     }
-    if (is_host_including_ancestor(node, parent)) {
+    if (embi_is_host_including_ancestor(node, parent)) {
         return EMBI_DOM_ERR_HIERARCHY;
     }
     if (child && child->parent != parent) {
@@ -218,7 +218,7 @@ static embi_dom_err replace_all_validity(const embi_node *parent, const embi_nod
     if (parent->type != EMBI_NODE_DOCUMENT) {
         return ensure_validity(parent, node, nullptr, false);
     }
-    if (is_host_including_ancestor(node, parent)) {
+    if (embi_is_host_including_ancestor(node, parent)) {
         return EMBI_DOM_ERR_HIERARCHY;
     }
     switch (node->type) {
