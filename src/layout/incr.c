@@ -433,7 +433,7 @@ bool embi_lay_incr_reuse(embi_lctx *c, embi_box *k, const embi_cs *cs, embi_lres
     if (n != 0) {
         /* with floats about, the box's position in the formatting context matters */
         if (!same_f(q->bfc_x, cs->bfc_x) || !same_f(q->bfc_y, cs->bfc_y) ||
-            memcmp(p.rects, cs->excl->rects.data, (size_t)n * sizeof *p.rects) != 0) {
+            !embi_excl_rects_same(p.rects, cs->excl->rects.data, n)) {
             return false;
         }
     }

@@ -10,6 +10,7 @@
 #include "layout_int.h"
 
 #include <math.h>
+#include <string.h>
 
 void embi_excl_init(embi_excl *e)
 {
@@ -28,6 +29,22 @@ void embi_excl_add(embi_excl *e, float x0, float y0, float x1, float y1, bool le
     float prev = e->rects.len > 0 ? e->rects.data[e->rects.len - 1].ymax : -INFINITY;
     embi_excl_rect q = {x0, y0, x1, y1, y1 > prev ? y1 : prev, left};
     embi_vec_push(&e->rects, q);
+}
+
+static bool same_bits(float a, float b)
+{
+    return memcmp(&a, &b, sizeof a) == 0;
+}
+
+bool embi_excl_rects_same(const embi_excl_rect *a, const embi_excl_rect *b, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        if (!same_bits(a[i].x0, b[i].x0) || !same_bits(a[i].y0, b[i].y0) || !same_bits(a[i].x1, b[i].x1) ||
+            !same_bits(a[i].y1, b[i].y1) || !same_bits(a[i].ymax, b[i].ymax) || a[i].left != b[i].left) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool spans(const embi_excl_rect *q, float y, float h)

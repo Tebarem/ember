@@ -1284,8 +1284,7 @@ static bool key_same(const embi_lay_doc *ld, const embi_lc_ent *e, const embi_lc
         !same_bits(a->mr_ovr, b->mr_ovr) || !same_bits(a->bfc_x, b->bfc_x) || !same_bits(a->bfc_y, b->bfc_y)) {
         return false;
     }
-    return k->nrects == 0 ||
-           memcmp(&ld->lcr.data[e->roff], cs->excl->rects.data, (size_t)k->nrects * sizeof(embi_excl_rect)) == 0;
+    return k->nrects == 0 || embi_excl_rects_same(&ld->lcr.data[e->roff], cs->excl->rects.data, k->nrects);
 }
 
 static bool cacheable(const embi_lctx *c, const embi_box *b, const embi_cs *cs)

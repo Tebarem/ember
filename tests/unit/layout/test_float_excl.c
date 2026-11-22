@@ -6,6 +6,7 @@
 #include "layout_harness.h"
 
 #include <math.h>
+#include <string.h>
 
 static bool near(double a, double b)
 {
@@ -173,6 +174,49 @@ EMB_TEST(excl_band_and_next_y_equal_a_full_scan_for_floats_in_any_order)
         }
     }
     embi_excl_free(&e);
+}
+
+/* Two lists of the same floats compare equal whatever the padding bytes of their rectangles hold. The layout cache and the
+ * partial relayout compare the exclusion space of a box with the one of its earlier layout (lcache.c key_same, incr.c);
+ * compared as bytes, the padding a rectangle's initializer leaves made equal spaces differ by what was on the stack, so the
+ * cache missed layouts it held, a different number in each process. */
+EMB_TEST(excl_rects_compare_by_value_not_by_padding)
+{
+    static_assert(sizeof(embi_excl_rect) > 5 * sizeof(float) + sizeof(bool), "the rectangle has padding");
+    embi_excl_rect a[3], b[3];
+    memset(a, 0x00, sizeof a);
+    memset(b, 0xA5, sizeof b);
+    const float v[3][4] = {{0, 0, 40, 20}, {160, 0, 200, 35}, {0, 20, 25, 50}};
+    float ymax = -INFINITY;
+    for (int i = 0; i < 3; i++) {
+        ymax = v[i][3] > ymax ? v[i][3] : ymax;
+        a[i].x0 = b[i].x0 = v[i][0];
+        a[i].y0 = b[i].y0 = v[i][1];
+        a[i].x1 = b[i].x1 = v[i][2];
+        a[i].y1 = b[i].y1 = v[i][3];
+        a[i].ymax = b[i].ymax = ymax;
+        a[i].left = b[i].left = i != 1;
+    }
+    EMB_CHECK(memcmp(a, b, sizeof a) != 0);
+    EMB_CHECK(embi_excl_rects_same(a, b, 3));
+    /* the lists embi_excl_add makes compare equal to them */
+    embi_excl e;
+    embi_excl_init(&e);
+    for (int i = 0; i < 3; i++) {
+        embi_excl_add(&e, v[i][0], v[i][1], v[i][2], v[i][3], i != 1);
+    }
+    EMB_CHECK(embi_excl_rects_same(e.rects.data, a, 3) && embi_excl_rects_same(b, e.rects.data, 3));
+    embi_excl_free(&e);
+    /* any value that differs makes them differ, a side or a zero's sign included */
+    b[2].left = false;
+    EMB_CHECK(!embi_excl_rects_same(a, b, 3));
+    EMB_CHECK(embi_excl_rects_same(a, b, 2));
+    b[2].left = true;
+    b[0].x0 = -0.0f;
+    EMB_CHECK(!embi_excl_rects_same(a, b, 3));
+    b[0].x0 = 0.0f;
+    b[1].ymax = 36.0f;
+    EMB_CHECK(!embi_excl_rects_same(a, b, 3));
 }
 
 EMB_TEST_MAIN()
