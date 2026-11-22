@@ -193,6 +193,12 @@ static EMB_TEST_NOIPA void random_body(uint32_t seed, int mode, uint32_t n, size
     install_type(rt);
     embi_js_gc_set_generational(rt, true);
     embi_js_gc_set_incremental(rt, step, 1.0);
+    if (mode == RUN_DEFAULT) {
+        /* Aging keeps most of the model's short-lived cells from being made old, and so from starting majors: without
+         * it every minor promotes, and the old growth starts the incremental collections under test. The tiny budgets
+         * and the stress hook start them with aging on. */
+        embi_js_gc_set_aging(rt, false);
+    }
     if (mode == RUN_TINY_BUDGETS) {
         embi_js_set_gc_params(rt, n * step, 1.25);
     } else if (mode == RUN_STRESS) {
@@ -275,6 +281,7 @@ static EMB_TEST_NOIPA size_t survivors(uint32_t seed, size_t step)
     install_type(rt);
     embi_js_gc_set_generational(rt, true);
     embi_js_gc_set_incremental(rt, step, 1.0);
+    embi_js_gc_set_aging(rt, false); /* every minor promotes: the old growth starts the majors (see random_body) */
     static model m;
     model_init(&m, rt, seed);
     for (uint32_t it = 0; it < 40000u; it++) {
@@ -659,6 +666,7 @@ static EMB_TEST_NOIPA void inc_atoms_body(void)
     install_type(rt);
     embi_js_gc_set_generational(rt, true);
     embi_js_gc_set_incremental(rt, 2048u, 1.0);
+    embi_js_gc_set_aging(rt, false); /* every minor promotes: the old growth starts the majors (see random_body) */
     static model m;
     model_init(&m, rt, 33u);
     enum { N = 400 };

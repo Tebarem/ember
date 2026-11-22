@@ -158,7 +158,9 @@ EMB_TEST(domparser_script_made_documents_are_collected)
     doc_loop(e, 3000);
     embi_js_gc(e.rt);
     embi_js_gc(e.rt);
-    EMB_CHECK(embi_mem_live() < base + 512u * 1024u);
+    /* A major collection leaves no large grouping tables on the context and no spare chunk while the chunks in use have
+     * room: what 3000 dead documents leave behind is under 150 KB. */
+    EMB_CHECK(embi_mem_live() < base + 150u * 1024u);
     EMB_CHECK(e.c->nxdocs < 100);
     env_free(e);
 }

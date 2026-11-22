@@ -24,6 +24,13 @@
  * it queues only the pages given free cells since the previous collection began. Old unmarked
  * cells on those pages survive, and the next major collection frees them. EMBI_JS_WB records an
  * old cell that stores a young one in the remembered set.
+ *
+ * Aging (on by default with generational mode): a minor collection does not make the young cells
+ * it reaches old at once. A cell reached for the first time stays young, with its aged bit set (a
+ * bitmap of the chunk, beside the pages); a minor collection that reaches an aged cell makes it
+ * old. So a cell that lives across one minor collection and dies soon after (a list rebuilt on
+ * every frame, whose rows are in the document when the collection runs) is freed by the next
+ * minor collection instead of waiting for a major one. See age_survivors.
  */
 #include "js/heap.h"
 #include "js/ic.h"
@@ -57,7 +64,40 @@ struct embi_js_chunk {
     uint8_t page_unswept[EMBI_JS_CHUNK_PAGES]; /* set while the page waits in a sweep queue */
     uint32_t pooled;                         /* pages of this chunk in the page pool */
     bool releasing;                          /* set while release_empty_chunks drops it */
+    /* The aged bit of each 16-byte granule (a cell's first one): AGED_WORDS words per page, npages pages. */
+    uint64_t aged[];
 };
+
+#define AGED_WORDS (EMBI_JS_PAGE_BYTES / 16u / 64u)
+
+static size_t chunk_struct_bytes(uint32_t npages)
+{
+    return sizeof(embi_js_chunk) + (size_t)npages * AGED_WORDS * sizeof(uint64_t);
+}
+
+/* The word and bit of the aged bit of the cell at a, in chunk ch. */
+static uint64_t *aged_word(embi_js_chunk *ch, uintptr_t a, uint64_t *bit)
+{
+    size_t g = (a - (uintptr_t)ch->base) >> 4;
+    *bit = (uint64_t)1 << (g & 63u);
+    return &ch->aged[g >> 6];
+}
+
+static bool aged_test(const embi_js_chunk *ch, uintptr_t a)
+{
+    size_t g = (a - (uintptr_t)ch->base) >> 4;
+    return (ch->aged[g >> 6] >> (g & 63u)) & 1u;
+}
+
+/* True when page p of ch holds an aged cell. */
+static bool page_has_aged(const embi_js_chunk *ch, uint32_t p)
+{
+    uint64_t any = 0;
+    for (uint32_t i = 0; i < AGED_WORDS; i++) {
+        any |= ch->aged[(size_t)p * AGED_WORDS + i];
+    }
+    return any != 0;
+}
 
 static size_t chunk_bytes(const embi_js_chunk *c)
 {
@@ -98,6 +138,7 @@ void embi_js_heap_init(embi_js_heap *h)
     h->next_chunk_pages = EMBI_JS_CHUNK_FIRST_PAGES;
     h->inc_step = EMBI_JS_GC_INC_STEP;
     h->inc_ratio = EMBI_JS_GC_INC_RATIO;
+    h->aging = true;
     embi_hashmap_init(&h->large);
 }
 
@@ -160,6 +201,9 @@ static embi_js_page_ref pool_pop(embi_js_heap *h)
 {
     embi_js_page_ref r = embi_vec_pop(&h->free_pages);
     r.chunk->pooled--;
+    if (h->free_pages.len < h->pool_low) {
+        h->pool_low = h->free_pages.len;
+    }
     return r;
 }
 
@@ -174,8 +218,8 @@ static void new_chunk(embi_js_heap *h)
     size_t raw_size = ((size_t)np << EMBI_JS_PAGE_SHIFT) + EMBI_JS_PAGE_BYTES;
     uint8_t *raw = embi_alloc(raw_size);
     uintptr_t aligned = ((uintptr_t)raw + EMBI_JS_PAGE_BYTES - 1u) & ~((uintptr_t)EMBI_JS_PAGE_BYTES - 1u);
-    embi_js_chunk *c = embi_alloc(sizeof *c);
-    memset(c, 0, sizeof *c);
+    embi_js_chunk *c = embi_alloc(chunk_struct_bytes(np));
+    memset(c, 0, chunk_struct_bytes(np));
     c->base = (uint8_t *)aligned;
     c->raw = raw;
     c->raw_size = raw_size;
@@ -187,20 +231,31 @@ static void new_chunk(embi_js_heap *h)
     }
 }
 
-/* Drops every chunk whose pages are all in the pool, except one spare. Runs only when the sweep is
- * finished, so no queue or young list still names a page of a dropped chunk. */
+/* Drops every chunk whose pages are all in the pool, except one spare. After a major collection the spare goes too when
+ * the pool never held fewer pages than the spare has since the major collection before: the allocations of that cycle,
+ * garbage included, fitted in the other chunks. Otherwise it stays, so a heap whose cycles need it does not free and
+ * remake a chunk each time. Runs only when the sweep is finished, so no queue or young list still names a page of a
+ * dropped chunk. */
 static void release_empty_chunks(embi_js_heap *h)
 {
+    bool major = h->release_major;
+    h->release_major = false;
     uint32_t full = 0;
+    uint32_t spare_pages = 0;
     for (uint32_t ci = 0; ci < h->chunks.len; ci++) {
-        if (h->chunks.data[ci]->pooled == h->chunks.data[ci]->npages) {
+        const embi_js_chunk *c = h->chunks.data[ci];
+        if (c->pooled == c->npages) {
+            spare_pages = full == 0 ? c->npages : spare_pages;
             full++;
         }
     }
-    if (full <= 1u) {
+    uint32_t spare = major && full != 0 && h->pool_low >= spare_pages ? 0u : 1u;
+    if (full <= spare) {
+        if (major) {
+            h->pool_low = h->free_pages.len;
+        }
         return;
     }
-    uint32_t spare = 1u;
     for (uint32_t ci = 0; ci < h->chunks.len; ci++) {
         embi_js_chunk *c = h->chunks.data[ci];
         if (c->pooled == c->npages) {
@@ -235,10 +290,13 @@ static void release_empty_chunks(embi_js_heap *h)
             continue;
         }
         embi_free(c->raw, c->raw_size);
-        embi_free(c, sizeof *c);
+        embi_free(c, chunk_struct_bytes(c->npages));
         h->released_chunks++;
     }
     h->chunks.len = w;
+    if (major) {
+        h->pool_low = h->free_pages.len;
+    }
 }
 
 void embi_js_heap_destroy(embi_js_heap *h)
@@ -287,7 +345,7 @@ void embi_js_heap_destroy(embi_js_heap *h)
     for (uint32_t ci = 0; ci < h->chunks.len; ci++) {
         embi_js_chunk *c = h->chunks.data[ci];
         embi_free(c->raw, c->raw_size);
-        embi_free(c, sizeof *c);
+        embi_free(c, chunk_struct_bytes(c->npages));
     }
     it = embi_hashmap_iter_begin(&h->large);
     while (embi_hashmap_iter_next(&it, &addr, &size)) {
@@ -300,6 +358,7 @@ void embi_js_heap_destroy(embi_js_heap *h)
     }
     embi_vec_free(&h->young);
     embi_vec_free(&h->remembered);
+    embi_vec_free(&h->aged);
     embi_hashmap_free(&h->large);
     memset(h->free_lists, 0, sizeof h->free_lists);
     h->live_bytes = 0;
@@ -487,7 +546,7 @@ size_t embi_js_gc_count_unmarked(const embi_js_heap *h)
             size_t sz = g_class_size[cls];
             for (size_t off = 0; off + sz <= EMBI_JS_PAGE_BYTES; off += sz) {
                 const embi_js_cell *cell = (const embi_js_cell *)(c->base + (size_t)p * EMBI_JS_PAGE_BYTES + off);
-                if (cell->type != EMBI_JS_CELL_FREE && cell->mark == 0) {
+                if (cell->type != EMBI_JS_CELL_FREE && cell->mark == 0 && !aged_test(c, (uintptr_t)cell)) {
                     n++;
                 }
             }
@@ -496,9 +555,26 @@ size_t embi_js_gc_count_unmarked(const embi_js_heap *h)
     return n;
 }
 
+/* The allocation budget before the next collection. With aging, a minor collection keeps the young survivors young for
+ * one more minor instead of promoting them, so the young generation can be larger at no cost in old growth: its budget
+ * is EMBI_JS_GC_YOUNG_ROOM / (factor - 1) of the plain one (fewer minors for the same garbage). The floor, and a cap
+ * set below the curve (embi_js_set_gc_params), are kept. */
+static size_t next_budget(const embi_js_heap *h)
+{
+    size_t b = gc_budget(h, h->live_after_gc, h->generational);
+    double curve = factor_for(h->live_after_gc);
+    if (h->generational && h->aging && b > h->min_trigger && h->trigger_factor >= curve) {
+        double room = curve - 1.0;
+        if (room > 0.0 && EMBI_JS_GC_YOUNG_ROOM > room) {
+            b = (size_t)((double)b * (EMBI_JS_GC_YOUNG_ROOM / room));
+        }
+    }
+    return b;
+}
+
 void embi_js_gc_retune(embi_js_heap *h)
 {
-    h->threshold = gc_budget(h, h->live_after_gc, h->generational);
+    h->threshold = next_budget(h);
     h->major_limit = gc_budget(h, h->major_live, false);
 }
 
@@ -621,7 +697,8 @@ static void verify_visit(embi_js_tracer *t, embi_js_cell *c);
  * reaches them through the heap, but a stale word on the stack can name one, and so can a list that their finalizers
  * prune (the bindings' list of wrappers); marking one would bring back a cell whose children may be freed already.
  * Survivors keep their mark on those pages (sticky), so an unmarked cell there is dead: cells allocated since are on
- * swept pages only. Large cells are swept eagerly, so they never qualify. The caller saw the mark clear. */
+ * swept pages only. Large cells are swept eagerly, so they never qualify. An aged cell is young and alive (its page
+ * waits for the sweep that keeps it): it is marked as any young cell. The caller saw the mark clear. */
 static bool dead_unswept(embi_js_tracer *t, const embi_js_cell *c)
 {
     uintptr_t a = (uintptr_t)c;
@@ -630,7 +707,8 @@ static bool dead_unswept(embi_js_tracer *t, const embi_js_cell *c)
         ch = chunk_for(t->heap, a);
         t->chunk_hint = ch;
     }
-    return ch != nullptr && ch->page_unswept[(a - (uintptr_t)ch->base) >> EMBI_JS_PAGE_SHIFT] != 0;
+    return ch != nullptr && ch->page_unswept[(a - (uintptr_t)ch->base) >> EMBI_JS_PAGE_SHIFT] != 0 &&
+           !aged_test(ch, a);
 }
 
 static void mark_cell(embi_js_tracer *t, embi_js_cell *c)
@@ -641,6 +719,10 @@ static void mark_cell(embi_js_tracer *t, embi_js_cell *c)
         return;
     }
 #endif
+    if (t->check) {
+        t->found = t->found || c->mark == 0;
+        return;
+    }
     if (c->mark) {
         return;
     }
@@ -650,6 +732,9 @@ static void mark_cell(embi_js_tracer *t, embi_js_cell *c)
     c->mark = 1;
     t->marked_bytes += cell_bytes(t, c);
     embi_vec_push(&t->gray, c);
+    if (t->age) {
+        embi_vec_push(&t->surv, c);
+    }
 }
 
 void embi_js_mark_cell(embi_js_tracer *t, embi_js_cell *c)
@@ -759,6 +844,10 @@ static void mark_roots(embi_js_runtime *rt, embi_js_tracer *t)
 void embi_js_trace_ephemeron(embi_js_tracer *t, void *data, embi_js_ephemeron_mark_fn mark,
                              embi_js_ephemeron_clear_fn clear)
 {
+    if (t->check) {
+        t->found = true; /* a weak table's values are not traced here: count them as young */
+        return;
+    }
     embi_js_ephemeron e = {data, mark, clear};
     embi_vec_push(&t->ephemerons, e);
 }
@@ -924,11 +1013,12 @@ static void sweep_page(embi_js_heap *h, embi_js_chunk *c, uint32_t p, uint8_t cl
     size_t freed = 0;
     embi_js_free_cell *head = nullptr;
     embi_js_free_cell *tail = nullptr;
+    const bool any_aged = page_has_aged(c, p);
 
     for (uint32_t i = n; i-- > 0;) {
         embi_js_cell *cell = (embi_js_cell *)(page + (size_t)i * sz);
         if (cell->type != EMBI_JS_CELL_FREE) {
-            if (cell->mark) {
+            if (cell->mark || (any_aged && aged_test(c, (uintptr_t)cell))) {
                 if (!h->generational) {
                     cell->mark = 0;
                 }
@@ -957,6 +1047,11 @@ static void sweep_page(embi_js_heap *h, embi_js_chunk *c, uint32_t p, uint8_t cl
         return;
     }
     if (!head) {
+        /* No free cell, but an aged cell must be swept again by the next minor collection, which frees it if it
+         * died. */
+        if (any_aged) {
+            page_set_young(h, c, p);
+        }
         return;
     }
     tail->next = h->free_lists[cls];
@@ -1094,15 +1189,144 @@ static EMBI_NOINLINE void collect_entry(embi_js_runtime *rt, int kind)
     collect(rt, kind, lo);
 }
 
+/* The chunk of a cell, through the tracer's hint; nullptr for a large cell. */
+static embi_js_chunk *chunk_of(embi_js_tracer *t, const embi_js_cell *c)
+{
+    uintptr_t a = (uintptr_t)c;
+    embi_js_chunk *ch = t->chunk_hint;
+    if (ch == nullptr || a - (uintptr_t)ch->base >= chunk_bytes(ch)) {
+        ch = chunk_for(t->heap, a);
+        t->chunk_hint = ch;
+    }
+    return ch;
+}
+
+/* True when old cell o holds a young cell, or a weak table (whose values may be young). */
+static bool holds_young(embi_js_heap *h, embi_js_tracer *chk, embi_js_cell *o)
+{
+    embi_js_trace_fn fn = h->ops[o->type].trace;
+    if (fn == nullptr) {
+        return false;
+    }
+    chk->found = false;
+    fn(o, chk);
+    return chk->found;
+}
+
+/* Clears every aged bit: a major collection makes every cell it reaches old, and its sweep frees the others. */
+static void drop_aged(embi_js_heap *h)
+{
+    embi_js_tracer t = {.heap = h};
+    for (uint32_t i = 0; i < h->aged.len; i++) {
+        embi_js_chunk *ch = chunk_of(&t, h->aged.data[i]);
+        if (ch != nullptr) {
+            uint64_t bit = 0;
+            uint64_t *w = aged_word(ch, (uintptr_t)h->aged.data[i], &bit);
+            *w &= ~bit;
+        }
+    }
+    embi_vec_free(&h->aged);
+}
+
+/* The end of a minor collection that ages its survivors (t->surv lists the young cells it marked). A cell reached for
+ * the second time (aged) becomes old: its mark stays. Large cells and atoms (only the atoms interned since the last
+ * collection are roots of a minor one) become old at once too. Every other survivor is young again: its mark is cleared
+ * and its aged bit set, and its page stays young, so the next minor collection marks it again or sweeps it. The cells
+ * aged by the last minor collection that this one did not reach are dead: their bits are cleared, so their sweep frees
+ * them.
+ *
+ * The remembered set keeps its meaning (the old cells that may hold young ones): an owner stays in it while it holds a
+ * cell that is young again, and a cell that became old joins it when it holds one. Returns the bytes made old. */
+static size_t age_survivors(embi_js_heap *h, embi_js_tracer *t)
+{
+    size_t promoted = 0;
+    EMBI_VEC(embi_js_cell *) next = {nullptr, 0, 0};
+    embi_vec_reserve(&next, t->surv.len + 1u);
+    t->gray.len = 0; /* empty after the marking: it lists the cells made old */
+    for (uint32_t i = 0; i < t->surv.len; i++) {
+        embi_js_cell *c = t->surv.data[i];
+        embi_js_chunk *ch = chunk_of(t, c);
+        if (ch == nullptr) {
+            uint64_t size = 0;
+            (void)embi_hashmap_get(&h->large, (uint64_t)(uintptr_t)c, &size);
+            promoted += (size_t)size;
+            embi_vec_push(&t->gray, c);
+            continue;
+        }
+        uint64_t bit = 0;
+        uint64_t *w = aged_word(ch, (uintptr_t)c, &bit);
+        if ((*w & bit) != 0 || (c->type == EMBI_JS_CELL_STRING && (c->flags & EMBI_JS_FLAG_ATOM) != 0)) {
+            *w &= ~bit;
+            promoted += g_class_size[ch->page_class[((uintptr_t)c - (uintptr_t)ch->base) >> EMBI_JS_PAGE_SHIFT]];
+            embi_vec_push(&t->gray, c);
+            continue;
+        }
+        c->mark = 0;
+        *w |= bit;
+        next.data[next.len++] = c;
+    }
+    /* The aged cells this collection did not reach still carry their bit (a reached one lost it above). */
+    for (uint32_t i = 0; i < h->aged.len; i++) {
+        embi_js_cell *c = h->aged.data[i];
+        embi_js_chunk *ch = chunk_of(t, c);
+        uint64_t bit = 0;
+        uint64_t *w = aged_word(ch, (uintptr_t)c, &bit);
+        *w &= ~bit;
+    }
+    embi_vec_free(&h->aged);
+    h->aged.data = next.data;
+    h->aged.len = next.len;
+    h->aged.cap = next.cap;
+
+    embi_js_tracer chk = {.heap = h, .check = true};
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < h->remembered.len; i++) {
+        embi_js_cell *o = h->remembered.data[i];
+        if (h->aged.len != 0 && holds_young(h, &chk, o)) {
+            h->remembered.data[keep++] = o;
+        } else {
+            o->flags = (uint16_t)(o->flags & ~EMBI_JS_FLAG_REMEMBERED);
+        }
+    }
+    h->remembered.len = keep;
+    if (h->aged.len != 0) {
+        for (uint32_t i = 0; i < t->gray.len; i++) {
+            embi_js_cell *o = t->gray.data[i];
+            if ((o->flags & EMBI_JS_FLAG_REMEMBERED) == 0 && holds_young(h, &chk, o)) {
+                o->flags = (uint16_t)(o->flags | EMBI_JS_FLAG_REMEMBERED);
+                embi_vec_push(&h->remembered, o);
+            }
+        }
+    }
+    if (h->remembered.len > h->remembered_peak) {
+        h->remembered_peak = h->remembered.len;
+    }
+    t->gray.len = 0;
+    embi_vec_free(&chk.gray);
+    embi_vec_free(&chk.ephemerons);
+    return promoted;
+}
+
 /* The end of every collection, once the marking reached its fixed point: weak entries of dead cells are dropped, the
  * pages are queued for the lazy sweep (all of them after a major collection), large cells are swept, and the budgets
  * are set from what was marked. */
 static void end_collection(embi_js_runtime *rt, embi_js_tracer *t, bool major)
 {
     embi_js_heap *h = &rt->heap;
+    h->major_now = major;
     clear_ephemerons(t);
     clear_weak(rt);
-    clear_remembered(h);
+    h->major_now = false;
+    size_t promoted = t->marked_bytes;
+    if (t->age) {
+        promoted = age_survivors(h, t);
+    } else {
+        if (major) {
+            drop_aged(h);
+        }
+        clear_remembered(h);
+    }
+    h->aging_now = false;
     /* The interpreter's pooled iterator records are not roots: they die with the other unmarked cells. */
     embi_js_ir_pool_clear(rt);
     /* Every atom is marked now, and stays marked until a major collection marks them all again. */
@@ -1117,8 +1341,15 @@ static void end_collection(embi_js_runtime *rt, embi_js_tracer *t, bool major)
     sweep_large(h);
     embi_vec_free(&t->gray);
     embi_vec_free(&t->ephemerons);
+    embi_vec_free(&t->surv);
 
-    size_t marked = t->marked_bytes + t->external;
+    /* What the survivors own outside the heap, in proportion to the bytes made old (all of it when every survivor
+     * is). */
+    size_t ext = t->external;
+    if (promoted < t->marked_bytes) {
+        ext = (size_t)((double)ext * (double)promoted / (double)t->marked_bytes);
+    }
+    size_t marked = promoted + ext;
     h->in_gc = false;
     h->bytes_since_gc = 0;
     h->gc_count++;
@@ -1129,6 +1360,7 @@ static void end_collection(embi_js_runtime *rt, embi_js_tracer *t, bool major)
         h->live_after_gc = marked;
         h->major_limit = gc_budget(h, marked, false);
         h->release_pending = true;
+        h->release_major = true;
     } else {
         h->minor_count++;
         h->old_growth += marked;
@@ -1136,7 +1368,7 @@ static void end_collection(embi_js_runtime *rt, embi_js_tracer *t, bool major)
         h->release_pending = true;
         h->live_after_gc = h->major_live + h->old_growth;
     }
-    h->threshold = gc_budget(h, h->live_after_gc, h->generational);
+    h->threshold = next_budget(h);
     h->last_end_ns = SDL_GetTicksNS();
 }
 
@@ -1414,7 +1646,9 @@ static EMBI_NOINLINE void collect(embi_js_runtime *rt, int kind, uintptr_t lo)
                         .external = 0,
                         .marked_bytes = 0,
                         .minor = !major && !h->roots_full,
-                        .fresh_atoms = !major && !h->roots_full};
+                        .fresh_atoms = !major && !h->roots_full,
+                        .age = !major && h->aging};
+    h->aging_now = t.age;
 #ifdef EMBI_JS_GC_VERIFY
     t.seen = nullptr;
     t.owner = nullptr;
@@ -1562,6 +1796,7 @@ void embi_js_gc_set_generational(embi_js_runtime *rt, bool on)
         collect_entry(rt, GC_MAJOR);
     }
     finish_sweep(h);
+    drop_aged(h);
     clear_remembered(h);
     clear_marks(h);
     h->generational = false;
@@ -1606,7 +1841,42 @@ bool embi_js_cell_dead(const embi_js_runtime *rt, const embi_js_cell *c)
         return false;
     }
     const embi_js_chunk *ch = chunk_for(h, (uintptr_t)c);
-    return ch != nullptr && ch->page_unswept[((uintptr_t)c - (uintptr_t)ch->base) >> EMBI_JS_PAGE_SHIFT] != 0;
+    return ch != nullptr && ch->page_unswept[((uintptr_t)c - (uintptr_t)ch->base) >> EMBI_JS_PAGE_SHIFT] != 0 &&
+           !aged_test(ch, (uintptr_t)c);
+}
+
+void embi_js_gc_set_aging(embi_js_runtime *rt, bool on)
+{
+    embi_js_heap *h = &rt->heap;
+    EMBI_ASSERT(!h->in_gc);
+    if (!on) {
+        /* The aged cells become old: they keep their mark from here on, and the old cells that hold them must be
+         * remembered, so a collection that is not minor makes them old the simple way. */
+        if (h->aged.len != 0) {
+            embi_js_gc(rt);
+        }
+    }
+    h->aging = on;
+}
+
+bool embi_js_gc_cell_young(const embi_js_runtime *rt, const embi_js_cell *c)
+{
+    return c->mark == 0 && !embi_js_cell_dead(rt, c);
+}
+
+bool embi_js_gc_promotes(const embi_js_runtime *rt, const embi_js_cell *c)
+{
+    const embi_js_heap *h = &rt->heap;
+    if (!h->aging_now) {
+        return true;
+    }
+    const embi_js_chunk *ch = chunk_for(h, (uintptr_t)c);
+    return ch == nullptr || aged_test(ch, (uintptr_t)c);
+}
+
+bool embi_js_gc_major_clearing(const embi_js_runtime *rt)
+{
+    return rt->heap.major_now;
 }
 
 /* Puts an old owner on the remembered set once: its trace runs in the next minor. */

@@ -260,6 +260,52 @@ EMB_TEST(gc_chunks_are_released_after_a_major_and_the_heap_still_works)
     scrub();
 }
 
+/* The spare chunk of a major collection: kept after a cycle that took new chunks (twice: the pool's low mark is the
+ * cycle's own), dropped after one whose allocations fitted in the other chunks (here: none at all), and kept again
+ * after a cycle that needed it. The floor is above the garbage, so only the explicit collections run. */
+static EMB_TEST_NOIPA void spare_body(void)
+{
+    embi_js_runtime *rt = embi_js_runtime_new();
+    install_lazy_type(rt);
+    uint32_t id = rooted_chain(rt, 2000);
+    embi_js_set_gc_params(rt, (size_t)16u << 20, 1.5);
+    garbage(rt, 250000);
+    scrub();
+    embi_js_gc(rt);
+    EMB_CHECK(fully_pooled_chunks(rt) == 1u);
+    /* The next cycle takes the spare's pages and more: the spare after it is kept again. */
+    garbage(rt, 250000);
+    scrub();
+    embi_js_gc(rt);
+    EMB_CHECK(fully_pooled_chunks(rt) == 1u);
+    embi_js_mem_stats kept;
+    embi_js_get_mem_stats(rt, &kept);
+    embi_js_gc(rt);
+    embi_js_mem_stats quiet;
+    embi_js_get_mem_stats(rt, &quiet);
+    /* (A cell that a stale stack word kept through the collection before may free one more chunk here.) */
+    EMB_CHECK(fully_pooled_chunks(rt) == 0u);
+    EMB_CHECK(quiet.heap_chunks < kept.heap_chunks);
+    EMB_CHECK(quiet.released_chunks > kept.released_chunks);
+    garbage(rt, 250000);
+    scrub();
+    embi_js_gc(rt);
+    EMB_CHECK(fully_pooled_chunks(rt) == 1u);
+    bool ok = true;
+    uint32_t n = walk_chain(rt, id, 2000u, &ok);
+    EMB_CHECK(n == 2000u);
+    EMB_CHECK(ok);
+    embi_js_persistent_free(rt, id);
+    embi_js_runtime_free(rt);
+}
+
+EMB_TEST(gc_major_collection_drops_the_spare_chunk_after_a_cycle_that_did_not_need_it)
+{
+    scrub();
+    spare_body();
+    scrub();
+}
+
 /* ------------------------------------------------------------------ chunk sizes and lookup */
 
 enum { CHAIN_NODES = 40000 };

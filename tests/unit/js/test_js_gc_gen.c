@@ -127,8 +127,14 @@ static EMB_TEST_NOIPA void barrier_body(void)
     embi_js_mem_stats s1;
     embi_js_get_mem_stats(rt, &s1);
     EMB_CHECK(s1.remembered_peak >= 1u);
-    EMB_CHECK(rt->heap.remembered.len == 0u);
     EMB_CHECK(s1.minor_count == s0.minor_count + 1u);
+    /* The young cell survived one minor collection: it stays young, so the owner stays remembered. The second makes it
+     * old and the entry goes. */
+    EMB_CHECK(rt->heap.remembered.len == 1u);
+    garbage(rt, 4000);
+    scrub();
+    embi_js_gc_minor(rt);
+    EMB_CHECK(rt->heap.remembered.len == 0u);
 
     /* Reuse the memory to catch a young cell that was freed in error. */
     garbage(rt, 4000);
@@ -510,6 +516,127 @@ EMB_TEST(gc_generational_off_clears_sticky_marks)
     EMB_CHECK(embi_js_as_int32(((gen_node *)embi_js_as_cell(embi_js_persistent_get(rt, id)))->payload) == 9);
     embi_js_persistent_free(rt, id);
     embi_js_runtime_free(rt);
+    scrub();
+}
+
+/* ------------------------------------------------------------------ aging */
+
+static int32_t payload_of(embi_js_value v)
+{
+    return embi_js_as_int32(((gen_node *)embi_js_as_cell(v))->payload);
+}
+
+/* A survivor of one minor collection stays young; a survivor of two is old. A child stored into the aged parent needs
+ * no barrier entry, and once the parent is old and the child still young, the parent is remembered until the child is
+ * old too. The freed memory is reused between the collections to catch a cell freed in error. */
+static EMB_TEST_NOIPA void aging_body(void)
+{
+    embi_js_runtime *rt = embi_js_runtime_new();
+    install_gen_type(rt);
+    embi_js_gc_set_generational(rt, true);
+    uint32_t id = embi_js_persistent_new(rt, gen_new(rt, EMBI_JS_UNDEFINED, embi_js_from_int32(1)));
+    scrub();
+    embi_js_gc_minor(rt);
+    gen_node *pa = (gen_node *)embi_js_as_cell(embi_js_persistent_get(rt, id));
+    EMB_CHECK(embi_js_gc_cell_young(rt, &pa->hdr));
+    EMB_CHECK(pa->hdr.mark == 0);
+
+    embi_js_value b = gen_new(rt, EMBI_JS_UNDEFINED, embi_js_from_int32(2));
+    pa->next = b;
+    EMBI_JS_WB(pa, b);
+    EMB_CHECK(rt->heap.remembered.len == 0u);
+    b = EMBI_JS_UNDEFINED;
+    pa = nullptr;
+    garbage(rt, 3000);
+    scrub();
+    embi_js_gc_minor(rt);
+    embi_js_value a = embi_js_persistent_get(rt, id);
+    EMB_CHECK(!embi_js_gc_cell_young(rt, embi_js_as_cell(a)));
+    EMB_CHECK(is_marked(a));
+    gen_node *na = (gen_node *)embi_js_as_cell(a);
+    EMB_CHECK(embi_js_is_cell(na->next) && embi_js_gc_cell_young(rt, embi_js_as_cell(na->next)));
+    EMB_CHECK(rt->heap.remembered.len == 1u);
+    na = nullptr;
+    a = EMBI_JS_UNDEFINED;
+    garbage(rt, 3000);
+    scrub();
+    embi_js_gc_minor(rt);
+    garbage(rt, 3000);
+    scrub();
+    a = embi_js_persistent_get(rt, id);
+    na = (gen_node *)embi_js_as_cell(a);
+    EMB_CHECK(payload_of(a) == 1);
+    EMB_CHECK(embi_js_is_cell(na->next) && payload_of(na->next) == 2);
+    EMB_CHECK(!embi_js_gc_cell_young(rt, embi_js_as_cell(na->next)));
+    EMB_CHECK(rt->heap.remembered.len == 0u);
+    embi_js_persistent_free(rt, id);
+    embi_js_runtime_free(rt);
+}
+
+EMB_TEST(gc_aging_keeps_a_survivor_young_for_one_minor)
+{
+    scrub();
+    aging_body();
+    scrub();
+}
+
+/* A cell that survives one minor collection and then loses its last reference dies in the next minor: it was not made
+ * old, so no major collection is needed to free it. */
+static EMB_TEST_NOIPA void aged_dies_body(void)
+{
+    embi_js_runtime *rt = embi_js_runtime_new();
+    install_gen_type(rt);
+    embi_js_gc_set_generational(rt, true);
+    embi_js_gc(rt);
+    uint32_t ids[200];
+    for (uint32_t i = 0; i < 200u; i++) {
+        ids[i] = embi_js_persistent_new(rt, gen_new(rt, EMBI_JS_UNDEFINED, embi_js_from_int32((int32_t)i)));
+    }
+    scrub();
+    embi_js_gc_minor(rt);
+    for (uint32_t i = 0; i < 200u; i++) {
+        embi_js_persistent_free(rt, ids[i]);
+    }
+    embi_js_mem_stats s0;
+    embi_js_get_mem_stats(rt, &s0);
+    g_gen_finalized = 0;
+    scrub();
+    embi_js_gc_minor(rt);
+    embi_js_mem_stats s1;
+    embi_js_get_mem_stats(rt, &s1);
+    EMB_CHECK(s1.major_count == s0.major_count);
+    EMB_CHECK(g_gen_finalized >= 200 - 16);
+    embi_js_runtime_free(rt);
+}
+
+EMB_TEST(gc_aging_frees_a_survivor_of_one_minor_in_the_next)
+{
+    scrub();
+    aged_dies_body();
+    scrub();
+}
+
+/* With aging off, a minor collection makes every cell it reaches old. */
+static EMB_TEST_NOIPA void no_aging_body(void)
+{
+    embi_js_runtime *rt = embi_js_runtime_new();
+    install_gen_type(rt);
+    embi_js_gc_set_generational(rt, true);
+    embi_js_gc_set_aging(rt, false);
+    uint32_t id = embi_js_persistent_new(rt, gen_new(rt, EMBI_JS_UNDEFINED, embi_js_from_int32(3)));
+    scrub();
+    embi_js_gc_minor(rt);
+    embi_js_value a = embi_js_persistent_get(rt, id);
+    EMB_CHECK(!embi_js_gc_cell_young(rt, embi_js_as_cell(a)));
+    EMB_CHECK(is_marked(a));
+    embi_js_persistent_free(rt, id);
+    embi_js_runtime_free(rt);
+}
+
+EMB_TEST(gc_aging_off_promotes_at_the_first_minor)
+{
+    scrub();
+    no_aging_body();
     scrub();
 }
 

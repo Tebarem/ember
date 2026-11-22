@@ -569,6 +569,11 @@ static void gen_run(int mode, char *res, size_t cap, embi_bind_ctx *counters)
     } else if (mode == 4) {
         embi_js_gc_set_incremental(e.rt, 4096, 1.0);
         embi_js_gc_set_stress_incremental(e.rt, 97);
+    } else if (mode == 5) {
+        embi_js_gc_set_aging(e.rt, false);
+    } else if (mode == 6) {
+        embi_js_gc_set_incremental(e.rt, 0, 1.0);
+        embi_js_gc_set_aging(e.rt, false);
     }
     /* what the setup ran (it may have started an incremental collection) does not count */
     e.c->young_passes = e.c->young_fallbacks = e.c->partial_passes = 0;
@@ -614,6 +619,14 @@ EMB_TEST(bind_young_and_partial_root_passes_keep_what_full_passes_keep)
     gen_run(4, got, sizeof got, &counters); /* incremental collections under the stress hook */
     EMB_CHECK(SDL_strcmp(want, got) == 0);
     EMB_CHECK(counters.young_passes > 0u && counters.partial_passes > 0u);
+    /* Aging off: every minor collection makes the wrappers it reaches old, so the records before young_from are all the
+     * survivors (with aging, the ones reached once stay after it). */
+    gen_run(5, got, sizeof got, &counters);
+    EMB_CHECK(SDL_strcmp(want, got) == 0);
+    EMB_CHECK(counters.young_passes > 0u);
+    gen_run(6, got, sizeof got, &counters);
+    EMB_CHECK(SDL_strcmp(want, got) == 0);
+    EMB_CHECK(counters.young_passes > 0u);
 }
 
 /* A wrapper that a collection found dead is not handed out again while it waits for the lazy sweep (minor collections
@@ -670,6 +683,25 @@ EMB_TEST(bind_dead_unswept_wrapper_is_replaced)
     EMB_CHECK(n->first_child != nullptr && n->first_child->type == EMBI_NODE_ELEMENT);
     EMB_CHECK(embi_js_is_undefined(embi_js_get(e.rt, embi_js_as_object(embi_js_persistent_get(e.rt, id)), embi_js_key_c(e.rt, "x"))));
     embi_js_persistent_free(e.rt, id);
+    env_done(&e);
+}
+
+/* The grouping tables of the root pass grow with the detached wrappers. Minor collections keep them for the next one; a
+ * major collection does not keep large ones. */
+EMB_TEST(bind_grouping_tables_are_released_by_a_major_collection)
+{
+    env e;
+    env_init(&e, false);
+    embi_js_gc_set_incremental(e.rt, 0, 1.0);
+    EMB_CHECK(js_true(&e, "var keep = []; for (var i = 0; i < 3000; i++) keep.push(document.createElement('p'));"
+                          "true"));
+    one_minor(&e);
+    EMB_CHECK(e.c->cap_groups > 1024u);
+    EMB_CHECK(e.c->group_scratch_bytes > 16u * 1024u);
+    embi_js_gc(e.rt);
+    EMB_CHECK(e.c->cap_groups <= 1024u);
+    EMB_CHECK(e.c->group_scratch_bytes <= 16u * 1024u);
+    EMB_CHECK(js_true(&e, "keep.length === 3000 && keep[2999].localName === 'p'"));
     env_done(&e);
 }
 
@@ -1243,6 +1275,31 @@ EMB_TEST(bind_node_and_view_records_live_in_their_cells)
         embi_js_gc(e.rt);
     }
     EMB_CHECK(embi_mem_live() <= base + 4096);
+    env_done(&e);
+}
+
+/* Generational mode switched off and on again: the first collection after it reaches every wrapper and ages the survivors
+ * without promoting them, so the records of the wrappers that were old before are young again, and the next minor
+ * collections keep the connected ones with their expandos. */
+EMB_TEST(bind_connected_wrappers_survive_minors_after_generational_is_switched_again)
+{
+    env e;
+    env_init(&e, false);
+    embi_js_gc_set_generational(e.rt, true);
+    embi_js_gc_set_incremental(e.rt, 0, 1.0);
+    EMB_CHECK(js_true(&e, "for (var i = 0; i < 20; i++) { var o = document.body.appendChild(document.createElement('p')); o.x = i; }"
+                          " o = null; true"));
+    embi_js_gc(e.rt);
+    embi_js_gc(e.rt);
+    EMB_CHECK(e.c->young_from > 0u);
+    embi_js_gc_set_generational(e.rt, false);
+    embi_js_gc_set_generational(e.rt, true);
+    scrub_stack();
+    for (int i = 0; i < 3; i++) {
+        one_minor(&e);
+    }
+    EMB_CHECK(js_true(&e, "var ps = document.body.children, ok = ps.length === 20;"
+                          " for (var i = 0; i < ps.length; i++) ok = ok && ps[i].x === i; ok"));
     env_done(&e);
 }
 
