@@ -143,6 +143,8 @@ const embi_style *embi_style_get(embi_style_engine *e, embi_element *el, embi_se
  * these on every element of every layout, and the on-demand path rebuilds the ancestor chain and the
  * selector context for the elements that have no such pseudo-element (W3h). */
 const embi_style *embi_style_generated(embi_style_engine *e, embi_element *el, embi_sel_pseudo pseudo);
+/* The pseudo-elements of el that have a stored style (bit 1 << pe for each): those embi_style_generated finds one for. */
+uint32_t embi_style_generated_kinds(embi_style_engine *e, embi_element *el);
 /* The style of pseudo-element pseudo of el as it is while the pointer is over the pseudo-element itself (the :hover of its
  * compound matches el), for ::-webkit-scrollbar-thumb:hover. Computed on each call: release it with
  * embi_style_pseudo_release. nullptr when the pseudo-element has no style. */
@@ -205,6 +207,9 @@ const embi_style *embi_style_compute_under(embi_style_engine *e, embi_element *e
 void embi_style_release(embi_style_engine *e, const embi_style *s);
 /* The initial style (the computed values of every property with no declarations). */
 const embi_style *embi_style_initial(const embi_style_engine *e);
+/* True when s declares no animation and no transition: its animation-name, transition-duration, transition-delay and
+ * transition-property are the initial style's (they are compared by group, so false says nothing). */
+bool embi_style_anim_plain(const embi_style_engine *e, const embi_style *s);
 
 /* Counts for benches and tests: the live interned styles and groups, and their bytes. */
 typedef struct embi_style_stats {

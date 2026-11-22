@@ -665,18 +665,22 @@ bool embi_lay_oof_host(const embi_box *b) {
         return false;
     }
     for (const embi_box *k = b->first; k != nullptr; k = k->next) {
-        if (embi_box_is_text(k) || (k->flags & (EMBI_BF_ABSPOS | EMBI_BF_ANON)) != EMBI_BF_ABSPOS || k->pe != 0 ||
-            k->style == nullptr) {
-            return false;
-        }
-        /* block-level before it was blockified: the lines give it the content start whatever text-align and text-indent
-         * say (inline.c abs_static) */
-        const embi_value *dv = embi_style_value(k->style, EMBI_PROP_display);
-        if (dv == nullptr || dv->kind != EMBI_V_KEYWORD || dv->aux == EMBI_DISP_FROM_INLINE) {
+        if (!embi_lay_oof_child(k)) {
             return false;
         }
     }
     return true;
+}
+
+bool embi_lay_oof_child(const embi_box *k) {
+    if (embi_box_is_text(k) || (k->flags & (EMBI_BF_ABSPOS | EMBI_BF_ANON)) != EMBI_BF_ABSPOS || k->pe != 0 ||
+        k->style == nullptr) {
+        return false;
+    }
+    /* block-level before it was blockified: the lines give it the content start whatever text-align and text-indent say
+     * (inline.c abs_static) */
+    const embi_value *dv = embi_style_value(k->style, EMBI_PROP_display);
+    return dv != nullptr && dv->kind == EMBI_V_KEYWORD && dv->aux != EMBI_DISP_FROM_INLINE;
 }
 
 void embi_lay_abspos_host(embi_lctx *c, embi_box *b, float sx, float sy) {

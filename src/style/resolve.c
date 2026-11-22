@@ -39,29 +39,44 @@ uint64_t embi_style_mix(uint64_t h, uint64_t v)
     return embi_hash64(h ^ (v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2)));
 }
 
-/* The identity of an element for style sharing: its name, namespace and prefix and its attributes (the class list and the
- * id are attributes: their texts are in). *anc (when not nullptr): the identity as an ancestor, without the attributes that
- * cannot change what rules match below the element (but the class and the id). */
+/* The identity of an element for style sharing: its name, namespace and prefix and the attributes that can change its style
+ * (embi_inval_attr_reach: the class list and the id are attributes, their texts are in; one that no rule that can match
+ * the element reads, as a data-* attribute no selector names or a title on an element other than the abbr a selector of the
+ * UA sheet names it on, is not). *anc (when not nullptr): the identity as an ancestor, with only the
+ * attributes that can change what rules match below the element (which can all change its own style). Without ds, every
+ * attribute is in both. */
 static uint64_t identities(embi_element *el, embi_docstate *ds, uint64_t *anc)
 {
-    uint64_t h = embi_style_mix(0x1d3u, el->base.name);
-    h = embi_style_mix(h, el->base.extra);
-    h = embi_style_mix(h, el->prefix);
-    uint64_t ha = h;
-    uint32_t na = embi_el_attr_count(el);
+    /* (the atoms are 32 bits: two of them make one word of a mix. An attribute's name, prefix, namespace and the encoding of
+     * its text seed the hash of its text; the hashes of the attributes go through a step that is a bijection of the state
+     * for each of them, and the end through the full mix) */
+    const uint64_t h0 = embi_style_mix(0x1d3u ^ ((uint64_t)el->base.extra << 32), ((uint64_t)el->base.name << 32) | el->prefix);
+    const uint32_t na = embi_el_attr_count(el);
+    uint64_t h = h0, ha = h0;
+    uint32_t nself = 0, nbelow = 0;
     for (uint32_t i = 0; i < na; i++) {
         const embi_attr *a = embi_el_attr_at(el, i);
-        bool below = anc == nullptr || (a->ns == EMBI_NS_NULL && (a->name == EMBI_ATOM_class || a->name == EMBI_ATOM_id)) ||
-                     embi_inval_attr_reaches_below(ds, a->name);
-        uint64_t v = embi_style_mix(embi_style_mix(embi_style_mix(embi_style_mix(a->name, a->prefix), a->ns_uri), a->ns),
-                                    embi_dstr_hash(a->value));
-        h = embi_style_mix(h, v);
-        if (below) {
-            ha = embi_style_mix(ha, v);
+        uint32_t reach = EMBI_REACH_SELF | EMBI_REACH_BELOW;
+        if (ds != nullptr && !(a->ns == EMBI_NS_NULL && (a->name == EMBI_ATOM_class || a->name == EMBI_ATOM_id))) {
+            reach = embi_inval_attr_reach(ds, el, a->name);
+        }
+        if (reach == 0) {
+            continue;
+        }
+        const uint64_t seed = embi_style_mix(((uint64_t)a->name << 32) | a->prefix,
+                                             ((uint64_t)a->ns_uri << 32) | ((uint64_t)a->ns << 1) | (a->value.wide ? 1u : 0u));
+        const uint64_t v = embi_hash_bytes(a->value.ptr, (size_t)a->value.len * (a->value.wide ? 2u : 1u), seed);
+        h = (((h << 27) | (h >> 37)) ^ v) * 0x8ebc6af09c88c6e3ull + 0x2d358dccaa6c78a5ull;
+        nself++;
+        if ((reach & EMBI_REACH_BELOW) != 0) {
+            ha = (((ha << 27) | (ha >> 37)) ^ v) * 0x8ebc6af09c88c6e3ull + 0x2d358dccaa6c78a5ull;
+            nbelow++;
         }
     }
+    h = nself != 0 ? embi_hash64(h ^ nself) : h0;
     if (anc != nullptr) {
-        *anc = ha;
+        /* (the identity of the element without its other attributes) */
+        *anc = nbelow == nself ? h : nbelow == 0 ? h0 : embi_hash64(ha ^ nbelow);
     }
     return h;
 }
@@ -118,6 +133,9 @@ void embi_style_sc_setup(embi_style_engine *e, const embi_docstate *ds, const em
 void embi_style_gather_all(embi_style_engine *e, embi_sctx *sc, embi_element *el, embi_sel_pseudo pe,
                            const embi_bloom *anc)
 {
+    if (anc == &e->bloom && e->bloom_fill != nullptr) {
+        e->bloom_fill(e->bloom_fill_user); /* (a partial pass puts the ancestors in the bloom when it is first read) */
+    }
     sc->el = el;
     for (uint32_t s = 0; s < sc->nsets; s++) {
         if (sc->sets[s]->n == 0) {
@@ -536,6 +554,11 @@ static bool anim_plain(const embi_style_engine *e, const embi_style *s)
     return true;
 }
 
+bool embi_style_anim_plain(const embi_style_engine *e, const embi_style *s)
+{
+    return s != nullptr && anim_plain(e, s);
+}
+
 /* An SVG use element: its style is the parent of the styles of its instances (embi_style_compute_under), so it holds its
  * custom map. */
 static bool svg_use(const embi_element *el)
@@ -666,6 +689,18 @@ static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_eleme
     }
     if (from != nullptr && (custom_only || !from->pok || from->pfinal != style)) {
         from = nullptr;
+    }
+    if (from != nullptr && from->pgen == 0 && (fresh || embi_hashmap_len(&ds->pseudo) == 0 || pmask_of(ds, el) == 0)) {
+        /* The element that stored the slot generated none, and el has none stored: what the walk below does then. */
+        e->pseudo_shared++;
+        if (from->plive != 0) {
+            embi_hashmap_put(&ds->pmatch, (uint64_t)(uintptr_t)el, from->plive);
+            el->base.flags |= EMBI_NF_PSEUDO_LIVE;
+        } else if ((el->base.flags & EMBI_NF_PSEUDO_LIVE) != 0) {
+            (void)embi_hashmap_remove(&ds->pmatch, (uint64_t)(uintptr_t)el);
+            el->base.flags &= (uint8_t)~EMBI_NF_PSEUDO_LIVE;
+        }
+        return;
     }
     uint32_t live = 0; /* (ds->pmatch) */
     uint32_t gen_mask = 0;
@@ -808,9 +843,14 @@ static const embi_style *enter_tail(embi_style_engine *e, embi_docstate *ds, emb
                                     const embi_style *style, bool custom_only, uint64_t changed, const embi_share_slot *from,
                                     embi_share_slot *own);
 
-/* Whether the position-dependent entries a sharing slot's element looked at give el the same outcomes. */
+/* Whether the position-dependent entries a sharing slot's element looked at give el the same outcomes. In a partial pass the
+ * bloom takes the ancestors it does not hold yet first (e->bloom_fill): it is what makes a selector whose ancestors are not
+ * there fail fast. */
 static bool share_uents_same(embi_style_engine *e, const embi_share_slot *z, embi_element *el)
 {
+    if (z->nuent > 0 && e->bloom_fill != nullptr) {
+        e->bloom_fill(e->bloom_fill_user);
+    }
     for (uint32_t i = 0; i < z->nuent; i++) {
         if (embi_sel_match(z->uent[i]->sel, el, EMBI_PE_NONE, &e->selctx, &e->bloom) != z->umatch[i]) {
             return false;
@@ -880,6 +920,7 @@ static bool share_pseudos_same(embi_style_engine *e, const embi_share_slot *z, c
 
 static void share_slot_drop(embi_style_engine *e, embi_share_slot *z)
 {
+    e->cache_key[z - e->cache] = 0;
     if (z->s != nullptr) {
         embi_style_unref(e, z->s);
         embi_style_unref(e, z->parent);
@@ -921,21 +962,22 @@ const embi_style *embi_style_enter_element(embi_style_engine *e, embi_docstate *
 {
     /* The parent enters the key by what every cascade reads of it (its inherited groups and its custom map); the slot's parent
      * and pmask decide the rest. */
-    uint64_t key = embi_style_mix(embi_style_mix(ident, parent != nullptr ? parent->ihash : 0), anc);
+    const uint64_t ia = embi_style_mix(ident, anc);
+    uint64_t key = embi_style_mix(ia, parent != nullptr ? parent->ihash : 0);
     /* The set comes from the element's and its ancestors' identities (atoms and attribute texts), not from the parts of the
      * key that hash addresses: which elements share, and so the counters, do not depend on where the styles live. */
-    const uint32_t set = (uint32_t)(embi_style_mix(ident, anc) & (EMBI_STYLE_CACHE_SLOTS / EMBI_STYLE_CACHE_WAYS - 1u)) *
-                         EMBI_STYLE_CACHE_WAYS;
+    const uint32_t set = (uint32_t)(ia & (EMBI_STYLE_CACHE_SLOTS / EMBI_STYLE_CACHE_WAYS - 1u)) * EMBI_STYLE_CACHE_WAYS;
     uint32_t slot = UINT32_MAX;
     for (uint32_t w = 0; w < EMBI_STYLE_CACHE_WAYS; w++) {
-        if (e->cache[set + w].s != nullptr && e->cache[set + w].key == key) {
+        if (e->cache_key[set + w] == key && e->cache[set + w].s != nullptr) {
             slot = set + w;
             break;
         }
     }
     const embi_style *style = nullptr;
     const bool idle = states_idle(e);
-    bool relevant = !is_root && state_relevant(e, el, idle);
+    const bool relevant = !is_root && !e->state_out_parent && state_relevant(e, el, idle);
+    e->state_out_el = !is_root && !relevant; /* (relevant: el is or contains an element in a state; the parent contains it) */
     /* The verifying pass (EMBER_VERIFY_INCREMENTAL) is the reference: every element gets a cascade of its own, so the sharing
      * caches are checked along with the partial restyle. */
     const bool fresh = ds->verifying;
@@ -1000,6 +1042,7 @@ const embi_style *embi_style_enter_element(embi_style_engine *e, embi_docstate *
             embi_style_ref(owned);
             embi_style_ref(parent);
             z->key = key;
+            e->cache_key[slot] = key;
             z->s = owned;
             z->parent = parent;
             z->pcustom = pmap;
@@ -1316,7 +1359,13 @@ void embi_style_resolve_document(embi_style_engine *e, embi_document *doc)
     ds->dirty = false;
     ds->full = false;
     ds->resolved = true;
-    embi_hashmap_clear(&ds->dmap);
+    if (ds->dmap.cap > 64u && ds->dmap.len * 8u < ds->dmap.cap) {
+        /* (the next pass walks and clears the whole table: one that a load or a large change grew goes back to a small one) */
+        embi_hashmap_free(&ds->dmap);
+        embi_hashmap_init(&ds->dmap);
+    } else {
+        embi_hashmap_clear(&ds->dmap);
+    }
     ds->total_restyled += ds->restyled;
     ds->epoch = atomic_fetch_add(&g_epoch, 1) + 1;
 }
@@ -1345,6 +1394,15 @@ const embi_style *embi_style_generated(embi_style_engine *e, embi_element *el, e
         return (const embi_style *)(uintptr_t)v;
     }
     return nullptr;
+}
+
+uint32_t embi_style_generated_kinds(embi_style_engine *e, embi_element *el)
+{
+    if (el->style == nullptr) {
+        return 0;
+    }
+    const embi_docstate *ds = embi_style_ds_find(e, el->base.doc);
+    return ds != nullptr && embi_hashmap_len(&ds->pseudo) > 0 ? pmask_of(ds, el) & ds->pe_seen : 0u;
 }
 
 static const embi_css_rule *cstyle_in(const embi_sset *set, embi_atom name)

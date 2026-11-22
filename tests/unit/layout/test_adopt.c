@@ -5,7 +5,9 @@
  *
  * Every layout here is compared with an independent reference: the document cloned into a new DOM, resolved by a new style
  * engine and laid out from nothing with the cache off; and the library's own verification runs after each update (counting
- * mode). The counters say what was taken: embi_lay_doc.adopted (the rows the last update took back) and adopt_total.
+ * mode). The counters say what was taken: embi_lay_doc.adopted (the rows the last update took back) and adopt_total, and
+ * oof_fast_kids those of them taken without a build (embi_lay_oof_fast: from the recipes of the old rows), which the tests
+ * compare with the same frames built and compared box by box (embi_lay_set_oof_fast_enabled).
  */
 #include "layout_harness.h"
 #include "style/style_int.h"
@@ -479,6 +481,8 @@ static uint32_t rnd(uint32_t n)
     return (g_rng >> 8) % n;
 }
 
+static uint64_t g_fast_kids; /* the rows the last random_frames took without a build */
+
 static uint64_t random_frames(uint32_t seed)
 {
     g_page = k_page;
@@ -546,6 +550,7 @@ static uint64_t random_frames(uint32_t seed)
         }
     }
     uint64_t taken = state(&h)->adopt_total;
+    g_fast_kids = state(&h)->oof_fast_kids;
     done(&h);
     return taken;
 }
@@ -560,6 +565,24 @@ EMB_TEST(random_frames_of_rows_built_again_equal_full_layouts)
     embi_lay_set_adopt_enabled(false);
     EMB_CHECK_EQ_INT((long long)random_frames(7u), 0);
     embi_lay_set_adopt_enabled(true);
+}
+
+/* The same random frames with the rows taken without a build (embi_lay_oof_fast) and with every row built and compared box by
+ * box: each frame's layout equals the full one's either way, and the same rows are taken. */
+EMB_TEST(random_frames_take_the_same_rows_without_a_build_as_with_one)
+{
+    for (uint32_t seed = 11; seed <= 14; seed++) {
+        const uint64_t on = random_frames(seed * 2246822519u);
+        const uint64_t fast = g_fast_kids;
+        embi_lay_set_oof_fast_enabled(false);
+        const uint64_t off = random_frames(seed * 2246822519u);
+        EMB_CHECK_EQ_INT((long long)g_fast_kids, 0);
+        embi_lay_set_oof_fast_enabled(true);
+        printf("  seed %u: %llu rows taken, %llu of them without a build\n", seed, (unsigned long long)on,
+               (unsigned long long)fast);
+        EMB_CHECK_EQ_INT((long long)on, (long long)off);
+        EMB_CHECK(fast > 100u);
+    }
 }
 
 /* The rows of a list without counters whose names have generated content, in a tree whose width the drag sets. */
@@ -964,6 +987,405 @@ EMB_TEST(the_grave_table_kept_across_walks_releases_only_the_styles_no_box_holds
     g_pre = nullptr;
     g_pre_cap = 0;
     done(&h);
+}
+
+/* ------------------------------------------------------------------ rows taken without a build */
+
+/* The page of k_page with rules that change what the build of a row gives while its DOM stays: a child left out by its
+ * style, and generated content. */
+static const char *k_fast =
+    "<style>:root{--lw:220px} html,body{margin:0} body{font-size:13px} "
+    "main{display:grid;grid-template-columns:var(--lw) minmax(0,1fr);height:400px} "
+    ".dock{display:flex;flex-direction:column;min-height:0} .tabs{display:flex;gap:4px} .tabs .sp{flex:1} "
+    "#tree{position:relative;overflow:auto;flex:1;min-height:0} #spacer{position:relative;height:600px} "
+    ".row{position:absolute;left:0;right:0;height:20px;display:flex;gap:3px;align-items:center} "
+    ".row .n{flex:1;min-width:0;overflow:hidden;white-space:nowrap} .row .pc{width:30%;flex:none} "
+    ".row.hi{height:26px} .row:nth-child(3n) .n{font-weight:bold} .wide .row .n{letter-spacing:1px} "
+    ".sc{overflow:auto;height:14px;width:30px;flex:none} "
+    ".sc i{display:block;height:40px} .tb{flex:none;border-spacing:0} .tb td{padding:0 2px} "
+    ".ctr{counter-increment:c} .ctr::before{content:counter(c)} "
+    ".nopc .row .pc{display:none} .ps .row .n::after{content:'>'}</style>"
+    "<main><section class=dock><div class=tabs><span>Tree</span><span class=sp></span><span>+</span></div>"
+    "<div id=tree><div id=spacer></div></div></section><section class=dock>right</section></main>";
+
+static bool node_under(const embi_node *n, const embi_node *top)
+{
+    for (; n != nullptr; n = n->parent) {
+        if (n == top) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether p points into a text node of top's subtree. */
+static bool text_under(const embi_node *top, const char *p)
+{
+    for (const embi_node *x = top; x != nullptr; x = embi_next_in_tree(top, x)) {
+        if (x->type == EMBI_NODE_TEXT) {
+            const embi_dstr d = ((const embi_chardata *)x)->data;
+            if (!d.wide && d.len > 0 && p >= (const char *)d.ptr && p < (const char *)d.ptr + d.len) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Counts the boxes of b's subtree whose element is outside the row (bad) and the text boxes whose bytes are the row's own
+ * text (own). */
+static void row_boxes(const embi_box *b, const embi_element *row, uint32_t *bad, uint32_t *own)
+{
+    for (; b != nullptr; b = b->next) {
+        if (b->el != nullptr && !node_under(&b->el->base, &row->base)) {
+            (*bad)++;
+        }
+        if (embi_box_is_text(b)) {
+            *own += b->text != nullptr && text_under(&row->base, b->text) ? 1u : 0u;
+        } else {
+            row_boxes(b->first, row, bad, own);
+        }
+    }
+}
+
+/* Every row of the last build holds its boxes: they point to its elements, and its text boxes into its texts. */
+static bool rows_hold_their_boxes(uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        const embi_box *b = (const embi_box *)g_rows[i]->box;
+        uint32_t bad = 0, own = 0;
+        if (b == nullptr || b->el != g_rows[i]) {
+            return false;
+        }
+        row_boxes(b->first, g_rows[i], &bad, &own);
+        if (bad != 0 || own == 0) {
+            printf("  row %u: %u boxes of other elements, %u text boxes of its texts\n", i, bad, own);
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint64_t fast_now(lh *h)
+{
+    return state(h)->oof_fast_kids;
+}
+
+/* Builds the rows again and lays them out; checks the layout and the rows taken without a build (fast of them). */
+static void frame(lh *h, const row_spec *rows, uint32_t n, const uint32_t *order, const char *what, uint32_t fast)
+{
+    const uint64_t f0 = fast_now(h);
+    build(h, rows, n, order);
+    (void)relayout(h, what);
+    if (fast_now(h) - f0 != fast) {
+        printf("  %s: %llu rows taken without a build, %u expected\n", what, (unsigned long long)(fast_now(h) - f0), fast);
+        EMB_CHECK(false);
+    }
+}
+
+/* Builds the rows again until they are all taken without a build, in at most three frames (rows a build of their host's
+ * parent made have no digest; those the next frame builds get one and their recipes); gives the frames it took (0: never). */
+static int until_fast(lh *h, const row_spec *rows, uint32_t n, const char *what)
+{
+    for (int f = 1; f <= 3; f++) {
+        const uint64_t f0 = fast_now(h);
+        build(h, rows, n, nullptr);
+        (void)relayout(h, what);
+        if (fast_now(h) - f0 == n) {
+            return f;
+        }
+    }
+    printf("  %s: the rows are not taken without a build\n", what);
+    return 0;
+}
+
+EMB_TEST(rows_built_again_equal_are_taken_without_a_build)
+{
+    g_page = k_fast;
+    lh h = make(k_fast);
+    row_spec rows[12];
+    init_rows(rows, 12);
+    rows[4].hi = true;
+    rows[5].pad = 4;
+    rows[8].scroll = true;
+    frame(&h, rows, 12, nullptr, "the first rows", 0);
+    frame(&h, rows, 12, nullptr, "the rows built again", 0);
+    /* (the rows the update took by building them got their recipes) */
+    frame(&h, rows, 12, nullptr, "the rows built again equal", 12);
+    const embi_lay_doc *ld = state(&h);
+    const uint64_t hosts0 = ld->oof_fast, total0 = ld->adopt_total;
+    for (int k = 0; k < 4; k++) {
+        frame(&h, rows, 12, nullptr, "the rows built again equal", 12);
+        EMB_CHECK_EQ_INT(state(&h)->adopted, 12);
+        EMB_CHECK(state(&h)->adopt_same);
+        EMB_CHECK_EQ_INT(last_kind(&h), EMBI_LU_PAINT);
+        EMB_CHECK(rows_hold_their_boxes(12));
+    }
+    ld = state(&h);
+    EMB_CHECK_EQ_INT((long long)(ld->oof_fast - hosts0), 4);
+    EMB_CHECK_EQ_INT((long long)(ld->adopt_total - total0), 48);
+    printf("  %u recipes, %zu bytes\n", embi_hashmap_len(&ld->adopt_rc), ld->adopt_rc_bytes);
+    EMB_CHECK(embi_hashmap_len(&ld->adopt_rc) == 12u && ld->adopt_rc_bytes > 0u);
+    /* the same frame with the path off: the rows are built and compared, and the same are taken */
+    embi_lay_set_oof_fast_enabled(false);
+    frame(&h, rows, 12, nullptr, "the rows built again with the path off", 0);
+    EMB_CHECK_EQ_INT(state(&h)->adopted, 12);
+    EMB_CHECK_EQ_INT(last_kind(&h), EMBI_LU_PAINT);
+    embi_lay_set_oof_fast_enabled(true);
+    frame(&h, rows, 12, nullptr, "the rows built again with the path on", 12);
+    /* rows in another order are taken from their digests (not at their place); the update lays them out */
+    uint32_t swap[12];
+    for (uint32_t i = 0; i < 12; i++) {
+        swap[i] = i < 2u ? 1u - i : i;
+    }
+    frame(&h, rows, 12, swap, "the first two rows swapped", 12);
+    EMB_CHECK(!state(&h)->adopt_same);
+    EMB_CHECK_EQ_INT(last_kind(&h), EMBI_LU_SURGERY);
+    EMB_CHECK(rows_hold_their_boxes(12));
+    /* fewer rows: the ones left end with what the cache holds of them */
+    frame(&h, rows, 12, nullptr, "the rows in order", 12);
+    frame(&h, rows, 9, nullptr, "three rows fewer", 9);
+    EMB_CHECK(rows_hold_their_boxes(9));
+    EMB_CHECK_EQ_INT(embi_hashmap_len(&state(&h)->adopt_rc), 9);
+    done(&h);
+}
+
+/* What the build reads besides the DOM of the rows changes (their styles through an ancestor, a child left out or brought
+ * back by its style, a pseudo-element, a text beside the rows, the size and place of the host): the rows are built (and
+ * taken or not by comparing their boxes), and the layout equals the full one. */
+EMB_TEST(rows_are_built_when_what_their_build_reads_changed)
+{
+    g_page = k_fast;
+    lh h = make(k_fast);
+    row_spec rows[12];
+    init_rows(rows, 12);
+    embi_element *tree = by_id(&h, "tree");
+    frame(&h, rows, 12, nullptr, "the first rows", 0);
+    frame(&h, rows, 12, nullptr, "the rows built again", 0);
+    frame(&h, rows, 12, nullptr, "the rows built again equal", 12);
+
+    /* a style of a row's element changes through an ancestor's class (an inherited value of the name) */
+    set_attr(&h, tree, "class", "wide");
+    frame(&h, rows, 12, nullptr, "an ancestor's class changed", 0);
+    EMB_CHECK_EQ_INT(state(&h)->adopted, 0);
+    frame(&h, rows, 12, nullptr, "equal rows under the class", 12);
+    /* an inherited value of the host changes: the host is not what it was */
+    set_attr(&h, tree, "style", "font-size:15px");
+    frame(&h, rows, 12, nullptr, "an inherited value of the host's parent changed", 0);
+    EMB_CHECK(until_fast(&h, rows, 12, "equal rows under the new size") != 0);
+    EMB_CHECK(embi_el_remove_attribute(tree, S("style")));
+    frame(&h, rows, 12, nullptr, "the size back", 0);
+    EMB_CHECK(until_fast(&h, rows, 12, "equal rows under the size") != 0);
+
+    /* a child of each row left out by its style, then brought back */
+    set_attr(&h, tree, "class", "nopc");
+    frame(&h, rows, 12, nullptr, "the percentage children left out", 0);
+    frame(&h, rows, 12, nullptr, "equal rows without them", 12);
+    EMB_CHECK(rows_hold_their_boxes(12));
+    set_attr(&h, tree, "class", "");
+    frame(&h, rows, 12, nullptr, "the percentage children back", 0);
+    frame(&h, rows, 12, nullptr, "equal rows with them", 12);
+
+    /* generated content after the names: none is taken without a build while it is there (the build makes its boxes) */
+    set_attr(&h, tree, "class", "ps");
+    frame(&h, rows, 12, nullptr, "generated content after the names", 0);
+    frame(&h, rows, 12, nullptr, "equal rows with generated content", 0);
+    EMB_CHECK_EQ_INT(state(&h)->adopted, 12);
+    set_attr(&h, tree, "class", "");
+    frame(&h, rows, 12, nullptr, "the generated content gone", 0);
+    frame(&h, rows, 12, nullptr, "equal rows again", 12);
+
+    /* a text beside the rows in the host */
+    embi_element *sp = by_id(&h, "spacer");
+    build(&h, rows, 12, nullptr);
+    EMB_CHECK(embi_append_child(&sp->base, &embi_new_text(h.doc, embi_dstr_from_utf8(h.doc->slab, S("text")))->base) ==
+              EMBI_DOM_OK);
+    const uint64_t f0 = fast_now(&h);
+    (void)relayout(&h, "a text in the host");
+    EMB_CHECK(fast_now(&h) == f0);
+    frame(&h, rows, 12, nullptr, "the text gone", 0);
+    EMB_CHECK(until_fast(&h, rows, 12, "equal rows without the text") != 0);
+
+    /* the host's own style changes in the frame of the rows (its box is not what it was) */
+    set_attr(&h, sp, "style", "height:700px");
+    frame(&h, rows, 12, nullptr, "the host's height changed", 0);
+    EMB_CHECK(until_fast(&h, rows, 12, "equal rows in the taller host") != 0);
+
+    /* a sibling before the host moves it, and another item of the column's container changes, in the frame of the rows */
+    embi_element *bar = nullptr;
+    EMB_REQUIRE(embi_dom_create_element(h.doc, S("div"), &bar) == EMBI_DOM_OK);
+    set_attr(&h, bar, "style", "height:7px");
+    EMB_CHECK(embi_pre_insert(&tree->base, &bar->base, &sp->base) == EMBI_DOM_OK);
+    (void)add_child(&h, tree->base.parent->first_child, "span", nullptr, nullptr, "new tab");
+    build(&h, rows, 12, nullptr);
+    (void)relayout(&h, "a sibling before the host and a new tab");
+    EMB_CHECK(until_fast(&h, rows, 12, "equal rows below the sibling") != 0);
+
+    /* the column resized in place, then the rows built again: taken without a build, laid out at the new width */
+    embi_element *dock = embi_as_element(tree->base.parent);
+    for (int w = 150; w <= 190; w += 20) {
+        char st[32];
+        SDL_snprintf(st, sizeof st, "width:%dpx", w);
+        set_attr(&h, dock, "style", st);
+        (void)relayout(&h, "the column resized");
+        frame(&h, rows, 12, nullptr, "equal rows after a resize", 12);
+        EMB_CHECK_EQ_INT(last_kind(&h), EMBI_LU_PAINT);
+    }
+    /* a drag in the frame of the rows: the grid builds the column again, the rows with it */
+    drag(&h, 240);
+    frame(&h, rows, 12, nullptr, "a drag", 0);
+    frame(&h, rows, 12, nullptr, "equal rows after the drag", 0);
+    frame(&h, rows, 12, nullptr, "equal rows after the drag", 12);
+    done(&h);
+}
+
+/* Rows in the counters (an element after them shows the count): none is taken without a build while they are, and the
+ * layout equals the full one's as rows come and go. */
+EMB_TEST(rows_in_the_counters_are_not_taken_without_a_build)
+{
+    static const char *page =
+        "<style>html,body{margin:0} body{font-size:13px} #tree{position:relative;width:240px;height:300px;overflow:auto} "
+        "#spacer{position:relative;height:600px} "
+        ".row{position:absolute;left:0;right:0;height:20px;display:flex;gap:3px;align-items:center} "
+        ".row .pc{width:30%;flex:none} .cnt .row{counter-increment:c} #tail::before{content:counter(c)}</style>"
+        "<div id=tree><div id=spacer></div><p id=tail>rows</p></div>";
+    g_page = page;
+    lh h = make(page);
+    row_spec rows[12];
+    init_rows(rows, 12);
+    for (int f = 0; f < 3; f++) {
+        build(&h, rows, 12, nullptr);
+        (void)relayout(&h, "rows outside the counters");
+    }
+    set_attr(&h, by_id(&h, "tree"), "class", "cnt");
+    const uint64_t f0 = fast_now(&h);
+    for (int f = 0; f < 3; f++) {
+        build(&h, rows, 12, nullptr);
+        (void)relayout(&h, "rows in the counters");
+    }
+    build(&h, rows, 9, nullptr);
+    (void)relayout(&h, "fewer rows in the counters");
+    build(&h, rows, 12, nullptr);
+    (void)relayout(&h, "more rows in the counters");
+    EMB_CHECK(fast_now(&h) == f0);
+    done(&h);
+}
+
+/* ------------------------------------------------------------------ a font that arrives late */
+
+static bool g_font_ready;
+static embi_style_engine *g_font_eng;
+
+/* Serves Ahem (1em advances) for every @font-face source once g_font_ready, and says it has not arrived before. */
+static bool load_late(void *user, embi_str base, embi_str url, uint8_t **data, size_t *len)
+{
+    (void)user;
+    (void)base;
+    (void)url;
+    if (!g_font_ready) {
+        embi_style_font_defer(g_font_eng);
+        return false;
+    }
+    size_t n = 0;
+    void *buf = SDL_LoadFile(EMBER_SOURCE_DIR "/tests/wpt/fonts/Ahem.ttf", &n);
+    if (buf == nullptr) {
+        return false;
+    }
+    *data = buf;
+    *len = n;
+    return true;
+}
+
+/* The layout equals the one a full build gives with the cache off. */
+static bool matches_full(lh *h, const char *what)
+{
+    embi_sb a = {0}, b = {0};
+    embi_layout_dump(h->eng, h->doc, &a);
+    const bool was = embi_lay_cache_enabled();
+    embi_lay_set_cache_enabled(false);
+    state(h)->force_full = true;
+    (void)embi_layout_document(h->eng, h->doc);
+    embi_lay_set_cache_enabled(was);
+    embi_layout_dump(h->eng, h->doc, &b);
+    const bool same = a.len == b.len && memcmp(a.data, b.data, a.len) == 0;
+    if (!same) {
+        printf("  after %s the layout differs from a full one\n", what);
+    }
+    embi_sb_free(&a);
+    embi_sb_free(&b);
+    return same;
+}
+
+/* The rows' font arrives after they were taken without a build for a few frames: the embedder flushes the text of the
+ * layout (embi_layout_flush_text, a full build) in the frame it arrives in, and the frames after it take the rows the build
+ * made, laid out with the font. */
+static void late_font(void)
+{
+    static const char *page =
+        "<style>@font-face{font-family:late;src:url(late.ttf)} html,body{margin:0} body{font-size:13px} "
+        "#tree{position:relative;width:240px;height:300px;overflow:auto} #spacer{position:relative;height:600px} "
+        ".row{position:absolute;left:0;right:0;height:20px;display:flex;gap:3px;align-items:center} "
+        ".row .n{font-family:late,monospace} .row .pc{width:30%;flex:none}</style>"
+        "<div id=tree><div id=spacer></div></div>";
+    embi_incr_set_verify(2);
+    g_fail0 = embi_incr_verify_failures();
+    g_font_ready = false;
+    lh h;
+    memset(&h, 0, sizeof h);
+    h.text = embi_tshim_create();
+    embi_style_callbacks cb = {nullptr, load_late};
+    h.style = embi_style_engine_create(embi_tshim_fonts(h.text), nullptr, &cb);
+    g_font_eng = h.style;
+    h.doc = embi_document_new(true);
+    embi_html_parser *p = embi_html_parser_new(h.doc, nullptr);
+    embi_html_parser_write(p, page, strlen(page));
+    embi_html_parser_end(p);
+    embi_html_parser_destroy(p);
+    char *all = lh_join_styles(page, strlen(page), "");
+    embi_css_hooks hooks = {nullptr, embi_prop_decl_ok, nullptr};
+    embi_css_parse_opts opts = {nullptr, &hooks, EMBI_STR("")};
+    h.sheet = embi_css_sheet_parse((embi_str){all, (uint32_t)strlen(all)}, &opts);
+    SDL_free(all);
+    embi_css_sheet *sheets[1] = {h.sheet};
+    embi_document_set_author_sheets(h.style, h.doc, sheets, 1);
+    embi_style_resolve_document(h.style, h.doc);
+    h.eng = embi_layout_engine_create(h.text, h.style, nullptr);
+    (void)embi_layout_document(h.eng, h.doc);
+
+    row_spec rows[10];
+    init_rows(rows, 10);
+    for (int f = 0; f < 4; f++) {
+        build(&h, rows, 10, nullptr);
+        (void)embi_layout_document(h.eng, h.doc);
+    }
+    EMB_CHECK(state(&h)->oof_fast_kids >= 10u);
+    const embi_box *n0 = (const embi_box *)embi_as_element(g_rows[0]->base.first_child)->box;
+    EMB_REQUIRE(n0 != nullptr && n0->frag != nullptr);
+    const float w0 = n0->frag->w;
+    /* the font arrives: the sheets register their faces again (the document is restyled), in the frame of the rows */
+    g_font_ready = true;
+    embi_document_set_author_sheets(h.style, h.doc, sheets, 1);
+    embi_layout_flush_text(h.eng, h.doc);
+    embi_style_resolve_document(h.style, h.doc);
+    build(&h, rows, 10, nullptr);
+    (void)embi_layout_document(h.eng, h.doc);
+    const embi_box *n1 = (const embi_box *)embi_as_element(g_rows[0]->base.first_child)->box;
+    EMB_REQUIRE(n1 != nullptr && n1->frag != nullptr);
+    printf("  the first name %.1fpx wide before the font, %.1fpx after\n", (double)w0, (double)n1->frag->w);
+    EMB_CHECK(n1->frag->w != w0);
+    const uint64_t f0 = state(&h)->oof_fast_kids;
+    for (int f = 0; f < 3; f++) {
+        build(&h, rows, 10, nullptr);
+        (void)embi_layout_document(h.eng, h.doc);
+    }
+    EMB_CHECK(state(&h)->oof_fast_kids > f0);
+    EMB_CHECK(matches_full(&h, "the font arrived"));
+    done(&h);
+}
+
+EMB_TEST(rows_taken_without_a_build_are_laid_out_with_a_font_that_arrives_late)
+{
+    late_font();
 }
 
 EMB_TEST_MAIN()

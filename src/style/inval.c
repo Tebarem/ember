@@ -168,7 +168,10 @@ static void iv_add(embi_ivset *iv, int kind, embi_atom a, uint8_t mask, embi_ato
     embi_hashmap_get(&iv->names, k, &old);
     embi_hashmap_put(&iv->names, k, old | mask);
     if (kind == IVK_ATTR) {
-        embi_hashmap_put(&iv->attrs, l, 1);
+        /* (1: named in a compound without a type selector, 2: in one with a type selector) */
+        uint64_t u = 0;
+        embi_hashmap_get(&iv->attrs, l, &u);
+        embi_hashmap_put(&iv->attrs, l, u | (tag != 0 ? 2u : 1u));
     }
     if ((mask & EMBI_IVM_DESC) != 0) {
         uint64_t id = 0;
@@ -882,28 +885,76 @@ static bool attr_layout_neutral(const embi_docstate *ds, embi_str a)
     return attr_name_neutral(a);
 }
 
-bool embi_inval_attr_reaches_below(embi_docstate *ds, embi_atom local)
+/* What ancattr holds of an attribute name besides EMBI_REACH_* (4, so that an entry is never 0): only compounds with a type
+ * selector name it, so what it reaches depends on the type of the element (an entry keyed by the name and the type). */
+#define REACH_TYPED 8u
+
+uint32_t embi_inval_attr_reach(embi_docstate *ds, const embi_element *el, embi_atom local)
 {
     embi_style_engine *e = ds->eng;
     ensure(ds);
     if (ds->anc_gen != e->iv_gen) {
         embi_hashmap_clear(&ds->ancattr);
+        memset(ds->ancfront, 0, sizeof ds->ancfront);
         ds->anc_gen = e->iv_gen;
     }
+    /* attr() in a declaration reads any attribute of the element whose value uses it (attr_layout_neutral): not cached, it
+     * can come with a style attribute */
+    const uint32_t fn = ds->author.has_attrfn || e->user.has_attrfn || e->attrfn_inline ? EMBI_REACH_SELF : 0u;
+    const embi_atom tag = el != nullptr ? el->base.name : 0;
+    const uint32_t fi = (local + tag * 7u) & 63u;
+    if (ds->ancfront[fi].a == local && ds->ancfront[fi].t == tag && local != 0) {
+        return ds->ancfront[fi].r | fn;
+    }
     uint64_t v = 0;
-    if (embi_hashmap_get(&ds->ancattr, local, &v)) {
-        return v == 1;
+    if (!embi_hashmap_get(&ds->ancattr, local, &v)) {
+        /* attr() reads the attributes of the element whose value uses it, never those of an ancestor: the children see what
+         * it gave through the element's style. The class and the id are always part of the identity, and the style attribute
+         * is the element's own declarations. Any other attribute that is neutral (no hint, box build or state reads it) and
+         * that no selector names changes nothing of the element's style (embi_inval_attr restyles nothing for it); one that
+         * only compounds with a type selector name (abbr[title]) changes the styles of elements of those types alone
+         * (embi_inval_attr looks it up by the element's type: iv_lookup_f). */
+        const embi_str ln = embi_atom_str(local);
+        const uint32_t own = name_is(ln, "style") ? EMBI_REACH_SELF : 0u;
+        if (!attr_name_neutral(ln) || name_is(ln, "class") || name_is(ln, "id")) {
+            v = EMBI_REACH_SELF | EMBI_REACH_BELOW;
+        } else {
+            const embi_atom l = embi_sel_lower_atom(local);
+            uint64_t u = 0, w = 0;
+            embi_hashmap_get(&e->iv.attrs, l, &u);
+            embi_hashmap_get(&ds->iv.attrs, l, &w);
+            u |= w;
+            v = (u & 1u) != 0 ? EMBI_REACH_SELF | EMBI_REACH_BELOW : (u & 2u) != 0 ? REACH_TYPED | own : own;
+        }
+        embi_hashmap_put(&ds->ancattr, local, v | 4u);
     }
-    /* attr() reads the attributes of the element whose value uses it, never those of an ancestor: the children see what it
-     * gave through the element's style. The class and the id are always part of the identity. */
-    const embi_str ln = embi_atom_str(local);
-    bool r = !attr_name_neutral(ln) || name_is(ln, "class") || name_is(ln, "id");
-    if (!r) {
-        embi_atom l = embi_sel_lower_atom(local);
-        r = embi_hashmap_get(&e->iv.attrs, l, &v) || embi_hashmap_get(&ds->iv.attrs, l, &v);
+    uint32_t r = (uint32_t)(v & 3u);
+    if ((v & REACH_TYPED) != 0) {
+        if (el == nullptr) {
+            r = EMBI_REACH_SELF | EMBI_REACH_BELOW;
+        } else {
+            const uint64_t key = (1ull << 63) | ((uint64_t)tag << 32) | local;
+            uint64_t t = 0;
+            if (!embi_hashmap_get(&ds->ancattr, key, &t)) {
+                const uint64_t kt = ivkey_typed(IVK_ATTR, embi_sel_lower_atom(local), embi_sel_lower_atom(tag));
+                uint64_t x = 0, y = 0;
+                embi_hashmap_get(&e->iv.names, kt, &x);
+                embi_hashmap_get(&ds->iv.names, kt, &y);
+                t = ((x | y) != 0 ? EMBI_REACH_SELF | EMBI_REACH_BELOW : 0u) | 4u;
+                embi_hashmap_put(&ds->ancattr, key, t);
+            }
+            r |= (uint32_t)(t & 3u);
+        }
     }
-    embi_hashmap_put(&ds->ancattr, local, r ? 1u : 2u);
-    return r;
+    ds->ancfront[fi].a = local;
+    ds->ancfront[fi].t = tag;
+    ds->ancfront[fi].r = (uint8_t)r;
+    return r | fn;
+}
+
+bool embi_inval_attr_reaches_below(embi_docstate *ds, embi_atom local)
+{
+    return (embi_inval_attr_reach(ds, nullptr, local) & EMBI_REACH_BELOW) != 0;
 }
 
 void embi_inval_attr(embi_docstate *ds, embi_element *el, uint8_t ns, embi_atom ns_uri, embi_atom local, embi_dstr old,

@@ -324,7 +324,8 @@ typedef struct embi_ivfs {
 typedef struct embi_ivset {
     embi_hashmap names;
     embi_hashmap dfeat;              /* CF1: names key -> 1 + index in fs of the subjects of its EMBI_IVM_DESC rules */
-    embi_hashmap attrs;              /* the attribute names (lowered atoms) a selector reads, whatever the type of element */
+    embi_hashmap attrs;              /* the attribute names (lowered atoms) a selector reads -> 1 when a compound without a type
+                                        selector names it, 2 when one with a type selector does (both: 3) */
     EMBI_VEC(embi_ivfs) fs;          /* CF1 */
     uint32_t ufs[EMBI_USTATE_COUNT]; /* CF1: 1 + index in fs for the EMBI_IVM_DESC rules of ustate (0: none) */
     uint32_t flags;   /* EMBI_IVF_* */
@@ -378,9 +379,14 @@ typedef struct embi_docstate {
     uint8_t pseudo_cls;         /* CF1: and the worst class (EMBI_SCH_*) of those changes */
     bool pseudo_differs;        /* scratch of enter_element in the verifying pass: one of them differs by content */
     embi_ivset iv;              /* the invalidation info of the author sheets */
-    embi_hashmap ancattr;       /* attribute atom -> 1 when it can change what rules match below the element, else 2
-                                   (embi_inval_attr_reaches_below), valid while anc_gen is the engine's iv_gen */
+    embi_hashmap ancattr;       /* attribute atom (and, for one only typed compounds name, atom and element type) -> what it
+                                   reaches (embi_inval_attr_reach), valid while anc_gen is the engine's iv_gen */
     uint32_t anc_gen;
+    struct {
+        embi_atom a; /* 0: empty */
+        embi_atom t; /* the element's type (0: none given) */
+        uint8_t r;   /* EMBI_REACH_* */
+    } ancfront[64];             /* a front of ancattr by the atom and the type (cleared with it) */
     embi_hashmap dmap;          /* element -> EMBI_IVD_* bits: restyle needed, or something below needs it */
     embi_hashmap cmap;          /* element -> index + 1 in chg (the tracked changes) */
     EMBI_VEC(embi_style_chg) chg;
@@ -492,6 +498,8 @@ struct embi_style_engine {
     embi_sctx sc;
     embi_bloom bloom;
     embi_share_slot cache[EMBI_STYLE_CACHE_SLOTS];
+    uint64_t cache_key[EMBI_STYLE_CACHE_SLOTS]; /* the key of each slot of cache that holds a style (0 for the others): a lookup
+                                                 * reads one line for the ways of a set, not one line of each slot */
     embi_mcache_slot mcache[EMBI_MCACHE_SLOTS];
     uint64_t mcache_hits, mcache_misses;
     bool share_used, mcache_used;             /* some slot of cache or mcache may be filled */
@@ -547,6 +555,10 @@ struct embi_style_engine {
     /* WPTASAN: the restyle that apply runs in (embi_style_anim_pass, embi_style_anim_own_change) */
     uint64_t pass_no;             /* counts the resolve passes */
     uint8_t own_change;           /* EMBI_OWN_*: why the element being styled is restyled */
+    /* The partial walk's hint: the parent of the element it enters contains no element in a user-action state (so neither
+     * does the element: state_relevant), and what embi_style_enter_element found of the element it entered last. */
+    bool state_out_parent;
+    bool state_out_el;
     uint32_t debug_poison_reads;  /* WPTASAN test hook (embi_style_debug_poison_reads) */
     /* The frame stack of the partial walk (inval_walk.c), kept from pass to pass (nullptr while a pass holds it) */
     void *pw_st;

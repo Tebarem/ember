@@ -774,6 +774,8 @@ void embi_animator_reset(embi_animator *an)
     embi_hashmap_clear(&an->motion[0]);
     embi_hashmap_clear(&an->motion[1]);
     embi_hashmap_clear(&an->decl);
+    embi_vec_clear(&an->declv);
+    an->decl_ix = 0;
     an->nsheets = 0;
     an->want = false;
     an->time = 0.0;
@@ -799,6 +801,7 @@ void embi_animator_free(embi_animator *an)
     embi_hashmap_free(&an->motion[0]);
     embi_hashmap_free(&an->motion[1]);
     embi_hashmap_free(&an->decl);
+    embi_vec_free(&an->declv);
     embi_hashmap_free(&an->ids);
     embi_vec_free(&an->zombies);
     embi_free(an->easings, sizeof(an->easings[0]) * an->capeasings);
@@ -1160,11 +1163,22 @@ static bool moved(const embi_animator *an, const embi_node *n)
            (embi_hashmap_len(&an->motion[1]) > 0 && embi_hashmap_get(&an->motion[1], k, &v));
 }
 
-static bool declared_in_pass(const embi_animator *an, const embi_node *n, uint64_t pass)
+/* Puts the elements noted since the last call into an->decl. */
+static void decl_index(embi_animator *an)
+{
+    for (; an->decl_ix < an->declv.len; an->decl_ix++) {
+        embi_hashmap_put(&an->decl, (uint64_t)(uintptr_t)an->declv.data[an->decl_ix], 0);
+    }
+}
+
+static bool declared_in_pass(embi_animator *an, const embi_node *n, uint64_t pass)
 {
     uint64_t v = 0;
-    return an->decl_pass == pass && embi_hashmap_len(&an->decl) > 0 &&
-           embi_hashmap_get(&an->decl, (uint64_t)(uintptr_t)n, &v);
+    if (an->decl_pass != pass) {
+        return false;
+    }
+    decl_index(an);
+    return embi_hashmap_len(&an->decl) > 0 && embi_hashmap_get(&an->decl, (uint64_t)(uintptr_t)n, &v);
 }
 
 /* Records why el is restyled in the running pass (inside apply). */
@@ -1181,9 +1195,11 @@ static void decl_note(embi_animator *an, embi_style_engine *e, const embi_elemen
     }
     if (an->decl_pass != pass) {
         embi_hashmap_clear(&an->decl);
+        embi_vec_clear(&an->declv);
+        an->decl_ix = 0;
         an->decl_pass = pass;
     }
-    embi_hashmap_put(&an->decl, (uint64_t)(uintptr_t)el, 0);
+    embi_vec_push(&an->declv, el);
 }
 
 /* The base properties of an animated element that changed with its own inputs in this pass (its children's PARENT check). */
@@ -1206,7 +1222,7 @@ typedef enum inh_mode { INH_KEEP = 0, INH_DROP, INH_PARENT } inh_mode;
 
 /* See above. For INH_PARENT, *pst is the parent's state. The DOM tree is the flat tree: the engine has no shadow roots or
  * slots. */
-static inh_mode inherited_mode(const embi_animator *an, embi_style_engine *e, const embi_element *el, el_state **pst)
+static inh_mode inherited_mode(embi_animator *an, embi_style_engine *e, const embi_element *el, el_state **pst)
 {
     if (embi_hashmap_len(&an->motion[0]) + embi_hashmap_len(&an->motion[1]) == 0) {
         return INH_KEEP;
@@ -2181,12 +2197,15 @@ static const embi_style *hook_apply(void *user, embi_style_engine *e, embi_eleme
         debug_poison_check(an, st, el, base);
     }
     const embi_style *pending_release = nullptr; /* the old parent style, released once do_transitions has used it */
-    bool css_decl = has_css_animation(base);
+    /* (a style whose animation and transition properties are the initial ones declares neither) */
+    const bool plain = embi_style_anim_plain(e, base);
+    const bool css_decl = !plain && has_css_animation(base);
+    const bool trans_decl = !plain && has_transition(base);
     if (!an->declared) {
         /* The animation properties live in one interned group: a group seen without a declaration is not looked at again. */
         const void *g = embi_style_group_key(base, EMBI_PROP_transition_duration);
         if (g == nullptr || g != an->plain_anim) {
-            if (css_decl || has_transition(base)) {
+            if (css_decl || trans_decl) {
                 an->declared = true;
             } else {
                 an->plain_anim = g;
@@ -2203,7 +2222,7 @@ static const embi_style *hook_apply(void *user, embi_style_engine *e, embi_eleme
         uint64_t k = (uint64_t)(uintptr_t)el;
         bool had = embi_hashmap_len(&an->pstyle) > 0 && embi_hashmap_get(&an->pstyle, k, &pv);
         old_parent = had ? (const embi_style *)(uintptr_t)pv : nullptr;
-        if (has_transition(base) && !is_root) {
+        if (trans_decl && !is_root) {
             if (parent != old_parent) {
                 embi_style_retain(parent);
                 embi_hashmap_put(&an->pstyle, k, (uint64_t)(uintptr_t)parent);
@@ -2217,7 +2236,7 @@ static const embi_style *hook_apply(void *user, embi_style_engine *e, embi_eleme
         }
     }
     if (st == nullptr) {
-        bool trans = old_slot != nullptr && has_transition(base) && !same_content(old_slot, base);
+        bool trans = old_slot != nullptr && trans_decl && !same_content(old_slot, base);
         if (!css_decl && !trans) {
             if (pending_release != nullptr) {
                 embi_style_release(an->se, pending_release);
@@ -2236,7 +2255,7 @@ static const embi_style *hook_apply(void *user, embi_style_engine *e, embi_eleme
     bool ctx_ready = false;
 
     if (base_changed) {
-        if (old_base != nullptr && (has_transition(base) || st->trans.n > 0)) {
+        if (old_base != nullptr && (trans_decl || st->trans.n > 0)) {
             do_transitions(an, e, st, el, old_base, base, parent, old_parent);
         }
         css_reconcile(an, st, el, base);
@@ -2393,6 +2412,9 @@ static void hook_gone(void *user, embi_element *el)
         uint64_t k = (uint64_t)(uintptr_t)el, pv = 0;
         embi_hashmap_remove(&an->motion[0], k);
         embi_hashmap_remove(&an->motion[1], k);
+        /* The pass's notes may still be read later in it (between two elements of a partial pass as well as inside one's
+         * restyle): they are indexed, so the list holds no pointer to el and its entry goes. Each note is indexed once. */
+        decl_index(an);
         embi_hashmap_remove(&an->decl, k);
         if (embi_hashmap_get(&an->pstyle, k, &pv)) {
             embi_hashmap_remove(&an->pstyle, k);

@@ -7,7 +7,9 @@
  * values and generated content, with the lists built again equal, or changed in one of those, between the passes. The
  * counter of the shortcut (embi_style_stats.share_xhits) says it was taken. After each pass the per-element mask of the stored
  * pseudo-element styles (embi_docstate.pmask, which restyles and releases look up instead of each kind) names exactly the
- * styles stored, all of elements in the document.
+ * styles stored, all of elements in the document. The identity of an element in the sharing key holds only the attributes a
+ * rule that can match it reads (the cascades a pass costs, embi_style_stats.share_misses, say what was shared), and the
+ * restyle asks the state hook nothing below an element that contains no element in a state (the calls are counted).
  */
 #include "emb_test.h"
 
@@ -429,6 +431,191 @@ EMB_TEST(an_equal_list_built_again_costs_no_cascade)
     set_attr(&f, root, "style", "--c:red;--w:12px");
     EMB_CHECK(rebuild_misses(&f, list, rows, 16, &x) > sel);
     EMB_CHECK_EQ_INT((long long)rebuild_misses(&f, list, rows, 16, &x), (long long)sel);
+    EMB_CHECK(embi_incr_verify_failures() == fail0);
+    destroy(&f);
+    embi_incr_set_verify(0);
+}
+
+/* ------------------------------------------------------------------ what an element's identity holds */
+
+/* Puts 16 rows (a div with attribute attr set to a value of its own, and a span in it) in a list resolved before, and resolves
+ * them in one pass: gives the cascades of the pass. Every style is checked against a full restyle (counting mode); *pdiff
+ * gets whether the rows' styles (or, with pe, their pseudo-element styles) differ from row to row. */
+static const char *g_row_tag = "div";
+
+static uint64_t row_cascades(const char *css, const char *attr, const char *fmt, embi_sel_pseudo pe, bool *pdiff)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fail0 = embi_incr_verify_failures();
+    fx f = make("<div id=list></div>", css);
+    embi_style_track(f.eng, f.doc, true);
+    embi_style_resolve_document(f.eng, f.doc);
+    embi_element *list = by_id(&f, "list");
+    embi_element *rows[16];
+    for (uint32_t i = 0; i < 16; i++) {
+        rows[i] = add(&f, list, g_row_tag, "r", nullptr);
+        char v[48];
+        SDL_snprintf(v, sizeof v, fmt, i);
+        set_attr(&f, rows[i], attr, v);
+        (void)add(&f, rows[i], "span", "n", "x");
+    }
+    embi_style_stats s0, s1;
+    embi_style_engine_stats(f.eng, &s0);
+    embi_style_resolve_document(f.eng, f.doc);
+    embi_style_engine_stats(f.eng, &s1);
+    *pdiff = false;
+    for (uint32_t i = 1; i < 16; i++) {
+        const embi_style *a = pe == EMBI_PE_NONE ? rows[i - 1]->style : embi_style_get(f.eng, rows[i - 1], pe);
+        const embi_style *b = pe == EMBI_PE_NONE ? rows[i]->style : embi_style_get(f.eng, rows[i], pe);
+        *pdiff = *pdiff || a != b;
+    }
+    EMB_CHECK(embi_incr_verify_failures() == fail0);
+    destroy(&f);
+    embi_incr_set_verify(0);
+    return s1.share_misses - s0.share_misses;
+}
+
+/* An attribute that nothing reads (a title, a data-* attribute no selector names) is not part of an element's identity for
+ * sharing: rows that differ in it alone share one cascade within a pass. One that a selector names, the style attribute and
+ * any attribute while a declaration reads attr() are: rows that differ in it are cascaded each, and get their own styles. */
+EMB_TEST(attributes_nothing_reads_do_not_keep_elements_from_sharing_a_style)
+{
+    static const char *plain = ".r{color:red;display:flex} .n{color:blue}";
+    bool diff = false;
+    uint64_t n = row_cascades(plain, "title", "a/long/path/to/row/%u", EMBI_PE_NONE, &diff);
+    printf("  rows that differ in a title: %llu cascades\n", (unsigned long long)n);
+    EMB_CHECK(n <= 3u && !diff);
+    /* (a selector of the UA sheet names the title of an abbr: abbrs that differ in it are cascaded each) */
+    g_row_tag = "abbr";
+    n = row_cascades(plain, "title", "a/long/path/to/row/%u", EMBI_PE_NONE, &diff);
+    g_row_tag = "div";
+    printf("  abbrs that differ in a title: %llu cascades\n", (unsigned long long)n);
+    EMB_CHECK(n >= 16u);
+    n = row_cascades(plain, "data-path", "row-%u", EMBI_PE_NONE, &diff);
+    printf("  rows that differ in a data-* attribute no selector names: %llu cascades\n", (unsigned long long)n);
+    EMB_CHECK(n <= 3u && !diff);
+    /* named by a selector: on the row, and above an element it matches */
+    n = row_cascades(".r{color:red} [data-path='row-3']{color:green} .n{color:blue}", "data-path", "row-%u", EMBI_PE_NONE,
+                     &diff);
+    printf("  a data-* attribute a selector names: %llu cascades\n", (unsigned long long)n);
+    EMB_CHECK(n >= 16u && diff);
+    n = row_cascades(".r{color:red} [title='a/long/path/to/row/5'] .n{color:green}", "title", "a/long/path/to/row/%u",
+                     EMBI_PE_NONE, &diff);
+    printf("  a title a selector names above the spans: %llu cascades\n", (unsigned long long)n);
+    EMB_CHECK(n >= 16u);
+    /* the style attribute */
+    n = row_cascades(plain, "style", "padding-left:%upx", EMBI_PE_NONE, &diff);
+    printf("  rows that differ in their style attribute: %llu cascades\n", (unsigned long long)n);
+    EMB_CHECK(n >= 16u && diff);
+    /* attr() reads the attribute of the element whose declaration uses it */
+    n = row_cascades(".r{color:red;width:attr(data-path px)}", "data-path", "%u", EMBI_PE_NONE, &diff);
+    printf("  a data-* attribute attr() reads: %llu cascades\n", (unsigned long long)n);
+    EMB_CHECK(n >= 16u && diff);
+}
+
+/* ------------------------------------------------------------------ the state hook */
+
+static uint32_t g_state_calls;
+
+static bool counting_state(void *user, embi_element *el, embi_sel_pc pc)
+{
+    g_state_calls++;
+    return hover_state(user, el, pc);
+}
+
+/* While an element is in a user-action state, the restyle asks whether each restyled element is or contains one (the
+ * sharing cache is not used for those): below an element that contains none, it does not ask again. The styles equal a full
+ * restyle's when the hovered element is outside the list, in a row, and moves between rows. */
+EMB_TEST(the_state_hook_is_not_asked_below_an_element_that_contains_no_state)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fail0 = embi_incr_verify_failures();
+    fx f = make(k_page, k_css);
+    embi_sel_hooks hooks = {nullptr, counting_state};
+    embi_style_set_sel_hooks(f.eng, &hooks);
+    embi_style_set_state_idle(f.eng, idle_state);
+    g_idle_hook = true;
+    g_hovered = nullptr;
+    embi_style_track(f.eng, f.doc, true);
+    embi_element *list = by_id(&f, "list");
+    row_spec rows[16];
+    for (uint32_t i = 0; i < 16; i++) {
+        rows[i] = (row_spec){0, (uint8_t)i, 0, (uint8_t)(i % 3u), 3, 0};
+    }
+    build_list(&f, list, rows, 16);
+    embi_style_resolve_document(f.eng, f.doc);
+    /* the hovered element is the paragraph after the list */
+    flip_hover(&f, by_id(&f, "after"));
+    embi_style_resolve_document(f.eng, f.doc);
+    uint32_t nel = 0;
+    for (int it = 0; it < 4; it++) {
+        build_list(&f, list, rows, 16);
+        nel = 0;
+        for (embi_node *x = &list->base; x != nullptr; x = embi_next_in_tree(&list->base, x)) {
+            nel += x->type == EMBI_NODE_ELEMENT && x != &list->base ? 1u : 0u;
+        }
+        g_state_calls = 0;
+        embi_incr_set_verify(0); /* (the full restyle that checks a pass asks for every element) */
+        embi_style_resolve_document(f.eng, f.doc);
+        embi_incr_set_verify(2);
+        printf("  %u elements restyled with a state outside the list: the hook asked %u times\n", nel, g_state_calls);
+        /* (five states for each row, none below it; the cascades of the rows read :hover in their rules) */
+        EMB_CHECK(g_state_calls < nel);
+    }
+    /* the hovered element in a row, then in another, the list built again each time */
+    for (int it = 0; it < 6; it++) {
+        build_list(&f, list, rows, 16);
+        embi_element *row = embi_as_element(list->base.first_child);
+        for (int k = 0; k < it * 2 && row->base.next != nullptr; k++) {
+            row = embi_as_element(row->base.next);
+        }
+        flip_hover(&f, it % 3 == 2 ? row : embi_as_element(row->base.first_child));
+        embi_style_resolve_document(f.eng, f.doc);
+        EMB_CHECK(pmask_exact(&f, &nel));
+    }
+    flip_hover(&f, nullptr);
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK(embi_incr_verify_failures() == fail0);
+    g_hovered = nullptr;
+    destroy(&f);
+    embi_incr_set_verify(0);
+}
+
+/* ------------------------------------------------------------------ generated content and the sharing cache */
+
+/* An element restyled in place to a style a sibling stored in the cache, whose element generates no pseudo-element, drops the
+ * generated content it had (its stored pseudo-element styles go); one restyled to a stored style that generates keeps or
+ * gains it. */
+EMB_TEST(an_element_restyled_to_a_shared_style_without_generated_content_drops_its_own)
+{
+    embi_incr_set_verify(2);
+    const uint32_t fail0 = embi_incr_verify_failures();
+    fx f = make("<div id=l><span class=x>a</span><span class=y>b</span><span class=x>c</span></div>",
+                ".x{color:red} .y{color:red} .x::before{content:'>'} .x::after{content:'<'}");
+    embi_style_track(f.eng, f.doc, true);
+    embi_style_resolve_document(f.eng, f.doc);
+    embi_element *l = by_id(&f, "l");
+    embi_element *a = embi_as_element(l->base.first_child);
+    embi_element *c = embi_as_element(l->base.last_child);
+    EMB_CHECK(embi_style_generated(f.eng, a, EMBI_PE_BEFORE) != nullptr);
+    EMB_CHECK(embi_style_generated(f.eng, a, EMBI_PE_AFTER) != nullptr);
+    uint32_t n = 0;
+    for (int it = 0; it < 4; it++) {
+        set_attr(&f, a, "class", "y");
+        set_attr(&f, c, "class", "y");
+        embi_style_resolve_document(f.eng, f.doc);
+        EMB_CHECK(embi_style_generated(f.eng, a, EMBI_PE_BEFORE) == nullptr);
+        EMB_CHECK(embi_style_generated(f.eng, a, EMBI_PE_AFTER) == nullptr);
+        EMB_CHECK(embi_style_generated(f.eng, c, EMBI_PE_BEFORE) == nullptr);
+        EMB_CHECK(embi_style_generated_kinds(f.eng, a) == 0);
+        EMB_CHECK(pmask_exact(&f, &n));
+        set_attr(&f, a, "class", "x");
+        set_attr(&f, c, "class", "x");
+        embi_style_resolve_document(f.eng, f.doc);
+        EMB_CHECK(embi_style_generated(f.eng, a, EMBI_PE_BEFORE) != nullptr);
+        EMB_CHECK(embi_style_generated(f.eng, c, EMBI_PE_AFTER) != nullptr);
+        EMB_CHECK(pmask_exact(&f, &n));
+    }
     EMB_CHECK(embi_incr_verify_failures() == fail0);
     destroy(&f);
     embi_incr_set_verify(0);

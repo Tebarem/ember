@@ -420,6 +420,11 @@ typedef struct embi_lay_doc {
     uint64_t adopt_total, adopted_boxes; /* ... since the state was made, and their boxes */
     uint64_t adopt_in_place; /* ... of them the old child at the new one's place (no index of the digests was made for it) */
     bool adopt_same;                     /* every child of that update took the old child at its place */
+    embi_hashmap adopt_rc;               /* box with a digest -> its recipe (adopt.c), for taking it back without a build */
+    size_t adopt_rc_bytes;               /* ... the bytes of the recipes */
+    void *adopt_scr;                     /* the lists adopt.c works with (kept between updates) */
+    uint64_t oof_fast;                   /* hosts whose new children all took old ones without a build (embi_lay_oof_fast) */
+    uint64_t oof_fast_kids;              /* ... and those children */
     uint64_t grid_row_skips; /* grid items whose measuring layout the row sizing did without (grid.c row_skip) */
     struct embi_lay_chg *chg; /* what the runs changed since the paint module last looked (lchange.c) */
 } embi_lay_doc;
@@ -1107,6 +1112,8 @@ void embi_lay_abspos_ifc(embi_lctx *c, embi_box *b, float sx, float sy);
  * the layout cache keeps of it and of the boxes above it stay valid when only its children change (embi_lay_rebuild_oof).
  * Its layout marks it EMBI_TF_OOFHOST when it is one. */
 bool embi_lay_oof_host(const embi_box *b);
+/* What embi_lay_oof_host asks of each child of the host. */
+bool embi_lay_oof_child(const embi_box *k);
 /* Records the children of the host b (embi_lay_oof_host) with the static position sx, sy (as embi_lay_abspos_at). */
 void embi_lay_abspos_host(embi_lctx *c, embi_box *b, float sx, float sy);
 /* Places the recorded out-of-flow boxes, applies the relative offsets, stores the sticky data and
@@ -1129,6 +1136,29 @@ bool embi_lay_rebuild_element(embi_lctx *c, embi_element *el, embi_box *old);
  * but for the elements of its boxes. */
 enum { EMBI_OOF_NONE = 0, EMBI_OOF_FAILED, EMBI_OOF_REBUILT, EMBI_OOF_KEPT, EMBI_OOF_SAME };
 int embi_lay_rebuild_oof(embi_lctx *c, embi_element *el, embi_box *old);
+/* The checks of embi_lay_rebuild_element that come before the build (and the one thing they set, ld->abs_gone): false when
+ * the box of el cannot be built again in place of old. */
+bool embi_lay_rebuild_pre(embi_lctx *c, embi_element *el, embi_box *old);
+/* box.c, for the recipes of adopt.c. What the build does with el from its style and name alone: 1 when it makes no box
+ * and builds nothing below (display: none), 0 when it makes boxes that read no state of the build or of the page beyond
+ * the element, its style and its subtree (no counter, list item, display: contents, generated content or image content, no
+ * pseudo-element box, not an input, button, br, wbr, ol or fieldset), -1 otherwise. */
+int embi_lay_build_plain(embi_lctx *c, embi_element *el);
+/* el is an SVG foreignObject (its boxes are an svg root's children, found by a walk that reads the styles of the SVG
+ * elements on the way). */
+bool embi_lay_build_fo(const embi_element *el);
+/* The host el's own box (old, kept by embi_lay_rebuild_oof) is what a build gives it, whatever its children (all out of
+ * flow): a plain element (embi_lay_build_plain) of the same style, a block with inline content and no pseudo-element. */
+bool embi_lay_oof_fast_host(embi_lctx *c, embi_element *el, const embi_box *old);
+/* The longest text box (embi_lay_set_text_max). */
+uint32_t embi_lay_text_max(void);
+/* adopt.c. embi_lay_rebuild_oof without a build: when every element child of el is equal to an old child of old (the
+ * digest) and its boxes are what a build of it would give (the recipe kept with the old child: the same styles, and
+ * nothing else the build reads), old keeps those children, as the build and embi_lay_oof_adopt would leave it. Returns
+ * EMBI_OOF_KEPT or EMBI_OOF_SAME then, else EMBI_OOF_NONE with nothing changed. */
+int embi_lay_oof_fast(embi_lctx *c, embi_element *el, embi_box *old);
+/* Turns embi_lay_oof_fast on or off (on by default; for tests comparing it with the build). */
+void embi_lay_set_oof_fast_enabled(bool on);
 /* box.c. Gives box b back to the box arena: the next box built takes its memory. Only for a box nothing can have seen: one a
  * build of this plan made and dropped before any layout, paint, cache or record knew of it (the new host of
  * embi_lay_rebuild_oof, the new children adopt.c dropped for old ones). Its children are not given back with it. */
@@ -1137,7 +1167,7 @@ void embi_lay_box_recycle(embi_lay_doc *ld, embi_box *b);
  * takes, in which each new child whose element subtree and boxes equal an old child's is that old child (its boxes take the
  * new elements, and the layout cache keeps their entries), and ends the entries of the old children nothing took. Records
  * the digest of the element subtree of each new child it keeps (see adopt.c). */
-embi_box *embi_lay_oof_adopt(embi_lay_doc *ld, embi_box *olds, embi_box *news);
+embi_box *embi_lay_oof_adopt(embi_lctx *c, embi_box *olds, embi_box *news);
 /* Forgets the digest of b (its box subtree changed, or it went), or of b and every box above it. */
 void embi_lay_adopt_forget(embi_lay_doc *ld, const embi_box *b);
 void embi_lay_adopt_forget_up(embi_lay_doc *ld, const embi_box *b);

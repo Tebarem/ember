@@ -651,4 +651,59 @@ EMB_TEST(layout_changes_of_children_keep_out_the_other_children)
     lh_free(&h);
 }
 
+/* A child that the layout cache gives back to a parent laid out again is linked into the parent's new fragment: that is the
+ * placing the record leaves out, also for a child whose fragment the final pass changes in place (a relative offset, the
+ * out-of-flow box appended to it) and whose record is compared at the end. Its own change is still in the record. */
+EMB_TEST(layout_changes_leave_out_a_kept_child_linked_into_a_new_parent)
+{
+    lh h = lh_make("<div id=p><div id=c><div id=c1>text</div></div>"
+                   "<div id=e><div id=e1>more</div><div id=e2>abs</div></div><div id=d>one</div></div>",
+                   "#p{width:300px;display:flex;flex-direction:column} #c{position:relative;top:2px} #e{position:relative} #e2{position:absolute;top:0;right:0}"
+                   " #c.t{top:5px}");
+    snapv old = {0}, now = {0};
+    tally t = {0};
+    uint32_t snaps = 0;
+    (void)embi_layout_changes_clear(h.eng, h.doc);
+    take(&h, &old);
+    for (int step = 0; step < 12; step++) {
+        char css[32];
+        snprintf(css, sizeof css, "height:%dpx", 10 + 3 * step);
+        const embi_box *bc = (const embi_box *)lh_id(&h, "c")->box, *be = (const embi_box *)lh_id(&h, "e")->box;
+        EMB_REQUIRE(embi_el_set_attribute(lh_id(&h, "d"), S("style"), embi_dstr_from_utf8(h.doc->slab, S(css))) == EMBI_DOM_OK);
+        if (step == 7) {
+            set_class(&h, lh_id(&h, "c"), "t"); /* c's own offset: c in the record */
+        }
+        lh_relayout(&h);
+        take(&h, &now);
+        check(&h, &old, &now, &t, step);
+        embi_layout_changes_stats st;
+        embi_layout_changes_stats_get(h.eng, h.doc, &st);
+        EMB_CHECK(!st.all);
+        snaps += st.snaps;
+        EMB_CHECK(self_of(&h, "p"));
+        if (step == 7) {
+            EMB_CHECK(self_of(&h, "c"));
+        } else {
+            /* the same boxes, not in the record: their children are not either */
+            EMB_CHECK((const embi_box *)lh_id(&h, "c")->box == bc);
+            EMB_CHECK((const embi_box *)lh_id(&h, "e")->box == be);
+            EMB_CHECK_EQ_INT((int)change_of_id(&h, "c"), EMBI_LCH_MOVED);
+            EMB_CHECK_EQ_INT((int)change_of_id(&h, "e"), EMBI_LCH_MOVED);
+            EMB_CHECK_EQ_INT((int)change_of_id(&h, "c1"), EMBI_LCH_KEPT);
+            EMB_CHECK_EQ_INT((int)change_of_id(&h, "e1"), EMBI_LCH_KEPT);
+        }
+        (void)embi_layout_changes_clear(h.eng, h.doc);
+        snapv tmp = old;
+        old = now;
+        now = tmp;
+    }
+    SDL_Log("kept children of a new parent: %u fragments compared, %u boxes checked, %u kept, %u moved, %u missed", snaps,
+            t.boxes, t.kept, t.moved, t.missed);
+    EMB_CHECK(snaps >= 24u); /* the children were compared (the final pass changed them in place) */
+    EMB_CHECK_EQ_INT((int)t.missed, 0);
+    SDL_free(old.v);
+    SDL_free(now.v);
+    lh_free(&h);
+}
+
 EMB_TEST_MAIN()
