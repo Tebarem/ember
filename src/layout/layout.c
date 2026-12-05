@@ -909,6 +909,7 @@ typedef struct lay_keep {
 typedef struct lay_keeps {
     lay_keep *v;
     uint32_t n, cap;
+    bool failed; /* an offset could not be added (out of memory): the list is short and is not kept for the next call */
 } lay_keeps;
 
 static void keeps_push(lay_keeps *k, const void *el, uint8_t pe, float sx, float sy)
@@ -917,6 +918,7 @@ static void keeps_push(lay_keeps *k, const void *el, uint8_t pe, float sx, float
         uint32_t ncap = k->cap != 0 ? k->cap * 2u : 16u;
         lay_keep *nv = SDL_malloc(ncap * sizeof *nv);
         if (nv == nullptr) {
+            k->failed = true;
             return;
         }
         if (k->v != nullptr) {
@@ -944,22 +946,14 @@ static void keeps_collect(lay_keeps *k, const embi_frag *f)
     }
 }
 
-/* The offsets of the fragments of ld: those the last call found while they are still the same (a run of layout calls that
- * do not rebuild the fragments, as the reads of a script between two changes are, finds them once), else found again and
- * kept for the next call. */
-static void keeps_found(lay_keeps *k, embi_lay_doc *ld)
+/* Keeps k->v[n0..k->n), the offsets of the fragments of ld as they are now, for the next call (keeps_found). */
+static void keeps_store(embi_lay_doc *ld, const lay_keeps *k, uint32_t n0)
 {
-    if (ld->keep_icb == ld->icb && ld->keep_fserial == ld->fserial && ld->keep_sepoch == ld->scroll_epoch) {
-        const lay_keep *v = ld->keep_v;
-        for (uint32_t i = 0; i < ld->keep_n; i++) {
-            keeps_push(k, v[i].el, v[i].pe, v[i].sx, v[i].sy);
-        }
+    uint32_t n = k->n - n0;
+    if (k->failed) {
+        ld->keep_icb = nullptr;
         return;
     }
-    uint32_t n0 = k->n;
-    ld->keep_walks++;
-    keeps_collect(k, ld->icb);
-    uint32_t n = k->n - n0;
     if (n > ld->keep_cap) {
         void *nv = SDL_malloc(n * sizeof(lay_keep));
         if (nv == nullptr) {
@@ -979,8 +973,46 @@ static void keeps_found(lay_keeps *k, embi_lay_doc *ld)
     ld->keep_sepoch = ld->scroll_epoch;
 }
 
+static bool keeps_same(const lay_keep *a, const lay_keep *b, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        if (a[i].el != b[i].el || a[i].pe != b[i].pe || a[i].sx != b[i].sx || a[i].sy != b[i].sy) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The offsets of the fragments of ld: those the last call found or gave (keeps_apply) while they are still the same (a run
+ * of layout calls that do not rebuild the fragments, as the reads of a script between two changes are, finds them once),
+ * else found again and kept for the next call. */
+static void keeps_found(lay_keeps *k, embi_lay_doc *ld)
+{
+    uint32_t n0 = k->n;
+    if (ld->keep_icb == ld->icb && ld->keep_fserial == ld->fserial && ld->keep_sepoch == ld->scroll_epoch) {
+        const lay_keep *v = ld->keep_v;
+        for (uint32_t i = 0; i < ld->keep_n; i++) {
+            keeps_push(k, v[i].el, v[i].pe, v[i].sx, v[i].sy);
+        }
+        if (embi_incr_verify_mode() != 0) {
+            lay_keeps w = {0};
+            keeps_collect(&w, ld->icb);
+            if (!w.failed && (w.n != ld->keep_n || !keeps_same(w.v, ld->keep_v, w.n))) {
+                embi_incr_verify_fail("layout: the scroll offsets kept from the last call differ from the fragments'");
+            }
+            SDL_free(w.v);
+        }
+        return;
+    }
+    ld->keep_walks++;
+    keeps_collect(k, ld->icb);
+    keeps_store(ld, k, n0);
+}
+
+/* Gives the fragments below f (and f itself when top: the icb) the offsets of k their boxes had, clamped to their new
+ * scroll ranges, and adds to out the offsets of the fragments below f as keeps_collect finds them after that, in its order. */
 static void keeps_apply(embi_layout_engine *e, embi_document *doc, embi_lay_doc *ld, const lay_keeps *k, embi_frag *f,
-                        bool top)
+                        bool top, lay_keeps *out)
 {
     if (top) {
         for (uint32_t i = 0; i < k->n; i++) {
@@ -1021,9 +1053,13 @@ static void keeps_apply(embi_layout_engine *e, embi_document *doc, embi_lay_doc 
                     break;
                 }
             }
+            const embi_fext *x = embi_frag_ext(c);
+            if (x != nullptr && (x->sx != 0.0f || x->sy != 0.0f)) {
+                keeps_push(out, c->box->el, c->box->pe, x->sx, x->sy);
+            }
         }
         if (c->kind != EMBI_FK_TEXT) {
-            keeps_apply(e, doc, ld, k, c, false);
+            keeps_apply(e, doc, ld, k, c, false, out);
         }
     }
 }
@@ -1090,7 +1126,7 @@ static void verify_against_full(embi_layout_engine *e, embi_document *doc)
 bool embi_layout_document(embi_layout_engine *e, embi_document *doc)
 {
     uint64_t t0 = SDL_GetPerformanceCounter();
-    lay_keeps keep = {nullptr, 0, 0};
+    lay_keeps keep = {0};
     embi_lay_doc *old = doc_state(e, doc, false);
     bool was_scrolled = old != nullptr && old->scrolled;
     if (old != nullptr && old->icb != nullptr && old->scrolled) {
@@ -1112,7 +1148,13 @@ bool embi_layout_document(embi_layout_engine *e, embi_document *doc)
             /* W6b: the fragments were not rebuilt, the offsets are still in them */
             ld->scrolled = ld->scrolled || was_scrolled;
         } else if (keep.n > 0 && ld != nullptr && ld->icb != nullptr) {
-            keeps_apply(e, doc, ld, &keep, ld->icb, true);
+            /* the offsets the new fragments end with are kept for the next call: a script's read after this layout finds
+             * them without a walk */
+            lay_keeps given = {0};
+            keeps_apply(e, doc, ld, &keep, ld->icb, true, &given);
+            keeps_store(ld, &given, 0);
+            ld->keep_given++;
+            SDL_free(given.v);
         }
     }
     embi_lay_doc *pld = doc_state(e, doc, false);

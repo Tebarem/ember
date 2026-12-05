@@ -106,6 +106,21 @@ static void fp_bytes(adopt_fp *h, const void *p, size_t n, bool wide)
 {
     fp_mix(h, ((uint64_t)n << 1) | (wide ? 1u : 0u));
     const unsigned char *s = p;
+    if (n >= 32u) {
+        /* A long text (an svg path, a name) goes in by two lanes, its words taken in turn: the steps of each lane depend on
+         * that lane's alone, so the two run side by side. The second lane starts from another state and goes into the first
+         * at the end, both halves. */
+        adopt_fp g = {h->a ^ 0x452821e638d01377ull, h->b ^ 0xbe5466cf34e90c6cull};
+        for (; n >= 16u; s += 16, n -= 16u) {
+            uint64_t w0, w1;
+            memcpy(&w0, s, 8);
+            memcpy(&w1, s + 8, 8);
+            fp_mix(h, w0);
+            fp_mix(&g, w1);
+        }
+        fp_mix(h, g.a);
+        fp_mix(h, g.b);
+    }
     for (; n >= 8u; s += 8, n -= 8u) {
         uint64_t w;
         memcpy(&w, s, 8);

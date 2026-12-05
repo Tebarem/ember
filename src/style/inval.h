@@ -99,6 +99,10 @@ void embi_style_partial_pass(embi_style_engine *e, embi_docstate *ds, embi_docum
 void embi_style_partial_free(embi_style_engine *e);
 /* A full restyle after a partial one, compared with it (EMBER_VERIFY_INCREMENTAL). */
 void embi_style_verify_pass(embi_style_engine *e, embi_docstate *ds, embi_document *doc);
+/* Gives the grave the caller's reference on s, an old style layout caches may be keyed by. A style the grave holds already
+ * (a list whose rows are made again on every frame gives it the same few styles each time) is not put there again: the
+ * reference is dropped instead (the grave's keeps the style alive), and the grave grows by the distinct styles only. */
+void embi_style_grave_put(embi_style_engine *e, embi_docstate *ds, const embi_style *s);
 
 /* ------------------------------------------------------------------ resolve.c */
 

@@ -10,6 +10,7 @@
 #include "css/props.h"
 #include "dom/dom.h"
 #include "html/parser.h"
+#include "style/inval.h"
 #include "style/style.h"
 
 #include <string.h>
@@ -1490,6 +1491,447 @@ EMB_TEST(a_sharing_set_holds_four_parents_of_one_identity)
         destroy(&f);
         SDL_free(page);
     }
+}
+
+/* ------------------------------------------------------------------ the grave holds each old style once */
+
+static char *grave_page(uint32_t rows)
+{
+    embi_sb sb = {0};
+    embi_sb_append(&sb, S("<html><body><div id=list>"));
+    for (uint32_t i = 0; i < rows; i++) {
+        char buf[64];
+        int len = SDL_snprintf(buf, sizeof buf, "<div id=r%u class=r>row %u</div>", i, i);
+        embi_sb_append(&sb, (embi_str){buf, (uint32_t)len});
+    }
+    embi_sb_append(&sb, S("</div><p id=solo class=r>solo</p></body></html>"));
+    embi_sb_cstr(&sb);
+    char *out = SDL_strdup(sb.data);
+    embi_sb_free(&sb);
+    return out;
+}
+
+static embi_element *grave_row(fx *f, uint32_t i)
+{
+    char id[16];
+    SDL_snprintf(id, sizeof id, "r%u", i);
+    return by_id(f, id);
+}
+
+/* Whether every style of want[0..n) is in the grave, and the grave holds no style twice. */
+static bool grave_is_set_of(fx *f, const embi_style *const *want, uint32_t n)
+{
+    const uint32_t g = embi_style_grave_count(f->eng, f->doc);
+    for (uint32_t i = 0; i < g; i++) {
+        for (uint32_t j = i + 1; j < g; j++) {
+            if (embi_style_grave_at(f->eng, f->doc, i) == embi_style_grave_at(f->eng, f->doc, j)) {
+                return false;
+            }
+        }
+    }
+    for (uint32_t k = 0; k < n; k++) {
+        bool found = false;
+        for (uint32_t i = 0; i < g && !found; i++) {
+            found = embi_style_grave_at(f->eng, f->doc, i) == want[k];
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool grave_keeps(void *user, const embi_style *s)
+{
+    const embi_style *const *two = user;
+    return s == two[0] || s == two[1];
+}
+
+/* Rows that share one style (divs: no marker of their own) and are restyled together, or taken out together, give the grave that style once (a list made
+ * again on every frame gives it the same few styles each time): the grave holds the distinct old styles the changes name,
+ * each alive for the layout until the grave is released, as it held them when every change put its own reference there.
+ * Styles that differ are all kept; an entry the grave moved (a release of the others) is found again or put once more. */
+EMB_TEST(the_grave_takes_a_shared_old_style_once)
+{
+    enum { ROWS = 40 };
+    embi_incr_set_verify(0); /* (the verifying pass puts its own old styles in the grave: the counts are of one pass) */
+    char *page = grave_page(ROWS);
+    fx f = make(page, ".r{color:red} .r.on{color:blue} .r.on.w{color:green}");
+    embi_style_track(f.eng, f.doc, true);
+    embi_style_resolve_document(f.eng, f.doc);
+    embi_style_delta d;
+    embi_style_take_delta(f.eng, f.doc, &d);
+    embi_style_release_grave(f.eng, f.doc);
+    embi_docstate *ds = embi_style_ds_find(f.eng, f.doc);
+    EMB_REQUIRE(ds != nullptr);
+
+    /* a class change of every row: one old style, named by every change */
+    const embi_style *red = grave_row(&f, 0)->style;
+    uint64_t dups0 = ds->grave_dups;
+    for (uint32_t i = 0; i < ROWS; i++) {
+        set_attr(&f, grave_row(&f, i), "class", "r on");
+    }
+    embi_style_resolve_document(f.eng, f.doc);
+    embi_style_take_delta(f.eng, f.doc, &d);
+    EMB_CHECK_EQ_INT(d.nchanges, ROWS);
+    for (uint32_t i = 0; i < d.nchanges; i++) {
+        EMB_CHECK(d.changes[i].old_style == red && embi_style_kept_for_layout(f.eng, f.doc, d.changes[i].old_style));
+    }
+    EMB_CHECK_EQ_INT(embi_style_grave_count(f.eng, f.doc), 1);
+    EMB_CHECK(grave_is_set_of(&f, &red, 1));
+    EMB_CHECK_EQ_INT((long long)(ds->grave_dups - dups0), ROWS - 1);
+
+    /* the rows taken out (their styles leave with them) and new ones put in, without a release in between */
+    const embi_style *blue = grave_row(&f, 0)->style;
+    embi_element *list = by_id(&f, "list");
+    dups0 = ds->grave_dups;
+    while (list->base.first_child != nullptr) {
+        (void)embi_remove_child(&list->base, list->base.first_child);
+    }
+    for (uint32_t i = 0; i < ROWS; i++) {
+        embi_element *ne = nullptr;
+        EMB_REQUIRE(embi_dom_create_element(f.doc, S("div"), &ne) == EMBI_DOM_OK);
+        set_attr(&f, ne, "class", "r on");
+        (void)embi_append_child(&list->base, &ne->base);
+    }
+    embi_style_resolve_document(f.eng, f.doc);
+    embi_style_take_delta(f.eng, f.doc, &d);
+    const embi_style *both[2] = {red, blue};
+    EMB_CHECK_EQ_INT(embi_style_grave_count(f.eng, f.doc), 2);
+    EMB_CHECK(grave_is_set_of(&f, both, 2));
+    EMB_CHECK_EQ_INT((long long)(ds->grave_dups - dups0), ROWS - 1);
+    EMB_CHECK(embi_style_kept_for_layout(f.eng, f.doc, red) && embi_style_kept_for_layout(f.eng, f.doc, blue));
+    embi_style_release_grave(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(embi_style_grave_count(f.eng, f.doc), 0);
+
+    /* rows of distinct styles: every old style is kept, none is taken for another */
+    const embi_style *olds[ROWS];
+    uint32_t n = 0;
+    for (embi_node *c = list->base.first_child; c != nullptr; c = c->next) {
+        char st[48];
+        SDL_snprintf(st, sizeof st, "margin-left:%upx", n + 1u);
+        set_attr(&f, embi_as_element(c), "style", st);
+        n++;
+    }
+    embi_style_resolve_document(f.eng, f.doc);
+    embi_style_take_delta(f.eng, f.doc, &d);
+    embi_style_release_grave(f.eng, f.doc);
+    n = 0;
+    for (embi_node *c = list->base.first_child; c != nullptr; c = c->next) {
+        olds[n++] = embi_as_element(c)->style;
+        set_attr(&f, embi_as_element(c), "class", "r on w");
+    }
+    EMB_REQUIRE(n == ROWS);
+    dups0 = ds->grave_dups;
+    embi_style_resolve_document(f.eng, f.doc);
+    embi_style_take_delta(f.eng, f.doc, &d);
+    EMB_CHECK_EQ_INT(d.nchanges, ROWS);
+    EMB_CHECK_EQ_INT(embi_style_grave_count(f.eng, f.doc), ROWS);
+    EMB_CHECK(grave_is_set_of(&f, olds, ROWS));
+    EMB_CHECK(ds->grave_dups == dups0);
+
+    /* the grave keeps two of them and moves them down (as a walk of the layout does): a style whose entry moved is put once
+     * more, then found */
+    const embi_style *two[2] = {olds[ROWS - 2], olds[ROWS - 1]};
+    EMB_CHECK_EQ_INT(embi_style_release_grave_unreferenced(f.eng, f.doc, grave_keeps, two), 2);
+    EMB_CHECK(grave_is_set_of(&f, two, 2));
+    embi_style_ref(two[1]);
+    embi_style_grave_put(f.eng, ds, two[1]);
+    EMB_CHECK_EQ_INT(embi_style_grave_count(f.eng, f.doc), 3);
+    embi_style_ref(two[1]);
+    embi_style_grave_put(f.eng, ds, two[1]);
+    EMB_CHECK_EQ_INT(embi_style_grave_count(f.eng, f.doc), 3);
+    EMB_CHECK(embi_style_kept_for_layout(f.eng, f.doc, two[0]) && embi_style_kept_for_layout(f.eng, f.doc, two[1]));
+    embi_style_release_grave(f.eng, f.doc);
+    destroy(&f);
+    SDL_free(page);
+}
+
+/* ------------------------------------------------------------------ entries the ancestor filter turns down */
+
+static char *filter_page(bool standards)
+{
+    embi_sb sb = {0};
+    if (standards) {
+        embi_sb_append(&sb, S("<!DOCTYPE html>"));
+    }
+    embi_sb_append(&sb, S("<html><body><div id=app><div id=list>"));
+    for (int i = 0; i < 30; i++) {
+        embi_sb_append(&sb, S("<div class=row><span class=eye>e</span><span class=name>n</span></div>"));
+    }
+    embi_sb_append(&sb, S("</div></div></body></html>"));
+    embi_sb_cstr(&sb);
+    char *out = SDL_strdup(sb.data);
+    embi_sb_free(&sb);
+    return out;
+}
+
+/* Position-dependent and state rules whose ancestors are not there (a panel class no ancestor has, a dock that is not
+ * hovered and not there) fail for every element of the same sharing key: the names' slots keep nothing to check again, and
+ * every name after the first shares without matching them. A rule whose ancestors are there is kept and checked (the eyes
+ * of every third row). When an ancestor takes the class, the rule applies by position, as a full restyle gives it. In quirks
+ * mode the filter is not used, and nothing is left out. */
+EMB_TEST(entries_the_ancestor_filter_turns_down_are_not_checked_again)
+{
+    static const char *css = ".panel .row:nth-child(odd) .name{color:red} .dock:hover .name{color:blue} "
+                             "#list .row:nth-child(3n) .eye{color:green} .name{padding-left:2px}";
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    char *page = filter_page(true);
+    fx f = make(page, css);
+    embi_sel_hooks hooks = {nullptr, hover_state};
+    embi_style_set_sel_hooks(f.eng, &hooks);
+    g_hovered = nullptr;
+    uint64_t sk0 = f.eng->uent_bloom_skips, h0 = share_hits(&f);
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK(f.eng->uent_bloom_skips - sk0 >= 2u); /* (the first name's two entries, at least) */
+    /* every name but the first shares; the eyes share within the rows the third-row rule keeps apart */
+    EMB_CHECK(share_hits(&f) - h0 >= 29u + 26u);
+    char a[64], b[64];
+    stext(row_span(&f, 0, 1), EMBI_PROP_color, a, sizeof a);
+    stext(row_span(&f, 1, 1), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) == 0);
+    stext(row_span(&f, 2, 0), EMBI_PROP_color, a, sizeof a);
+    stext(row_span(&f, 3, 0), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) != 0); /* (the third row's eye is green) */
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+
+    /* the ancestor takes the class: the odd names are red, the even ones not (and the restyle equals a full one) */
+    set_attr(&f, by_id(&f, "app"), "class", "panel");
+    embi_style_resolve_document(f.eng, f.doc);
+    stext(row_span(&f, 0, 1), EMBI_PROP_color, a, sizeof a);
+    stext(row_span(&f, 1, 1), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) != 0);
+    stext(row_span(&f, 2, 1), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) == 0);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+
+    /* a dock around the list that the hover reaches: still what a full restyle gives */
+    embi_element *list = by_id(&f, "list");
+    set_attr(&f, list, "class", "dock");
+    embi_style_resolve_document(f.eng, f.doc);
+    stext(row_span(&f, 1, 1), EMBI_PROP_color, a, sizeof a);
+    flip_hover(&f, nullptr, list);
+    embi_style_resolve_document(f.eng, f.doc);
+    stext(row_span(&f, 1, 1), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strlen(b) > 0 && strcmp(a, b) != 0); /* (blue under the hovered dock) */
+    flip_hover(&f, list, nullptr);
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    g_hovered = nullptr;
+    embi_style_set_sel_hooks(f.eng, nullptr);
+    destroy(&f);
+    SDL_free(page);
+
+    /* a rule on the rows themselves by position (no ancestor to filter on): kept with each slot and checked, odd and even
+     * rows differ */
+    page = filter_page(true);
+    f = make(page, ".row:nth-child(odd){color:red}");
+    embi_style_resolve_document(f.eng, f.doc);
+    embi_node *r0 = by_id(&f, "list")->base.first_child;
+    stext(embi_as_element(r0), EMBI_PROP_color, a, sizeof a);
+    stext(embi_as_element(r0->next), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) != 0);
+    stext(embi_as_element(r0->next->next), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) == 0);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    SDL_free(page);
+
+    /* quirks mode: classes match without case and the filter is not read; nothing is left out */
+    page = filter_page(false);
+    f = make(page, css);
+    sk0 = f.eng->uent_bloom_skips;
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK(f.eng->uent_bloom_skips == sk0);
+    destroy(&f);
+    SDL_free(page);
+    embi_incr_set_verify(0);
+}
+
+/* Every element's style is the one a cascade of its own gives: the engine's verifying pass (which neither reads nor stores
+ * sharing slots) compares them all, in counting mode. */
+static bool same_as_own_cascades(fx *f)
+{
+    const uint32_t f0 = embi_incr_verify_failures();
+    embi_style_verify_pass(f->eng, embi_style_ds_find(f->eng, f->doc), f->doc);
+    return embi_incr_verify_failures() == f0;
+}
+
+static char *combinator_page(bool standards)
+{
+    embi_sb sb = {0};
+    if (standards) {
+        embi_sb_append(&sb, S("<!DOCTYPE html>"));
+    }
+    embi_sb_append(&sb, S("<html><body><div id=app class=shell><section id=list class=list>"));
+    for (int i = 0; i < 30; i++) {
+        embi_sb_append(&sb, i % 3 == 1 ? S("<div class='row odd'><span class=eye>e</span><span class=name>n</span></div>")
+                                       : S("<div class=row><span class=eye>e</span><span class=name>n</span></div>"));
+    }
+    embi_sb_append(&sb, S("</section></div></body></html>"));
+    embi_sb_cstr(&sb);
+    char *out = SDL_strdup(sb.data);
+    embi_sb_free(&sb);
+    return out;
+}
+
+/* Position-dependent rules whose ancestor parts go through a child combinator (with an id and a type), a descendant one mixed
+ * with sibling ones, and :is(), :where() and :has(): those whose ancestors are not there are left out of the slots, the others
+ * kept; every style equals a cascade of its own, before and after an element that :has() reads comes in and goes. */
+EMB_TEST(entries_turned_down_through_any_combinator_equal_their_own_cascades)
+{
+    static const char *css = "#nope > section.list > .row:nth-child(odd) > .name{color:red} "
+                             "#app > section.list > .row:nth-child(3n) > .name{color:green} "
+                             "div#app > section > .row:nth-child(4n+1) .eye{color:blue} "
+                             "p#app > section > .row:nth-child(4n+2) .eye{color:red} "
+                             ".shell .odd + .row:nth-child(even) .name{border-left-width:3px} "
+                             ".nope .odd ~ .row:nth-child(even) .name{color:purple} "
+                             ":is(.shell, .dock) .row:nth-child(5n) .name{padding-top:1px} "
+                             ":where(#nope, #app) .row:nth-child(7n) .eye{padding-top:2px} "
+                             ":is(.gone .list) .row:nth-child(even) .eye{padding-left:3px} "
+                             "#app:has(.flag) .row:nth-child(odd) .eye{margin-top:1px} "
+                             ".name{padding-left:2px}";
+    embi_incr_set_verify(2);
+    const uint32_t base_fail = embi_incr_verify_failures();
+    char *page = combinator_page(true);
+    fx f = make(page, css);
+    const uint64_t sk0 = f.eng->uent_bloom_skips;
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK(f.eng->uent_bloom_skips > sk0);
+    EMB_CHECK(same_as_own_cascades(&f));
+    char a[64], b[64];
+    stext(row_span(&f, 2, 1), EMBI_PROP_color, a, sizeof a); /* (the third row's name: green) */
+    stext(row_span(&f, 3, 1), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) != 0);
+    stext(row_span(&f, 0, 0), EMBI_PROP_color, a, sizeof a); /* (the first row's eye: blue) */
+    stext(row_span(&f, 1, 0), EMBI_PROP_color, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) != 0);
+    stext(row_span(&f, 0, 0), EMBI_PROP_margin_top, a, sizeof a);
+    stext(row_span(&f, 1, 0), EMBI_PROP_margin_top, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) == 0); /* (no flag yet) */
+
+    /* a flag comes into the app: :has() holds, the odd rows' eyes move; then it goes */
+    embi_element *flag = nullptr;
+    EMB_REQUIRE(embi_dom_create_element(f.doc, S("i"), &flag) == EMBI_DOM_OK);
+    set_attr(&f, flag, "class", "flag");
+    EMB_REQUIRE(embi_append_child(&by_id(&f, "app")->base, &flag->base) == EMBI_DOM_OK);
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK(same_as_own_cascades(&f));
+    stext(row_span(&f, 0, 0), EMBI_PROP_margin_top, a, sizeof a);
+    stext(row_span(&f, 1, 0), EMBI_PROP_margin_top, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) != 0);
+    EMB_REQUIRE(embi_remove_child(&by_id(&f, "app")->base, &flag->base) == EMBI_DOM_OK);
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK(same_as_own_cascades(&f));
+    stext(row_span(&f, 0, 0), EMBI_PROP_margin_top, a, sizeof a);
+    stext(row_span(&f, 1, 0), EMBI_PROP_margin_top, b, sizeof b);
+    EMB_CHECK(strcmp(a, b) == 0);
+    embi_destroy_detached(&flag->base);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    SDL_free(page);
+    embi_incr_set_verify(0);
+}
+
+/* An ancestor that takes and loses the classes the rules name, pass after pass, while the sharing slots are warm: each pass
+ * gives the styles a cascade of its own gives, in standards and in quirks mode (where the filter is not read). */
+EMB_TEST(ancestors_flipping_classes_between_warm_passes_equal_their_own_cascades)
+{
+    static const char *css = ".panel .row:nth-child(odd) .name{color:red} .gone .row:nth-child(3n) .eye{color:green} "
+                             ".panel.wide > .row:nth-child(even) > .eye{color:blue} .name{padding-left:2px}";
+    embi_incr_set_verify(2);
+    const uint32_t base_fail = embi_incr_verify_failures();
+    for (int mode = 0; mode < 2; mode++) {
+        char *page = filter_page(mode == 0);
+        fx f = make(page, css);
+        const uint64_t sk0 = f.eng->uent_bloom_skips;
+        embi_style_resolve_document(f.eng, f.doc);
+        EMB_CHECK(same_as_own_cascades(&f));
+        static const char *const classes[] = {"panel", "", "panel wide", "wide", "panel", "gone panel", ""};
+        for (uint32_t k = 0; k < sizeof classes / sizeof classes[0]; k++) {
+            set_attr(&f, by_id(&f, "list"), "class", classes[k]);
+            embi_style_resolve_document(f.eng, f.doc);
+            EMB_CHECK(same_as_own_cascades(&f));
+            char a[64], b[64];
+            stext(row_span(&f, 0, 1), EMBI_PROP_color, a, sizeof a);
+            stext(row_span(&f, 1, 1), EMBI_PROP_color, b, sizeof b);
+            const bool panel = strstr(classes[k], "panel") != nullptr;
+            EMB_CHECK((strcmp(a, b) != 0) == panel); /* (the odd names red under a panel) */
+        }
+        if (mode == 0) {
+            EMB_CHECK(f.eng->uent_bloom_skips > sk0);
+        } else {
+            EMB_CHECK(f.eng->uent_bloom_skips == sk0); /* (quirks mode: the filter is not read) */
+        }
+        destroy(&f);
+        SDL_free(page);
+    }
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    embi_incr_set_verify(0);
+}
+
+/* Rows with a ::before taken out of the document: their element styles and their pseudo-element styles join the grave, each
+ * once, and stay alive for the layout until it is released; distinct pseudo-element styles are all kept. The styles of the
+ * rows that stay are what cascades of their own give. */
+EMB_TEST(the_grave_takes_the_pseudo_element_styles_of_rows_taken_out_once)
+{
+    enum { ROWS = 12 };
+    embi_incr_set_verify(0); /* (the verifying pass puts its own old styles in the grave: the counts are of one pass) */
+    char *page = grave_page(ROWS);
+    embi_sb css = {0};
+    embi_sb_append(&css, S(".r::before{content:'x';color:red} "));
+    for (uint32_t i = ROWS / 2; i < ROWS; i++) {
+        char buf[64];
+        int len = SDL_snprintf(buf, sizeof buf, "#r%u::before{content:'%u'} ", i, i);
+        embi_sb_append(&css, (embi_str){buf, (uint32_t)len});
+    }
+    embi_sb_cstr(&css);
+    fx f = make(page, css.data);
+    embi_style_track(f.eng, f.doc, true);
+    embi_style_resolve_document(f.eng, f.doc);
+    embi_style_delta d;
+    embi_style_take_delta(f.eng, f.doc, &d);
+    embi_style_release_grave(f.eng, f.doc);
+    embi_docstate *ds = embi_style_ds_find(f.eng, f.doc);
+    EMB_REQUIRE(ds != nullptr);
+    const embi_style *el0 = grave_row(&f, 0)->style;
+    const embi_style *ps0 = embi_style_generated(f.eng, grave_row(&f, 0), EMBI_PE_BEFORE);
+    EMB_REQUIRE(ps0 != nullptr);
+    EMB_CHECK(embi_style_generated(f.eng, grave_row(&f, 1), EMBI_PE_BEFORE) == ps0); /* (the first half share it) */
+    const embi_style *want[2 + ROWS / 2];
+    uint32_t nw = 0;
+    want[nw++] = el0;
+    want[nw++] = ps0;
+    for (uint32_t i = ROWS / 2; i < ROWS; i++) {
+        want[nw] = embi_style_generated(f.eng, grave_row(&f, i), EMBI_PE_BEFORE);
+        EMB_REQUIRE(want[nw] != nullptr && want[nw] != ps0);
+        EMB_CHECK(grave_row(&f, i)->style == el0);
+        nw++;
+    }
+    /* every row taken out: the shared element style and the shared ::before once each, the others once each */
+    const uint64_t dups0 = ds->grave_dups;
+    embi_element *list = by_id(&f, "list");
+    while (list->base.first_child != nullptr) {
+        EMB_REQUIRE(embi_remove_child(&list->base, list->base.first_child) == EMBI_DOM_OK);
+    }
+    embi_style_resolve_document(f.eng, f.doc);
+    embi_style_take_delta(f.eng, f.doc, &d);
+    EMB_CHECK_EQ_INT(embi_style_grave_count(f.eng, f.doc), nw);
+    EMB_CHECK(grave_is_set_of(&f, want, nw));
+    EMB_CHECK_EQ_INT((long long)(ds->grave_dups - dups0), (ROWS - 1) + (ROWS / 2 - 1));
+    for (uint32_t k = 0; k < nw; k++) {
+        EMB_CHECK(embi_style_kept_for_layout(f.eng, f.doc, want[k]));
+    }
+    embi_style_release_grave(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(embi_style_grave_count(f.eng, f.doc), 0);
+    embi_incr_set_verify(2);
+    EMB_CHECK(same_as_own_cascades(&f));
+    embi_incr_set_verify(0);
+    embi_style_release_grave(f.eng, f.doc);
+    destroy(&f);
+    embi_sb_free(&css);
+    SDL_free(page);
 }
 
 EMB_TEST_MAIN()

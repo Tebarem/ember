@@ -252,6 +252,7 @@ typedef struct embi_lay_doc {
     uint64_t keep_fserial, keep_sepoch;
     const embi_frag *keep_icb;
     uint32_t keep_walks; /* the calls that had to walk the fragments for them (a count for the tests) */
+    uint32_t keep_given; /* the layouts that kept the offsets they gave the new fragments (keeps_apply; a count for the tests) */
     embi_lay_pool pool;                /* tents and analyses (see embi_lay_pool) */
     embi_lay_ssum *stab;               /* open-addressed table by style values key (position.c); emptied with the box tree */
     uint32_t stab_n, stab_cnt;
@@ -381,6 +382,12 @@ typedef struct embi_lay_doc {
     embi_hashmap lcmap;  /* embi_box * -> index + 1 in lcv of the box's first entry (the others are chained) */
     embi_hashmap lcf;    /* embi_frag * -> index + 1 in lcv of the entry whose layout made the fragment */
     EMBI_VEC(struct embi_lc_ent) lcv;
+    /* What a lookup reads of each entry of lcv, at the same index: its key digest, the next entry of its box, its serial and
+     * its last use (lcache.c lead_sync). A box's chain is walked here, a few entries to a cache line, and an entry itself is
+     * read only when its digest is the key's. */
+    EMBI_VEC(struct embi_lc_lead) lck;
+    uint64_t lc_lead_steps;              /* the entries of chains lookups and stores walked in lck (for the tests) ... */
+    uint64_t lc_lead_full;               /* ... and those they read in lcv, their digest being the key's */
     EMBI_VEC(struct embi_excl_rect) lcr; /* the exclusion rectangles of the keys */
     EMBI_VEC(struct embi_lc_bs) lcs;     /* the fragment pointers of the boxes below each entry that no entry it references gives */
     bool lc_marked;                      /* the boxes of the tree have their EMBI_TF_LCGUT marks for this run */
@@ -1292,6 +1299,8 @@ void embi_lay_lc_set_compact_min(uint32_t states);
 /* For the tests: whether the ranges of every entry the cache holds are its own (its box states and scroll containers are
  * boxes of its subtree, its references have it as their owner). */
 bool embi_lay_lc_consistent(const embi_lay_doc *ld);
+/* For the tests: the entries of the chain of box b (*len) and those of them that hold a layout (*live), read entry by entry. */
+void embi_lay_lc_chain(const embi_lay_doc *ld, const embi_box *b, uint32_t *len, uint32_t *live);
 /* Test switch: whether the key of a box laid out at a set width may leave out the sizes it does not read (on by default). */
 void embi_lay_lc_set_size_free(bool on);
 /* Test switch: the keys of the blocks whose layout reads nothing of the containing block's height leave it out (lcache.c
