@@ -1234,11 +1234,15 @@ EMB_TEST(restyling_thousands_of_elements_stays_paint_only)
         SDL_snprintf(id, sizeof id, "s%u", i);
         set_attr(&h, by_id(&h, id), "class", "sec hot");
     }
+    const uint64_t dups0 = embi_style_ds_find(h.style, h.doc)->grave_dups;
     (void)embi_layout_document(h.eng, h.doc);
     EMB_CHECK(stats(&h).last_kind == EMBI_LU_PAINT);
     EMB_CHECK(embi_layout_boxes_laid_out(h.eng, h.doc) == 0);
     EMB_CHECK(embi_layout_tree_builds(h.eng, h.doc) == builds);
-    EMB_CHECK(embi_style_grave_count(h.style, h.doc) == 0); /* the old styles went with the update */
+    /* the sections and their contents shared a few old styles (a section's, its heading's, its paragraphs'...): the grave
+     * took each once, and the other references went with the restyle */
+    EMB_CHECK(embi_style_grave_count(h.style, h.doc) <= 16u);
+    EMB_CHECK(embi_style_ds_find(h.style, h.doc)->grave_dups - dups0 >= SECTIONS - 1u);
     EMB_CHECK(matches_fresh(&h, page));
     /* the same again, back: the boxes' styles were refreshed, so nothing held an old one */
     for (uint32_t i = 0; i < SECTIONS; i++) {

@@ -161,6 +161,7 @@ typedef struct row_spec {
     bool hi, scroll, ctr;
     uint32_t span; /* 0: no table */
     uint32_t pad;  /* a padding in the row's inline style (0: none) */
+    const char *tail; /* a text after the row's name (nullptr: none) */
 } row_spec;
 
 static embi_element *g_rows[32];
@@ -175,7 +176,7 @@ static void build(lh *h, const row_spec *rows, uint32_t n, const uint32_t *order
     for (uint32_t k = 0; k < n; k++) {
         uint32_t i = order != nullptr ? order[k] : k;
         const row_spec *r = &rows[i];
-        char st[64], nm[32], w[16];
+        char st[64], nm[160], w[16];
         if (r->pad != 0) {
             SDL_snprintf(st, sizeof st, "top:%upx;padding-left:%upx", i * 20u, r->pad);
         } else {
@@ -183,7 +184,7 @@ static void build(lh *h, const row_spec *rows, uint32_t n, const uint32_t *order
         }
         const char *cls = r->ctr ? (r->hi ? "row hi ctr" : "row ctr") : (r->hi ? "row hi" : "row");
         embi_element *row = add_child(h, &sp->base, "div", cls, st, nullptr);
-        SDL_snprintf(nm, sizeof nm, "Row %u", r->name);
+        SDL_snprintf(nm, sizeof nm, "Row %u%s", r->name, r->tail != nullptr ? r->tail : "");
         (void)add_child(h, &row->base, "span", "n", nullptr, nm);
         embi_element *svg = nullptr;
         EMB_REQUIRE(embi_dom_create_element_ns(h->doc, true, S("http://www.w3.org/2000/svg"), S("svg"), &svg) == EMBI_DOM_OK);
@@ -230,7 +231,7 @@ static void drag(lh *h, int lw)
 static void init_rows(row_spec *rows, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++) {
-        rows[i] = (row_spec){i, 12, false, false, false, 0, 0};
+        rows[i] = (row_spec){i, 12, false, false, false, 0, 0, nullptr};
     }
 }
 
@@ -1386,6 +1387,78 @@ static void late_font(void)
 EMB_TEST(rows_taken_without_a_build_are_laid_out_with_a_font_that_arrives_late)
 {
     late_font();
+}
+
+/* Rows of long names (their texts go into the digest by two lanes of words): a row whose name differs in one letter far into
+ * it, in a word of either lane, is built and laid out, not taken; the others are taken; the layout equals the full one. */
+EMB_TEST(a_row_whose_long_name_differs_in_one_letter_is_built)
+{
+    g_page = k_fast;
+    lh h = make(k_fast);
+    row_spec rows[8];
+    init_rows(rows, 8);
+    char base[96], far1[96], far2[96];
+    SDL_memset(base, 'i', 80);
+    base[0] = ' ';
+    base[80] = 0;
+    SDL_memcpy(far1, base, sizeof base);
+    SDL_memcpy(far2, base, sizeof base);
+    far1[56] = 'W'; /* (two letters eight bytes apart: one is in a word of each lane) */
+    far2[64] = 'W';
+    for (uint32_t i = 0; i < 8; i++) {
+        rows[i].tail = base;
+    }
+    EMB_CHECK(until_fast(&h, rows, 8, "long names") > 0);
+    const char *changed[2] = {far1, far2};
+    for (int k = 0; k < 2; k++) {
+        rows[3].tail = changed[k];
+        const uint64_t f0 = fast_now(&h);
+        build(&h, rows, 8, nullptr);
+        (void)relayout(&h, k == 0 ? "a letter far into a long name" : "a letter eight further into it");
+        EMB_CHECK(fast_now(&h) - f0 < 8u); /* (the row whose name changed is not taken without a build) */
+        rows[3].tail = base;
+        EMB_CHECK(until_fast(&h, rows, 8, "the long name back") > 0);
+    }
+    done(&h);
+}
+
+/* Names of 32, 33 and 47 bytes ("Row 3" and a tail): two steps of the lanes and nothing after them, one byte, or a word and
+ * seven bytes. A letter changed in a word of either lane, in the word after the lanes or in the last bytes builds the row
+ * (it is not taken), the rows back to the names they had are taken again, and every layout equals the full one. */
+EMB_TEST(names_at_the_ends_of_the_lanes_that_differ_in_one_letter_are_built)
+{
+    g_page = k_fast;
+    lh h = make(k_fast);
+    row_spec rows[8];
+    init_rows(rows, 8);
+    static const uint32_t lens[3] = {32u, 33u, 47u};
+    static const uint32_t at[] = {5u, 7u, 8u, 15u, 16u, 23u, 24u, 31u, 32u, 39u, 40u, 46u};
+    char base[64], one[64], what[64];
+    for (int l = 0; l < 3; l++) {
+        const uint32_t n = lens[l] - 5u; /* (the tail after "Row 3") */
+        SDL_memset(base, 'i', n);
+        base[n] = 0;
+        for (uint32_t i = 0; i < 8; i++) {
+            rows[i].tail = base;
+        }
+        EMB_CHECK(until_fast(&h, rows, 8, "names at the end of the lanes") > 0);
+        for (uint32_t k = 0; k < sizeof at / sizeof at[0]; k++) {
+            if (at[k] >= lens[l]) {
+                continue;
+            }
+            SDL_memcpy(one, base, n + 1u);
+            one[at[k] - 5u] = 'W';
+            rows[3].tail = one;
+            const uint64_t f0 = fast_now(&h);
+            build(&h, rows, 8, nullptr);
+            SDL_snprintf(what, sizeof what, "a %u-byte name changed at byte %u", lens[l], at[k]);
+            (void)relayout(&h, what);
+            EMB_CHECK(fast_now(&h) - f0 < 8u); /* (the row whose name changed is not taken without a build) */
+            rows[3].tail = base;
+            EMB_CHECK(until_fast(&h, rows, 8, "the name back") > 0);
+        }
+    }
+    done(&h);
 }
 
 EMB_TEST_MAIN()

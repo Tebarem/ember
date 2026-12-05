@@ -408,16 +408,39 @@ EMB_TEST(layout_calls_without_changes_find_the_scroll_offsets_once)
     (void)relayout(&h, page, "a drag with the tree scrolled");
     tf = ((embi_box *)by_id(&h, "tree")->box)->frag;
     EMB_CHECK(embi_frag_sy(tf) == 80.0f);
-    /* the layout rebuilt the fragments: the next call finds the offsets in them */
+    /* the layout rebuilt the fragments and kept the offsets it gave them: the next call finds them without a walk */
+    EMB_CHECK(ld->keep_given > 0u);
     (void)embi_layout_document(h.eng, h.doc);
-    EMB_CHECK(ld->keep_walks == w0 + 3u);
+    EMB_CHECK(ld->keep_walks == w0 + 2u);
     /* fewer rows: the offset is clamped to the shorter tree; more rows again: it stays where it was clamped */
     set_attr(&h, by_id(&h, "spacer"), "style", "height:120px");
     put_rows(&h, 4, 0);
     (void)relayout(&h, page, "a short tree");
     float clamped = embi_frag_sy(((embi_box *)by_id(&h, "tree")->box)->frag);
     EMB_CHECK(clamped < 80.0f);
+    /* the offsets kept are the clamped ones the layout gave (the verification compares them with a walk's) */
+    uint32_t w1 = ld->keep_walks;
     (void)embi_layout_document(h.eng, h.doc);
+    EMB_CHECK(ld->keep_walks == w1);
+    /* an offset set after the layout: the next call walks again, and finds both */
+    embi_frag *rf = ((embi_box *)by_id(&h, "rtree")->box)->frag;
+    embi_layout_frag_set_scroll(h.eng, h.doc, rf, 0.0f, 30.0f);
+    (void)embi_layout_document(h.eng, h.doc);
+    EMB_CHECK(ld->keep_walks == w1 + 1u);
+    drag(&h, 260);
+    (void)relayout(&h, page, "a drag with both trees scrolled");
+    EMB_CHECK(embi_frag_sy(((embi_box *)by_id(&h, "rtree")->box)->frag) == 30.0f);
+    EMB_CHECK(embi_frag_sy(((embi_box *)by_id(&h, "tree")->box)->frag) == clamped);
+    (void)embi_layout_document(h.eng, h.doc);
+    EMB_CHECK(ld->keep_walks == w1 + 1u);
+    /* back to no offset on the right: the layout gives it none, and keeps that */
+    rf = ((embi_box *)by_id(&h, "rtree")->box)->frag;
+    embi_layout_frag_set_scroll(h.eng, h.doc, rf, 0.0f, 0.0f);
+    drag(&h, 240);
+    (void)relayout(&h, page, "a drag with the left tree scrolled");
+    EMB_CHECK(embi_frag_sy(((embi_box *)by_id(&h, "rtree")->box)->frag) == 0.0f);
+    (void)embi_layout_document(h.eng, h.doc);
+    EMB_CHECK(ld->keep_walks == w1 + 2u);
     set_attr(&h, by_id(&h, "spacer"), "style", "height:600px");
     put_rows(&h, 30, 0);
     (void)relayout(&h, page, "a tall tree again");
@@ -1392,6 +1415,187 @@ EMB_TEST(compactions_keep_the_cache_whatever_the_order_of_the_ranges)
     EMB_CHECK(cd->lc_compact_drops == cd0 && dn == 0u);
     EMB_CHECK(gut > 0u);
     done(&c);
+}
+
+/* A long drag over ever new widths fills the boxes' chains with the entries of earlier widths, which a lookup and a store walk
+ * for every box laid out: they read the entries' digests (lck) and an entry itself only when its digest is the key's. Each
+ * layout equals an uncached one; a lookup that missed would have missed reading every entry in full (the verification); the
+ * copies of the digests stay the entries' through the compactions; going back to earlier widths gives their entries back. */
+EMB_TEST(lookups_walk_the_digests_of_long_chains)
+{
+    const char *page = dock_page(30, 20);
+    lh h = make(page, 0.0f);
+    put_rows(&h, 24, 0);
+    (void)relayout(&h, page, "the first rows");
+    embi_lay_lc_set_compact_min(200u);
+    const embi_lay_doc *ld = state(&h);
+    const uint64_t s0 = ld->lc_lead_steps, f0 = ld->lc_lead_full;
+    const uint32_t c0 = ld->lc_compacts;
+    char what[48];
+    for (int i = 0; i < 40; i++) {
+        drag(&h, 150 + i * 3);
+        if (i % 3 == 0) {
+            put_rows(&h, 24, (uint32_t)i);
+        }
+        SDL_snprintf(what, sizeof what, "the left column at %dpx", 150 + i * 3);
+        (void)relayout(&h, page, what);
+        EMB_CHECK(embi_lay_lc_consistent(ld));
+    }
+    const uint64_t steps = ld->lc_lead_steps - s0, full = ld->lc_lead_full - f0;
+    uint64_t x0 = prof(&h).reused_xrun;
+    for (int i = 0; i < 6; i++) {
+        drag(&h, 150 + i * 6); /* (widths of the drag before) */
+        (void)relayout(&h, page, "back to an earlier width");
+        EMB_CHECK(embi_lay_lc_consistent(ld));
+    }
+    embi_lc_mem mem;
+    embi_lay_lc_mem(ld, &mem);
+    printf("  40 widths: %llu entries walked by their digests, %llu read in full; %u compactions; %u entries (their digests "
+           "%u bytes), the entries' arrays %zu bytes\n",
+           (unsigned long long)steps, (unsigned long long)full, ld->lc_compacts - c0, ld->lcv.len, ld->lcv.len * 16u, mem.ents);
+    EMB_CHECK(steps > 2u * full); /* (a hit reads its entry in full: the others are skipped by their digests) */
+    EMB_CHECK(ld->lc_compacts - c0 > 0u);
+    EMB_CHECK(prof(&h).reused_xrun > x0);
+    embi_lay_lc_set_compact_min(0u);
+    done(&h);
+}
+
+/* The chain of the left dock's box: its entries and those of them that hold a layout. */
+static void left_chain(lh *h, uint32_t *len, uint32_t *live)
+{
+    embi_lay_lc_chain(state(h), (const embi_box *)by_id(h, "left")->box, len, live);
+}
+
+/* New entries pushed while the boxes' chains are long make the entries' arrays and their digests grow (moved in memory) in the
+ * middle of a chain; a change below the dock then ends every entry of its long chain, the digests with them. Each layout equals
+ * an uncached one, the digests stay the entries' copies, and no ended entry is given back when the drag comes back to its
+ * widths (the verification reads every chain in full after a lookup by the digests missed). */
+EMB_TEST(the_digests_follow_their_entries_through_growth_and_kills)
+{
+    const char *page = dock_page(30, 20);
+    lh h = make(page, 0.0f);
+    put_rows(&h, 24, 0);
+    (void)relayout(&h, page, "the first rows");
+    embi_lay_lc_set_compact_min(1000000u); /* (no compaction: the chains and the arrays only grow) */
+    const embi_lay_doc *ld = state(&h);
+    uint32_t grew = 0, len = 0, live = 0;
+    char what[48];
+    for (int i = 0; i < 40; i++) {
+        uint32_t cap0 = ld->lck.cap, len0 = 0;
+        left_chain(&h, &len0, &live);
+        drag(&h, 150 + i * 3);
+        SDL_snprintf(what, sizeof what, "the left column at %dpx", 150 + i * 3);
+        (void)relayout(&h, page, what);
+        EMB_CHECK(embi_lay_lc_consistent(ld));
+        EMB_CHECK(ld->lck.len == ld->lcv.len);
+        left_chain(&h, &len, &live);
+        grew += ld->lck.cap > cap0 && len0 > 0u && len > len0 ? 1u : 0u;
+    }
+    EMB_CHECK(grew > 0u); /* (the arrays moved while a chain was extended) */
+    uint32_t live0 = live;
+    EMB_CHECK(len >= 8u && live0 >= 8u);
+    /* a change below the dock: the entries of its chain end, their digests with them */
+    set_attr(&h, by_id(&h, "spacer"), "style", "height:610px");
+    (void)relayout(&h, page, "the spacer taller");
+    EMB_CHECK(embi_lay_lc_consistent(ld));
+    uint32_t len1 = 0, live1 = 0;
+    left_chain(&h, &len1, &live1);
+    EMB_CHECK(len1 >= len && live1 < live0);
+    /* back to earlier widths: the ended entries are not given back, the layouts are made again */
+    for (int i = 0; i < 6; i++) {
+        drag(&h, 150 + i * 9);
+        (void)relayout(&h, page, "an earlier width after the change");
+        EMB_CHECK(embi_lay_lc_consistent(ld));
+    }
+    embi_lay_lc_set_compact_min(0u);
+    done(&h);
+}
+
+/* The offsets a call keeps for the next one are checked against a walk of the fragments on every call that takes them (the
+ * verification); each case below ends with calls that take them. */
+static void calls_take_the_offsets(lh *h, uint32_t walks)
+{
+    for (int i = 0; i < 3; i++) {
+        (void)embi_layout_document(h->eng, h->doc);
+    }
+    EMB_CHECK(state(h)->keep_walks == walks);
+}
+
+/* A scroll container taken out of the document and put back: it comes back without its offset (as with a walk of the
+ * fragments), the offsets of the others stay, and the calls in between take the kept ones. */
+EMB_TEST(a_scroller_taken_out_and_put_back_comes_back_without_its_offset)
+{
+    const char *page = dock_page(40, 30);
+    lh h = make(page, 0.0f);
+    put_rows(&h, 30, 0);
+    (void)relayout(&h, page, "the first rows");
+    embi_lay_doc *ld = state(&h);
+    embi_element *rtree = by_id(&h, "rtree"), *right = by_id(&h, "right");
+    embi_layout_frag_set_scroll(h.eng, h.doc, ((embi_box *)rtree->box)->frag, 0.0f, 60.0f);
+    embi_layout_frag_set_scroll(h.eng, h.doc, ((embi_box *)by_id(&h, "tree")->box)->frag, 0.0f, 40.0f);
+    (void)embi_layout_document(h.eng, h.doc);
+    calls_take_the_offsets(&h, ld->keep_walks);
+    EMB_REQUIRE(embi_remove_child(&right->base, &rtree->base) == EMBI_DOM_OK);
+    (void)relayout(&h, page, "the inspector's tree taken out");
+    calls_take_the_offsets(&h, ld->keep_walks);
+    EMB_CHECK(embi_frag_sy(((embi_box *)by_id(&h, "tree")->box)->frag) == 40.0f);
+    EMB_REQUIRE(embi_append_child(&right->base, &rtree->base) == EMBI_DOM_OK);
+    (void)relayout(&h, page, "the inspector's tree put back");
+    calls_take_the_offsets(&h, ld->keep_walks);
+    EMB_CHECK(embi_frag_sy(((embi_box *)rtree->box)->frag) == 0.0f);
+    EMB_CHECK(embi_frag_sy(((embi_box *)by_id(&h, "tree")->box)->frag) == 40.0f);
+    done(&h);
+}
+
+/* A scroll container that becomes overflow:visible and then a scroll container again: every layout keeps what it gave, the
+ * calls after it take that, and what they take is what a walk of the fragments finds. */
+EMB_TEST(a_scroller_made_visible_keeps_the_offsets_a_walk_finds)
+{
+    const char *page = dock_page(40, 30);
+    lh h = make(page, 0.0f);
+    put_rows(&h, 30, 0);
+    (void)relayout(&h, page, "the first rows");
+    embi_lay_doc *ld = state(&h);
+    embi_element *rtree = by_id(&h, "rtree");
+    embi_layout_frag_set_scroll(h.eng, h.doc, ((embi_box *)rtree->box)->frag, 0.0f, 60.0f);
+    (void)embi_layout_document(h.eng, h.doc);
+    set_attr(&h, rtree, "style", "overflow:visible");
+    (void)relayout(&h, page, "the inspector's tree made visible");
+    calls_take_the_offsets(&h, ld->keep_walks);
+    set_attr(&h, rtree, "style", "");
+    (void)relayout(&h, page, "the inspector's tree a scroll container again");
+    calls_take_the_offsets(&h, ld->keep_walks);
+    const float sy = embi_frag_sy(((embi_box *)rtree->box)->frag);
+    EMB_CHECK(sy >= 0.0f && sy <= 60.0f);
+    drag(&h, 240);
+    (void)relayout(&h, page, "a drag after");
+    calls_take_the_offsets(&h, ld->keep_walks);
+    EMB_CHECK(embi_frag_sy(((embi_box *)rtree->box)->frag) == sy);
+    done(&h);
+}
+
+/* An update that does not rebuild the fragments (paint only, or nothing) leaves the kept offsets standing: the calls after it
+ * take them without a walk, and the offsets are still there. */
+EMB_TEST(a_paint_only_update_keeps_the_offsets_kept)
+{
+    const char *page = dock_page(40, 30);
+    lh h = make(page, 0.0f);
+    put_rows(&h, 30, 0);
+    (void)relayout(&h, page, "the first rows");
+    embi_lay_doc *ld = state(&h);
+    embi_element *rtree = by_id(&h, "rtree");
+    embi_layout_frag_set_scroll(h.eng, h.doc, ((embi_box *)rtree->box)->frag, 0.0f, 60.0f);
+    (void)embi_layout_document(h.eng, h.doc);
+    const uint32_t w0 = ld->keep_walks;
+    calls_take_the_offsets(&h, w0);
+    embi_element *head = embi_as_element(rtree->base.first_child);
+    set_attr(&h, head, "style", "color:#f00");
+    (void)relayout(&h, page, "the inspector's header recolored");
+    EMB_CHECK(ld->last_kind == EMBI_LU_PAINT);
+    calls_take_the_offsets(&h, w0);
+    EMB_CHECK(ld->last_kind == EMBI_LU_NONE);
+    EMB_CHECK(embi_frag_sy(((embi_box *)rtree->box)->frag) == 60.0f);
+    done(&h);
 }
 
 EMB_TEST_MAIN()

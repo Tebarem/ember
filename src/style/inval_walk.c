@@ -903,6 +903,19 @@ void embi_style_track(embi_style_engine *e, embi_document *doc, bool on)
     ds->from_epoch = ds->epoch;
 }
 
+void embi_style_grave_put(embi_style_engine *e, embi_docstate *ds, const embi_style *s)
+{
+    const uint32_t h = (uint32_t)((((uint64_t)(uintptr_t)s >> 4) * 0x9e3779b97f4a7c15ull) >> 56) & (EMBI_GRAVE_RECENT - 1u);
+    const uint32_t i = ds->grave_recent[h];
+    if (i != 0 && i <= ds->grave.len && ds->grave.data[i - 1] == s) {
+        embi_style_unref(e, s); /* (the grave holds a reference of its own: the style stays) */
+        ds->grave_dups++;
+        return;
+    }
+    embi_vec_push(&ds->grave, s);
+    ds->grave_recent[h] = ds->grave.len;
+}
+
 void embi_style_release_grave(embi_style_engine *e, embi_document *doc)
 {
     embi_docstate *ds = embi_style_ds_find(e, doc);
@@ -1068,7 +1081,7 @@ void embi_style_take_delta(embi_style_engine *e, embi_document *doc, embi_style_
         }
         embi_style_change ch = {c->el, c->old, cls, c->pseudo != 0, colors, colors && only_color};
         embi_vec_push(&ds->outc, ch);
-        embi_vec_push(&ds->grave, c->old); /* the reference moves to the grave */
+        embi_style_grave_put(e, ds, c->old); /* the reference moves to the grave */
         c->old = nullptr;
         if (cls == EMBI_SCH_LAYOUT) {
             ds->cls_layout++;

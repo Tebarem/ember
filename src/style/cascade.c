@@ -57,6 +57,23 @@ typedef struct gather_ctx {
     embi_sel_ctx *selctx;
 } gather_ctx;
 
+/* Whether the ancestor filter anc turns sel down for el: an ancestor compound of sel names a type, an id or a class that no
+ * ancestor of el has. The ancestors' names, ids and classes are in the sharing key (their identities), so sel then fails for
+ * every element that takes el's sharing slot, whatever the positions and states it reads: el's slot need not check it again.
+ * (The filter is not used in quirks mode, where classes and ids match without case.) */
+static bool bloom_turns_down(const embi_sel_complex *sel, const embi_element *el, const embi_bloom *anc)
+{
+    if (anc == nullptr || sel->nreq == 0 || el->base.doc == nullptr || el->base.doc->quirks == EMBI_QUIRKS_FULL) {
+        return false;
+    }
+    for (uint32_t k = 0; k < sel->nreq; k++) {
+        if (!embi_bloom_test(anc, sel->req[k])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void gather_visit(void *user, uint64_t payload)
 {
     gather_ctx *g = user;
@@ -67,6 +84,15 @@ static void gather_visit(void *user, uint64_t payload)
         return;
     }
     bool m = embi_sel_match(en->sel, g->el, g->pe, g->selctx, g->anc);
+    if (!m && (en->state || en->unsafe) && g->sc->eng != nullptr && g->anc == &g->sc->eng->bloom &&
+        bloom_turns_down(en->sel, g->el, g->anc)) {
+        /* (it fails for every element of el's sharing key: nothing to keep with the slot, and nothing to look at again) */
+        g->sc->eng->uent_bloom_skips++;
+        if (en->unsafe) {
+            g->sc->unsafe = true;
+        }
+        return;
+    }
     if (en->state && !en->unsafe) {
         /* The outcome of a rule that reads another element's user-action state is kept with the sharing slot like that of a
          * position-dependent one: an element that takes the slot matches it again. */

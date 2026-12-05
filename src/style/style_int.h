@@ -18,6 +18,8 @@
 #define EMBI_STYLE_MAX_GROUPS 64u
 #define EMBI_STYLE_NO_GROUP 0xFFFFu
 #define EMBI_STYLE_CACHE_SLOTS 512u
+/* The slots of the table that finds a style already in a document's grave (embi_docstate.grave_recent). */
+#define EMBI_GRAVE_RECENT 256u
 #define EMBI_STYLE_CACHE_WAYS 4u /* the sharing cache's slots per set */
 #define EMBI_MCACHE_SLOTS 64u /* the matched-declarations cache */
 #define EMBI_MCACHE_MAXC 16u  /* most candidates of an element it holds */
@@ -392,6 +394,11 @@ typedef struct embi_docstate {
     EMBI_VEC(embi_style_chg) chg;
     embi_hashmap omap;          /* element -> EMBI_ORIG_* bits: the DOM changes layout must look at */
     EMBI_VEC(const embi_style *) grave;  /* old styles layout caches may be keyed by (references held) */
+    /* The index + 1 in grave of a style put there lately, by a hash of its address (embi_style_grave_put): a style that is
+     * there already is not put there again. An index is checked against grave before it is used, so the vector may shrink
+     * and move its entries without this being cleared. */
+    uint32_t grave_recent[EMBI_GRAVE_RECENT];
+    uint64_t grave_dups;        /* styles not put in the grave because they were there (a count for the tests) */
     EMBI_VEC(embi_style_change) outc;  /* the last delta handed out */
     EMBI_VEC(embi_style_origin) outo;
     bool lost;                  /* tracking was dropped (too many changes, or a full restyle without a consumer) */
@@ -516,6 +523,7 @@ struct embi_style_engine {
     void (*bloom_fill)(void *user);
     void *bloom_fill_user;
     uint64_t pseudo_shared;       /* elements whose pseudo-element styles came from a sharing-cache slot */
+    uint64_t uent_bloom_skips;    /* entries a slot need not check again: the ancestor filter turned them down (cascade.c) */
     embi_css_sheet **font_sheets; /* sheets whose @font-face rules are registered */
     uint32_t nfont_sheets, capfont_sheets;
     embi_hashmap face_done;       /* @font-face rules (by address) whose face is registered or failed for good */

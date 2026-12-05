@@ -791,7 +791,7 @@ static void generate_pseudos(embi_style_engine *e, embi_docstate *ds, embi_eleme
             if (ds->track && (const embi_style *)(uintptr_t)old != ps) {
                 /* layout caches may be keyed by the old pseudo style's address, and its boxes hold it: it joins the grave
                  * (the verifying pass's too) */
-                embi_vec_push(&ds->grave, (const embi_style *)(uintptr_t)old);
+                embi_style_grave_put(e, ds, (const embi_style *)(uintptr_t)old);
             } else {
                 embi_style_unref(e, (const embi_style *)(uintptr_t)old);
             }
@@ -1309,7 +1309,7 @@ void embi_style_install(embi_style_engine *e, embi_element *el, const embi_style
                 gone |= 1u << lazy[i];
                 embi_hashmap_remove(&ds->pseudo, key);
                 if (ds->track) {
-                    embi_vec_push(&ds->grave, (const embi_style *)(uintptr_t)v); /* layout caches may be keyed by its address */
+                    embi_style_grave_put(e, ds, (const embi_style *)(uintptr_t)v); /* layout caches may be keyed by its address */
                 } else {
                     embi_style_unref(e, (const embi_style *)(uintptr_t)v);
                 }
@@ -1562,7 +1562,7 @@ static void release_gone(embi_style_engine *e, embi_docstate *ds, const embi_sty
 {
     if (ds->track && !ds->lost) {
         if (ds->grave.len < RELEASE_GRAVE_LIMIT) {
-            embi_vec_push(&ds->grave, s);
+            embi_style_grave_put(e, ds, s);
             return;
         }
         ds->lost = true;

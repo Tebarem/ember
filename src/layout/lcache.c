@@ -206,6 +206,21 @@ typedef struct embi_lc_ent {
     uint32_t depth;  /* 1 + the depth of the deepest entry it references */
 } embi_lc_ent;
 
+/* What a lookup reads of an entry (ld->lck, at the entry's index in lcv): copies of its fields, kept with them (lead_sync). */
+typedef struct embi_lc_lead {
+    uint32_t kh;     /* embi_lc_ent.kh */
+    uint32_t next;   /* .next */
+    uint32_t serial; /* .serial */
+    uint32_t used;   /* .used */
+} embi_lc_lead;
+
+/* Copies to lck what a lookup reads of entry ei (index + 1). Called after each change of those fields. */
+static void lead_sync(embi_lay_doc *ld, uint32_t ei)
+{
+    const embi_lc_ent *e = &ld->lcv.data[ei - 1];
+    ld->lck.data[ei - 1] = (embi_lc_lead){e->kh, e->next, e->serial, e->used};
+}
+
 /* The tree of an entry that ended: its fragments go back to the free lists when the next run starts (lc_reclaim). */
 typedef struct embi_lc_grave {
     embi_frag *top;
@@ -329,6 +344,7 @@ void embi_lay_lc_drop(embi_lay_doc *ld)
     embi_hashmap_clear(&ld->lcmap);
     embi_hashmap_clear(&ld->lcf);
     embi_vec_clear(&ld->lcv);
+    embi_vec_clear(&ld->lck);
     embi_vec_clear(&ld->lcr);
     embi_vec_clear(&ld->lcs);
     embi_vec_clear(&ld->lcg);
@@ -658,6 +674,10 @@ static void lc_compact(embi_lay_doc *ld)
         return;
     }
     ld->lcv.len = w;
+    ld->lck.len = w;
+    for (uint32_t ei = 1; ei <= w; ei++) {
+        lead_sync(ld, ei);
+    }
     const uint32_t n2 = ld->lcv.len;
     /* the chains, from the references' states */
     for (uint32_t ei = 1; ei <= n2; ei++) {
@@ -828,6 +848,7 @@ void embi_lay_lc_free(embi_lay_doc *ld)
     embi_hashmap_free(&ld->lcmap);
     embi_hashmap_free(&ld->lcf);
     embi_vec_free(&ld->lcv);
+    embi_vec_free(&ld->lck);
     embi_vec_free(&ld->lcr);
     embi_vec_free(&ld->lcs);
     embi_vec_free(&ld->lcg);
@@ -852,7 +873,7 @@ void embi_lay_lc_mem(const embi_lay_doc *ld, embi_lc_mem *out)
     for (uint32_t i = 0; i < ld->lcv.len; i++) {
         out->entries += ld->lcv.data[i].serial != 0 ? 1u : 0u;
     }
-    out->ents = LC_VBYTES(ld->lcv);
+    out->ents = LC_VBYTES(ld->lcv) + LC_VBYTES(ld->lck);
     out->states = LC_VBYTES(ld->lcs) + LC_VBYTES(ld->lcg);
     out->refs = LC_VBYTES(ld->lcref);
     out->maps = ((size_t)ld->lcmap.cap + ld->lcf.cap) * sizeof(embi_hash_slot) + LC_VBYTES(ld->lcr) + LC_VBYTES(ld->lct) +
@@ -906,10 +927,31 @@ static bool box_below(const embi_box *top, const embi_box *x)
     return false;
 }
 
+void embi_lay_lc_chain(const embi_lay_doc *ld, const embi_box *b, uint32_t *len, uint32_t *live)
+{
+    *len = 0;
+    *live = 0;
+    uint64_t v = 0;
+    if (!embi_hashmap_get(&ld->lcmap, (uint64_t)(uintptr_t)b, &v)) {
+        return;
+    }
+    for (uint32_t ei = (uint32_t)v; ei != 0 && *len <= ld->lcv.len; ei = ld->lcv.data[ei - 1].next) {
+        (*len)++;
+        *live += ld->lcv.data[ei - 1].serial != 0 ? 1u : 0u;
+    }
+}
+
 bool embi_lay_lc_consistent(const embi_lay_doc *ld)
 {
+    if (ld->lck.len != ld->lcv.len) {
+        return false;
+    }
     for (uint32_t ei = 1; ei <= ld->lcv.len; ei++) {
         const embi_lc_ent *e = &ld->lcv.data[ei - 1];
+        const embi_lc_lead *ln = &ld->lck.data[ei - 1];
+        if (ln->next != e->next || ln->serial != e->serial || (e->serial != 0 && (ln->kh != e->kh || ln->used != e->used))) {
+            return false; /* (the copies a lookup reads are the entry's) */
+        }
         if (e->serial == 0) {
             continue;
         }
@@ -968,6 +1010,7 @@ static void ent_stop1(embi_lay_doc *ld, uint32_t ei)
         (void)embi_hashmap_remove(&ld->lcf, (uint64_t)(uintptr_t)e->r.frag);
     }
     e->serial = 0;
+    ld->lck.data[ei - 1].serial = 0;
     for (uint32_t i = 0; i < e->nref; i++) {
         if (!ld->lcref.data[e->refoff + i].dirty) {
             ref_unclean(ld, e->refoff + i + 1u);
@@ -1012,8 +1055,8 @@ static void ent_kill(embi_lay_doc *ld, const embi_box *b)
     if (!embi_hashmap_get(&ld->lcmap, (uint64_t)(uintptr_t)b, &v)) {
         return;
     }
-    for (uint32_t ei = (uint32_t)v; ei != 0; ei = ld->lcv.data[ei - 1].next) {
-        if (ld->lcv.data[ei - 1].serial != 0) {
+    for (uint32_t ei = (uint32_t)v; ei != 0; ei = ld->lck.data[ei - 1].next) {
+        if (ld->lck.data[ei - 1].serial != 0) {
             ent_stop(ld, ei);
         }
     }
@@ -1405,6 +1448,33 @@ static void refs_put(embi_lay_doc *ld, uint32_t ei)
     tree_put(ld, ei);
 }
 
+/* EMBER_VERIFY_INCREMENTAL, after a lookup found nothing in the chain of entries from head: true when the chain, read in full
+ * entry by entry as before the digests of lck, gives nothing back either (the digests skipped only entries of other keys). */
+static bool lead_miss_holds(embi_lay_doc *ld, uint32_t head, const embi_lc_ent *k, const embi_cs *cs)
+{
+    for (uint32_t ei = head; ei != 0; ei = ld->lcv.data[ei - 1].next) {
+        const embi_lc_ent *e = &ld->lcv.data[ei - 1];
+        if (e->serial == 0 || (e->run != ld->lc_run && !e->xrun) || !key_same(ld, e, k, cs)) {
+            continue;
+        }
+        if (e->run != ld->lc_run && e->pos1 > e->pos0) {
+            const struct embi_lc_seg *seg = seg_of(ld, e->run);
+            if (seg == nullptr || seg->n < e->pos1) {
+                return true; /* (the lookup stops there) */
+            }
+        }
+        bool same = true;
+        for (uint32_t i = 0; i < e->gn && same; i++) {
+            const embi_lc_gs *g = &ld->lcg.data[e->goff + i];
+            same = (g->box->flags2 & LC_GUT) == g->g0;
+        }
+        if (same) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool embi_lay_lc_get(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *out, embi_lc_mark *m, bool clear)
 {
     embi_lay_doc *ld = c->ld;
@@ -1419,9 +1489,15 @@ bool embi_lay_lc_get(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *ou
     if (embi_hashmap_get(&ld->lcmap, (uint64_t)(uintptr_t)b, &v)) {
         embi_lc_ent k;
         key_make(c, b, cs, &k);
-        for (uint32_t ei = (uint32_t)v; ei != 0; ei = ld->lcv.data[ei - 1].next) {
+        for (uint32_t ei = (uint32_t)v; ei != 0; ei = ld->lck.data[ei - 1].next) {
+            const embi_lc_lead *ln = &ld->lck.data[ei - 1];
+            ld->lc_lead_steps++;
+            if (ln->serial == 0 || ln->kh != k.kh) {
+                continue; /* (equal keys have equal digests) */
+            }
+            ld->lc_lead_full++;
             embi_lc_ent *e = &ld->lcv.data[ei - 1];
-            if (e->serial == 0 || (e->run != ld->lc_run && !e->xrun) || !key_same(ld, e, &k, cs)) {
+            if ((e->run != ld->lc_run && !e->xrun) || !key_same(ld, e, &k, cs)) {
                 continue;
             }
             struct embi_lc_seg *seg = nullptr;
@@ -1471,9 +1547,13 @@ bool embi_lay_lc_get(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *ou
             }
             c->ih_need += e->ih_need;
             e->used = ++ld->lc_serial;
+            ld->lck.data[ei - 1].used = e->used;
             ld->lc_hits++;
             ld->lc_xhits += xr ? 1u : 0u;
             return true;
+        }
+        if (embi_incr_verify_mode() != 0 && !lead_miss_holds(ld, (uint32_t)v, &k, cs)) {
+            embi_incr_verify_fail("layout cache: a lookup by the entries' digests missed an entry whose key is the box's");
         }
     }
     /* a miss: the box is laid out, and an entry is written when that ends */
@@ -1515,18 +1595,24 @@ static uint32_t slot_for(embi_lay_doc *ld, const embi_box *b, const embi_lc_ent 
     uint64_t v = 0;
     uint32_t n = 0, lru = 0, last = 0;
     if (embi_hashmap_get(&ld->lcmap, (uint64_t)(uintptr_t)b, &v)) {
-        for (uint32_t ei = (uint32_t)v; ei != 0; ei = ld->lcv.data[ei - 1].next) {
+        for (uint32_t ei = (uint32_t)v; ei != 0; ei = ld->lck.data[ei - 1].next) {
+            const embi_lc_lead *ln = &ld->lck.data[ei - 1];
+            ld->lc_lead_steps++;
+            if (ln->serial == 0 || ln->kh != k->kh) {
+                continue;
+            }
+            ld->lc_lead_full++;
             const embi_lc_ent *e = &ld->lcv.data[ei - 1];
-            if (e->serial != 0 && key_same(ld, e, k, cs) && gut_same(ld, e, g0, n0)) {
+            if (key_same(ld, e, k, cs) && gut_same(ld, e, g0, n0)) {
                 return ei; /* the same key and gutters: written over */
             }
         }
-        for (uint32_t ei = (uint32_t)v; ei != 0; ei = ld->lcv.data[ei - 1].next) {
-            const embi_lc_ent *e = &ld->lcv.data[ei - 1];
-            if (e->serial == 0) {
+        for (uint32_t ei = (uint32_t)v; ei != 0; ei = ld->lck.data[ei - 1].next) {
+            const embi_lc_lead *ln = &ld->lck.data[ei - 1];
+            if (ln->serial == 0) {
                 return ei;
             }
-            if (lru == 0 || e->used < ld->lcv.data[lru - 1].used) {
+            if (lru == 0 || ln->used < ld->lck.data[lru - 1].used) {
                 lru = ei;
             }
             last = ei;
@@ -1540,9 +1626,12 @@ static uint32_t slot_for(embi_lay_doc *ld, const embi_box *b, const embi_lc_ent 
     memset(&z, 0, sizeof z);
     z.box = b;
     embi_vec_push(&ld->lcv, z);
+    const embi_lc_lead zl = {0, 0, 0, 0};
+    embi_vec_push(&ld->lck, zl);
     uint32_t ni = ld->lcv.len;
     if (last != 0) {
         ld->lcv.data[last - 1].next = ni;
+        ld->lck.data[last - 1].next = ni;
     } else {
         (void)embi_hashmap_put(&ld->lcmap, (uint64_t)(uintptr_t)b, ni);
     }
@@ -1719,6 +1808,7 @@ void embi_lay_lc_put(embi_lctx *c, embi_box *b, const embi_cs *cs, const embi_lr
     e->depth = depth;
     e->serial = ++ld->lc_serial;
     e->used = e->serial;
+    lead_sync(ld, ei);
     for (uint32_t q = 0; q < nref; q++) {
         uint32_t ri = e->refoff + q;
         embi_lc_ref *r = &ld->lcref.data[ri];
