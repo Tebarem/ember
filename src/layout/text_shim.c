@@ -393,6 +393,15 @@ uint64_t embi_tshim_content_hash(const embi_lay_shaped *s, uint32_t lo, uint32_t
     if (hi > lo) {
         h = embi_hash_bytes(s->lay.text + lo, hi - lo, h);
     }
+    /* The levels of the paragraphs in the range, which the line takes the base direction from. */
+    for (uint32_t i = 0; i < s->lay.paras.len; i++) {
+        const embi_text_para *pp = &s->lay.paras.data[i];
+        const uint32_t pend = i + 1 < s->lay.paras.len ? s->lay.paras.data[i + 1].begin : s->lay.text_len;
+        if (pend < lo || pp->begin > hi) {
+            continue;
+        }
+        h = embi_hash64(h ^ ((uint64_t)pp->level | (uint64_t)pp->neutral << 8 | (uint64_t)pp->begin << 16));
+    }
     for (uint32_t r = 0; r < s->lay.runs.len; r++) {
         const embi_text_run *run = &s->lay.runs.data[r];
         if (run->text_end <= lo || run->text_begin >= hi) {
@@ -400,6 +409,10 @@ uint64_t embi_tshim_content_hash(const embi_lay_shaped *s, uint32_t lo, uint32_t
         }
         h = hash_float(h, run->size);
         h = embi_hash64(h ^ run->inst);
+        /* The synthetic bold and oblique the draw applies, and the bidi level and direction the line orders runs by: a run
+         * shaped without a style key (a form control's text, a list marker, SVG text) has the same glyphs and advances in a
+         * family with one face whatever its weight or slant. */
+        h = embi_hash64(h ^ ((uint64_t)run->synth | (uint64_t)run->level << 8 | (uint64_t)run->rtl << 16));
         /* The face, by its process-wide id (not its address, which a face loaded later may take again): two faces that match
          * the same font request may give the same glyph ids, advances and offsets for other glyphs (a web font that replaced
          * a fallback, or the faces of two text systems). */

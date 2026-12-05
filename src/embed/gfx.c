@@ -998,16 +998,11 @@ static void draw_item(seg *s, const embi_ditem *it, float alpha)
         const uint32_t rgba = scale_rgba(it->colors[0], alpha);
         /* The glyphs of a run drawn as the frame before drew them are taken from the renderer (embi_frame_text_key): the item's
          * content hash says what the run holds in its range, and the origin and color are the rest of what the draw reads.
-         * The content hash covers the run's key, which for a run the layout shaped is the hash of its text and of its whole
-         * shaping style (the weight, style and font-synthesis that make a synthetic bold or oblique, the direction that sets
-         * the bidi levels the draw orders runs by). A run shaped without one (key 0: a form control's text, a list marker,
-         * SVG text) has a content hash that does not tell those apart, so its glyphs are drawn every time. */
-        uint64_t key = 0, k1 = 0, k2 = 0;
+         * The content hash covers the run's faces, sizes, instances, glyphs, synthetic bold and oblique, and the bidi levels
+         * of its runs and paragraphs, whether or not the layout shaped the run with a style key. */
+        uint64_t key = 0;
         const uint64_t chash = embi_ditem_chash(it);
-        if (run != nullptr) {
-            embi_tshim_key(run, &k1, &k2);
-        }
-        if (chash != 0 && (k1 | k2) != 0) {
+        if (chash != 0) {
             const uint64_t w[4] = {chash, (uint64_t)it->aux3 | (uint64_t)it->aux2 << 32, (uint64_t)rgba,
                                    embi_hash_bytes(it->f, 2 * sizeof it->f[0], 0x7E47u)};
             key = embi_frame_text_key(s->f, embi_hash_bytes(w, sizeof w, 0x7E47u), xf);
