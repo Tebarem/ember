@@ -170,7 +170,22 @@ struct embi_frame {
     uint32_t cap_p, cap_x, cap_c, cap_b, cap_g, cap_s;
     EMBI_VEC(uint32_t) cap_slugs; /* the slug blobs the capture's outline prims read */
     EMBI_VEC(uint32_t) order;     /* the chunks the frame draws, in paint order */
+
+    /* Text kept across frames (embi_frame_text_keep_begin): while a keep is open, nothing is culled to the damage, and the
+     * prims recorded from tk_p0 on are the text's; tk_over0 is the overflow flag when it opened. */
+    bool tk_open;
+    bool tk_over0;
+    bool tk_dropped0; /* cap_dropped when it opened (the keep notes its own drops in cap_dropped) */
+    uint32_t tk_p0;
 };
+
+/* A text drawing kept by the renderer (embi_frame_text_keep_end): its glyph prims are tk_prims[first, first + n), with the
+ * transform and clip of the draw that recorded them (each reuse sets its own); used is the frame that last drew it. */
+typedef struct embi_tkeep_ent {
+    uint64_t key;
+    uint32_t first, n;
+    uint64_t used;
+} embi_tkeep_ent;
 
 struct embi_renderer {
     SDL_GPUDevice *dev;
@@ -222,6 +237,14 @@ struct embi_renderer {
     uint32_t last_draws;
     uint32_t last_batches; /* batches and prims of the last frame that drew (instrumentation) */
     uint32_t last_prims;
+
+    /* Text kept across frames (embi_frame_text_key): key -> 1 + index of tk_ents */
+    embi_hashmap tk_map;
+    EMBI_VEC(embi_tkeep_ent) tk_ents;
+    EMBI_VEC(embi_prim) tk_prims;
+    uint64_t tk_frames; /* frames begun */
+    bool tk_off;        /* embi_renderer_text_keep_set */
+    embi_text_keep_stats tk_st;
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -564,6 +587,7 @@ embi_renderer *embi_renderer_create(embi_gpu *g, SDL_GPUTextureFormat target_for
     r->gpu = g;
     r->target_format = target_format;
     r->frame.r = r;
+    embi_hashmap_init(&r->tk_map);
     r->pipeline = embi_make_pipeline(g, target_format, &embi_shader_box, false);
     /* The replacing (region clear) pipeline is made by the warm-up or, failing that, by the first region frame: a
      * full frame never draws with it. */
@@ -829,6 +853,9 @@ void embi_renderer_destroy(embi_renderer *r)
     }
     embi_scene_destroy(r->scene, dev);
     embi_glyph_destroy(r->glyphs);
+    embi_hashmap_free(&r->tk_map);
+    embi_vec_free(&r->tk_ents);
+    embi_vec_free(&r->tk_prims);
     embi_gbuf_release(dev, &r->run_buf);
     embi_vec_free(&r->runs);
     embi_slug_destroy(r->slug);
@@ -951,6 +978,45 @@ static void embi_frame_reset(embi_frame *f)
     }
 }
 
+/* Keeps the kept text within EMBI_TKEEP_MAX_PRIMS prims: when it holds more, only what the last frame drew stays, and when
+ * that is still more than half of it, nothing does. What stays is copied into a new array, in the order of the entries: an
+ * entry stored again (embi_frame_text_keep_end) has its prims after those of the entries that follow it, so moving them down
+ * in place could write over prims not yet moved. The new array is only as large as what stays. */
+static void embi_text_keep_trim(embi_renderer *r)
+{
+    if (r->tk_prims.len <= EMBI_TKEEP_MAX_PRIMS) {
+        return;
+    }
+    embi_hashmap_clear(&r->tk_map);
+    r->tk_st.trims++;
+    uint32_t ne = 0, np = 0;
+    for (uint32_t i = 0; i < r->tk_ents.len; i++) {
+        const embi_tkeep_ent e = r->tk_ents.data[i];
+        if (e.used + 1u >= r->tk_frames) {
+            r->tk_ents.data[ne++] = e;
+            np += e.n;
+        }
+    }
+    if (np > EMBI_TKEEP_MAX_PRIMS / 2u) {
+        ne = 0;
+        np = 0;
+    }
+    typeof(r->tk_prims) kept = {};
+    embi_vec_reserve(&kept, np);
+    for (uint32_t i = 0; i < ne; i++) {
+        embi_tkeep_ent *e = &r->tk_ents.data[i];
+        if (e->n > 0) {
+            SDL_memcpy(kept.data + kept.len, r->tk_prims.data + e->first, (size_t)e->n * sizeof *kept.data);
+        }
+        e->first = kept.len;
+        kept.len += e->n;
+        (void)embi_hashmap_put(&r->tk_map, e->key, (uint64_t)i + 1u);
+    }
+    embi_vec_free(&r->tk_prims);
+    r->tk_prims = kept;
+    r->tk_ents.len = ne;
+}
+
 static embi_frame *embi_frame_open(embi_renderer *r, uint32_t width_px, uint32_t height_px,
                                    float device_scale, bool region, embi_dev_rect damage, embi_scene *scene)
 {
@@ -991,6 +1057,9 @@ static embi_frame *embi_frame_open(embi_renderer *r, uint32_t width_px, uint32_t
         embi_scene_clear(r->scene);
     }
     r->scene_glyph_gen = glyph_gen;
+    r->tk_frames++;
+    embi_text_keep_trim(r);
+    f->tk_open = false;
     r->frame_open = true;
     return f;
 }
@@ -1374,7 +1443,7 @@ static void embi_frame_push_prim(embi_frame *f, const embi_prim *p, uint32_t tex
 static bool embi_region_culled(const embi_frame *f, float x, float y, float w, float h,
                                uint32_t xform)
 {
-    if (!f->region || f->scene != nullptr) { /* a chunk is complete: the scene draws it whatever the damage */
+    if (!f->region || f->scene != nullptr || f->tk_open) { /* a chunk, or kept text, is complete whatever the damage */
         return false;
     }
     const float *m = embi_vec_at(&f->xforms, xform).m;
@@ -2119,6 +2188,19 @@ bool embi_frame_text_target(const embi_frame *f, uint32_t xform, embi_text_targe
 #define EMBI_TEXTBIT_TEXT 1u
 #define EMBI_TEXTBIT_LCD 2u
 
+/* Region frames only: whether a glyph prim at the device px rect r misses the damage grown by 2 px (and is not recorded). */
+static bool embi_glyph_culled(const embi_frame *f, const float r[4])
+{
+    if (!f->region || f->scene != nullptr || f->tk_open) {
+        return false;
+    }
+    const float dx0 = (float)f->damage.x - 2.0f;
+    const float dy0 = (float)f->damage.y - 2.0f;
+    const float dx1 = (float)((int64_t)f->damage.x + f->damage.w) + 2.0f;
+    const float dy1 = (float)((int64_t)f->damage.y + f->damage.h) + 2.0f;
+    return r[0] + r[2] < dx0 || r[0] > dx1 || r[1] + r[3] < dy0 || r[1] > dy1;
+}
+
 /* The glyph cache path of embi_frame_fill_text (gpu/glyph.h): a gray glyph of grid-fitted text whose map to device px is
  * an axis-aligned scale and a translation is drawn from its cell. bits are the text bits of the prim. Returns true when
  * the glyph is done with (drawn from the cache, or culled), false when it is for the Slug path. */
@@ -2163,14 +2245,8 @@ static bool embi_frame_glyph(embi_frame *f, uint64_t key, const embi_qcurve *cur
             return false;
         }
     }
-    if (f->region && f->scene == nullptr) {
-        const float dx0 = (float)f->damage.x - 2.0f;
-        const float dy0 = (float)f->damage.y - 2.0f;
-        const float dx1 = (float)((int64_t)f->damage.x + f->damage.w) + 2.0f;
-        const float dy1 = (float)((int64_t)f->damage.y + f->damage.h) + 2.0f;
-        if (pl.rect[0] + pl.rect[2] < dx0 || pl.rect[0] > dx1 || pl.rect[1] + pl.rect[3] < dy0 || pl.rect[1] > dy1) {
-            return true;
-        }
+    if (embi_glyph_culled(f, pl.rect)) {
+        return true;
     }
     /* A cached glyph prim: its cell's device px rect, the cell's texel origin and the glyph's offset within its whole
      * px in the extra block (see EMBI_PRIM_GLYPH). */
@@ -2221,6 +2297,142 @@ void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves
         embi_vec_at(&f->tags, before).pipe = EMBI_PIPE_LCD;
         f->lcd_prims++;
     }
+}
+
+/* Text kept across frames -------------------------------------------------- */
+
+static bool embi_tkeep_prim_ok(const embi_frame *f, uint32_t i)
+{
+    const embi_prim *p = &f->prims.data[i];
+    const embi_ptag *t = &f->tags.data[i];
+    return (p->kind & EMBI_PRIM_OUTLINE) == 0u && (p->kind & EMBI_PRIM_KIND_MASK) == EMBI_PRIM_GLYPH && t->tex == EMBI_NO_TEX &&
+           t->pipe == f->blend_pipe;
+}
+
+uint64_t embi_frame_text_key(const embi_frame *f, uint64_t content, uint32_t xform)
+{
+    embi_text_target tt;
+    if (f == nullptr || content == 0 || f->r->tk_off || !embi_frame_text_target(f, xform, &tt) || !tt.fit) {
+        return 0;
+    }
+    /* what the text path reads of the frame (embi_frame_text_target, the hinting) and of the glyph cache (its cells) */
+    uint64_t h = embi_hash64(content ^ 0x7E47C0DEull);
+    h = embi_hash_bytes(tt.m, sizeof tt.m, h);
+    const uint64_t bits = (uint64_t)tt.lcd | (uint64_t)f->text_hinting << 1 | (uint64_t)f->blend_pipe << 8 |
+                          (uint64_t)((uint32_t)f->text_aa & 0xFFu) << 16;
+    h = embi_hash64(h ^ bits);
+    h = embi_hash64(h ^ embi_glyph_generation(f->r->glyphs));
+    return h | 1u;
+}
+
+bool embi_frame_text_reuse(embi_frame *f, uint64_t key, uint32_t xform, uint32_t clip)
+{
+    if (f == nullptr || key == 0 || f->tk_open) {
+        return false;
+    }
+    embi_renderer *r = f->r;
+    uint64_t v = 0;
+    if (!embi_hashmap_get(&r->tk_map, key, &v)) {
+        r->tk_st.misses++;
+        return false;
+    }
+    embi_tkeep_ent *e = &r->tk_ents.data[v - 1u];
+    if (e->key != key || f->prims.len + e->n >= EMBI_RENDER_MAX_PRIMS || !embi_xform_usable(f, xform) ||
+        clip >= f->clips.len) {
+        r->tk_st.misses++;
+        return false;
+    }
+    embi_vec_reserve(&f->prims, f->prims.len + e->n);
+    embi_vec_reserve(&f->tags, f->tags.len + e->n);
+    for (uint32_t i = 0; i < e->n; i++) {
+        embi_prim p = r->tk_prims.data[e->first + i];
+        if (embi_glyph_culled(f, p.rect)) {
+            continue;
+        }
+        p.xform = xform;
+        p.clip = clip;
+        embi_frame_push_prim(f, &p, EMBI_NO_TEX);
+    }
+    e->used = r->tk_frames;
+    r->tk_st.hits++;
+    r->tk_st.prims_reused += e->n;
+    return true;
+}
+
+void embi_frame_text_keep_begin(embi_frame *f)
+{
+    if (f == nullptr || f->tk_open) {
+        return;
+    }
+    f->tk_open = true;
+    f->tk_over0 = f->overflow;
+    f->tk_dropped0 = f->cap_dropped;
+    f->cap_dropped = false;
+    f->tk_p0 = f->prims.len;
+}
+
+void embi_frame_text_keep_end(embi_frame *f, uint64_t key)
+{
+    if (f == nullptr || !f->tk_open) {
+        return;
+    }
+    f->tk_open = false;
+    const bool dropped = f->cap_dropped; /* a glyph left out (a full outline cache, a failed upload): drawn as it is, not kept */
+    f->cap_dropped = f->cap_dropped || f->tk_dropped0;
+    embi_renderer *r = f->r;
+    const uint32_t p0 = f->tk_p0, n = f->prims.len - p0;
+    /* A drawing of no prims is not kept: it would count nothing against the bound, so entries of it could grow without one. */
+    bool ok = key != 0 && !dropped && !f->overflow && f->overflow == f->tk_over0 && n > 0 && n <= EMBI_TKEEP_MAX_PRIMS / 4u;
+    for (uint32_t i = p0; i < f->prims.len && ok; i++) {
+        ok = embi_tkeep_prim_ok(f, i);
+    }
+    if (!ok) {
+        return; /* left as recorded: what the damage would have culled is drawn outside it, where the region does not reach */
+    }
+    uint64_t v = 0;
+    embi_tkeep_ent e = {key, r->tk_prims.len, n, r->tk_frames};
+    embi_vec_reserve(&r->tk_prims, r->tk_prims.len + n);
+    if (n > 0) {
+        SDL_memcpy(r->tk_prims.data + r->tk_prims.len, f->prims.data + p0, (size_t)n * sizeof *f->prims.data);
+    }
+    r->tk_prims.len += n;
+    if (embi_hashmap_get(&r->tk_map, key, &v) && r->tk_ents.data[v - 1u].key == key) {
+        r->tk_ents.data[v - 1u] = e; /* its old prims stay until a trim */
+    } else {
+        embi_vec_push(&r->tk_ents, e);
+        (void)embi_hashmap_put(&r->tk_map, key, (uint64_t)r->tk_ents.len);
+    }
+    r->tk_st.stores++;
+    /* the glyphs the damage culls are dropped now, as the glyph path drops them */
+    uint32_t k = p0;
+    for (uint32_t i = p0; i < f->prims.len; i++) {
+        if (!embi_glyph_culled(f, f->prims.data[i].rect)) {
+            f->prims.data[k] = f->prims.data[i];
+            f->tags.data[k] = f->tags.data[i];
+            k++;
+        }
+    }
+    f->prims.len = k;
+    f->tags.len = k;
+}
+
+void embi_renderer_text_keep_set(embi_renderer *r, bool on)
+{
+    if (r == nullptr) {
+        return;
+    }
+    r->tk_off = !on;
+    embi_hashmap_clear(&r->tk_map);
+    r->tk_ents.len = 0;
+    r->tk_prims.len = 0;
+}
+
+void embi_renderer_text_keep_stats(const embi_renderer *r, embi_text_keep_stats *out)
+{
+    *out = r->tk_st;
+    out->entries = r->tk_ents.len;
+    out->prims = r->tk_prims.len;
+    out->bytes = (uint64_t)r->tk_prims.cap * sizeof *r->tk_prims.data + (uint64_t)r->tk_ents.cap * sizeof *r->tk_ents.data;
 }
 
 /* Upload, batch and draw --------------------------------------------------- */

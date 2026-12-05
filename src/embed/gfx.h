@@ -156,6 +156,15 @@ void embi_gfx_set_retained(embi_gfx *gx, bool on, bool verify);
 uint64_t embi_gfx_verify_failures(embi_gfx *gx, uint64_t *draws);
 /* Tests: with fail, every upload of a bitmap glyph fails (the glyph is drawn from its outline until one succeeds). */
 void embi_gfx_test_fail_bitmaps(embi_gfx *gx, bool fail);
+/* The glyphs the renderer keeps across frames for the text runs it drew (gpu/render.h, embi_frame_text_key): turned off (false,
+ * for tests that compare the two) or on (the default), and what they did since the renderer was made. */
+typedef struct embi_gfx_text_keep_info {
+    uint64_t hits, misses, stores, trims, prims_reused;
+    uint32_t entries, prims;
+    uint64_t bytes;
+} embi_gfx_text_keep_info;
+void embi_gfx_set_text_keep(embi_gfx *gx, bool on);
+void embi_gfx_text_keep(const embi_gfx *gx, embi_gfx_text_keep_info *out);
 /* Tests: caps the outline cache at bytes (0: the default); the scene of the renderer. */
 void embi_gfx_test_slug_limit(embi_gfx *gx, uint32_t bytes);
 struct embi_scene;
