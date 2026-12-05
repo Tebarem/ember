@@ -231,6 +231,9 @@ typedef struct embi_punrec {
 typedef EMBI_VEC(embi_punrec) embi_punrec_vec;
 struct embi_pkeep;
 
+/* The slots of the cache of needs_order's answers in a build (paint.c). */
+enum { EMBI_PST_ORD_BITS = 8, EMBI_PST_ORD = 1 << EMBI_PST_ORD_BITS };
+
 /* The state of one build. */
 typedef struct embi_pst {
     embi_dl *d;
@@ -323,8 +326,8 @@ typedef struct embi_pst {
     uint32_t bare_skips;          /* the walks below a fragment left out (obare) */
     /* paint.c, needs_order: the flex and grid containers asked last (each is asked in several phases of its walk), by
      * fragment address, with the answer + 1 (0: none) */
-    const embi_frag *ord_f[32];
-    uint8_t ord_v[32];
+    const embi_frag *ord_f[EMBI_PST_ORD];
+    uint8_t ord_v[EMBI_PST_ORD];
 } embi_pst;
 
 /* W6b: the setup of embi_paint_document, split so that paint/incr.c can build one stacking context again. begin fills p

@@ -809,7 +809,7 @@ struct embi_pkeep {
     const embi_dl *o;              /* the list before */
     const embi_layout_changes *ch; /* what the layouts changed since it was built */
     uint32_t mask;                 /* of c->sidx */
-    uint32_t parts, items, missed, reshaped, rescrolled, empties, bare, laid;
+    uint32_t parts, items, missed, reshaped, rescrolled, empties, bare, laid, other, moved;
     /* embi_layout_change_of of the boxes asked last (a box is asked once in each phase of its walk), by box address: room for
      * the boxes of a page's walk, which mostly ask the record about boxes it does not hold (several lookups each) */
     const struct embi_box *cb[512];
@@ -930,6 +930,47 @@ static bool seg_empty(const embi_pseg *g, uint32_t j)
 {
     return g->i0 == g->i1 && g->r0 == g->r1 && g->c0 == g->c1 && g->x0 == g->x1 && g->s0 == g->s1 && g->u0 == g->u1 &&
            g->end == j + 1u && g->scroll_out == g->cur_scroll;
+}
+
+/* Whether part g holds nothing in its whole range: no item, record, table entry or write to unrec, its nested parts included
+ * (they may be parts that hold nothing either). */
+static bool seg_void(const embi_pseg *g)
+{
+    return g->i0 == g->i1 && g->r0 == g->r1 && g->c0 == g->c1 && g->x0 == g->x1 && g->s0 == g->s1 && g->u0 == g->u1 &&
+           g->scroll_out == g->cur_scroll;
+}
+
+static bool xf_translation(const float *m);
+
+/* Whether a walk of f at x, y under xf snaps each rect as one at x0, y0 does, moved by the same whole device pixels.
+ * snap_rect (paint.c) rounds (e + t) * scale for each edge e under the translation t of xf, halves away from zero: where
+ * that value is not negative it is floor(v + 0.5), which a whole move shifts by the move; where it is negative, or where the
+ * move takes it across zero, a half rounds the other way. So the move must be a whole number of device pixels exactly (in
+ * double: a CSS move that only rounds to one in float, such as 0.8 px at a scale of 1.25, is not), and every edge the walk
+ * may snap must give a value that is not negative at both places: the edges of f's border box and of the boxes below it,
+ * which its scrollable overflow holds (a part that holds nothing makes no clip, transform or scroll container: they all
+ * snap under xf). Under a transform that is not a translation nothing snaps. */
+static bool grid_move(const embi_pst *p, const embi_frag *f, uint32_t xf, float x0, float y0, float x, float y)
+{
+    const double sc = p->cfg != nullptr && p->cfg->scale > 0.0f ? (double)p->cfg->scale : 1.0;
+    const double dx = ((double)x - (double)x0) * sc, dy = ((double)y - (double)y0) * sc;
+    if (!(dx == round(dx) && dy == round(dy) && fabs(dx) < 65536.0 && fabs(dy) < 65536.0) || f->kind != EMBI_FK_BOX) {
+        return false;
+    }
+    float tx = 0.0f, ty = 0.0f;
+    if (xf != 0) {
+        const float *m = p->d->xforms.data[xf].m;
+        if (!xf_translation(m)) {
+            return true;
+        }
+        tx = m[4]; /* p->unsnap is 0 in a plain state (embi_pseg_plain) */
+        ty = m[5];
+    }
+    float ov[4];
+    embi_frag_ov(f, ov);
+    const float lx = ov[0] < 0.0f ? ov[0] : 0.0f, ly = ov[1] < 0.0f ? ov[1] : 0.0f, fs = (float)sc;
+    return (x0 + lx + tx) * fs >= 0.0f && (x + lx + tx) * fs >= 0.0f && (y0 + ly + ty) * fs >= 0.0f &&
+           (y + ly + ty) * fs >= 0.0f;
 }
 
 /* Where the entries a part of the list before names go in the list being built: its own entries after the tables, at bc, bx
@@ -1107,9 +1148,9 @@ static bool part_mappable(const kmap *m, const embi_prec_vec *oprec)
 }
 
 /* Appends the part (mappable) to the list being built, with its records, its writes to unrec and the parts it nests. f is its
- * root now; with laid, a unit whose box was only laid out again (embi_pkeep_copy): f is another fragment than the part's, and
- * its own record takes f's size. */
-static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si, const embi_frag *f, bool laid)
+ * root now, at kx, ky; with laid, a unit whose box was laid out again or that the layout cache gave back with another fragment
+ * (embi_pkeep_copy): f is another fragment than the part's, and its own record takes f's size. */
+static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si, const embi_frag *f, bool laid, float kx, float ky)
 {
     embi_paint_cache *c = k->c;
     embi_pst *p = (embi_pst *)(uintptr_t)m->p;
@@ -1274,6 +1315,9 @@ static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si, const embi_frag
             g.k0 = UINT32_MAX;
             g.k1 = UINT32_MAX;
         }
+        /* where it is now: a part that holds nothing may be placed again (embi_pkeep_copy), its nested parts with it */
+        g.kx = j == si ? kx : g.kx + (kx - s->kx);
+        g.ky = j == si ? ky : g.ky + (ky - s->ky);
         if (j == si) {
             if (laid) {
                 g.f = f;
@@ -1440,17 +1484,22 @@ bool embi_pkeep_copy(embi_pst *p, const embi_frag *f, int ph, float kx, float ky
         return false;
     }
     const embi_pseg *s = &k->c->osegs.data[h - 1u];
-    if (!laid && s->f != f) {
-        return false; /* another fragment of the box (another layout of it, from the layout cache) */
+    /* A box the layouts did not lay out may have another fragment than the part's: another layout of it that the layout cache
+     * gave back, with that layout's fragments below it. A step 6 unit is then taken as one laid out again: its part is the
+     * same when that fragment's children are the ones the part noted, where they were. */
+    const bool other = !laid && s->f != f;
+    if (other && ph != EMBI_SEG_UNIT) {
+        return false;
     }
+    const bool regen = laid || other;
     if (s->ok != 0) {
         /* The record says that nothing below f changed, but the layout of f's parent may have set f's own fragment again
          * (its size, margins or flags: embi_pshape). Then f's own items and the clip of its content are made again, and its
          * children, walked, are each copied only if they are where they were, under the same transform and clip. */
         embi_pshape now;
         embi_pshape_of(f, &now);
-        if (laid ? !shape_fits(&now, &s->sh) || !own_fits(p, k, s, f) || !kids_same(k, s, f)
-                 : memcmp(&now, &s->sh, sizeof now) != 0) {
+        if (regen ? !shape_fits(&now, &s->sh) || !own_fits(p, k, s, f) || !kids_same(k, s, f)
+                  : memcmp(&now, &s->sh, sizeof now) != 0) {
             k->reshaped++;
             return false;
         }
@@ -1459,14 +1508,19 @@ bool embi_pkeep_copy(embi_pst *p, const embi_frag *f, int ph, float kx, float ky
     const embi_dl *n = p->d;
     kmap m = {o, p, s, xf, clip, n->clips.len, n->xforms.len, n->scrolls.len};
     uint32_t cs = 0;
-    if (s->ok == 0 || s->kx != kx || s->ky != ky || !embi_pseg_plain(p) || !xf_same(o, s->xf, n, xf) ||
-        !clip_fits(o, s->clip, n, clip, ph, f) || !map_tag(&m, s->cur_scroll, &cs) || cs != n->cur_scroll ||
-        !part_mappable(&m, &k->c->oprec)) {
+    /* A part that holds nothing at all is copied for its nested parts, placed where it is now, when it moved by whole device
+     * pixels: what its boxes paint is then the same at both places, as are the rects that snap to nothing (paint.c). */
+    const bool moved = s->kx != kx || s->ky != ky;
+    if (s->ok == 0 || (moved && (!seg_void(s) || !grid_move(p, f, xf, s->kx, s->ky, kx, ky))) || !embi_pseg_plain(p) ||
+        !xf_same(o, s->xf, n, xf) || !clip_fits(o, s->clip, n, clip, ph, f) || !map_tag(&m, s->cur_scroll, &cs) ||
+        cs != n->cur_scroll || !part_mappable(&m, &k->c->oprec)) {
         k->missed++;
         return false;
     }
-    part_copy(&m, k, h - 1u, f, laid);
+    part_copy(&m, k, h - 1u, f, regen, kx, ky);
     k->laid += laid ? 1u : 0u;
+    k->other += other ? 1u : 0u;
+    k->moved += moved ? 1u : 0u;
     return true;
 }
 
@@ -1542,6 +1596,8 @@ static bool keep_build(embi_paint_cache *c, embi_layout_engine *e, const embi_do
     c->kst.empties = k.empties;
     c->kst.bare = k.bare;
     c->kst.laid = k.laid;
+    c->kst.other = k.other;
+    c->kst.moved = k.moved;
     c->kst.painted = c->master.items.len - k.items;
     c->w_copied = k.items;
     c->w_painted = c->master.items.len - k.items;

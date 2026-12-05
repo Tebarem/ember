@@ -995,7 +995,30 @@ static void draw_item(seg *s, const embi_ditem *it, float alpha)
         if (geom) {
             embi_frame_set_text_hinting(s->f, EMBI_TEXT_HINTING_NONE);
         }
-        embi_tshim_draw_range(gx->text, s->f, run, it->aux3, it->aux2, it->f[0], it->f[1], scale_rgba(it->colors[0], alpha), xf, cl);
+        const uint32_t rgba = scale_rgba(it->colors[0], alpha);
+        /* The glyphs of a run drawn as the frame before drew them are taken from the renderer (embi_frame_text_key): the item's
+         * content hash says what the run holds in its range, and the origin and color are the rest of what the draw reads.
+         * The content hash covers the run's key, which for a run the layout shaped is the hash of its text and of its whole
+         * shaping style (the weight, style and font-synthesis that make a synthetic bold or oblique, the direction that sets
+         * the bidi levels the draw orders runs by). A run shaped without one (key 0: a form control's text, a list marker,
+         * SVG text) has a content hash that does not tell those apart, so its glyphs are drawn every time. */
+        uint64_t key = 0, k1 = 0, k2 = 0;
+        const uint64_t chash = embi_ditem_chash(it);
+        if (run != nullptr) {
+            embi_tshim_key(run, &k1, &k2);
+        }
+        if (chash != 0 && (k1 | k2) != 0) {
+            const uint64_t w[4] = {chash, (uint64_t)it->aux3 | (uint64_t)it->aux2 << 32, (uint64_t)rgba,
+                                   embi_hash_bytes(it->f, 2 * sizeof it->f[0], 0x7E47u)};
+            key = embi_frame_text_key(s->f, embi_hash_bytes(w, sizeof w, 0x7E47u), xf);
+        }
+        if (key == 0) {
+            embi_tshim_draw_range(gx->text, s->f, run, it->aux3, it->aux2, it->f[0], it->f[1], rgba, xf, cl);
+        } else if (!embi_frame_text_reuse(s->f, key, xf, cl)) {
+            embi_frame_text_keep_begin(s->f);
+            embi_tshim_draw_range(gx->text, s->f, run, it->aux3, it->aux2, it->f[0], it->f[1], rgba, xf, cl);
+            embi_frame_text_keep_end(s->f, key);
+        }
         if (geom) {
             embi_frame_set_text_hinting(s->f, view_mode);
         }
@@ -3065,6 +3088,29 @@ void embi_gfx_test_fail_bitmaps(embi_gfx *gx, bool fail)
     if (fail) {
         bitmaps_release(gx); /* the glyphs already uploaded must be uploaded again */
     }
+}
+
+void embi_gfx_set_text_keep(embi_gfx *gx, bool on)
+{
+    embi_renderer_text_keep_set(gx->r, on);
+}
+
+void embi_gfx_text_keep(const embi_gfx *gx, embi_gfx_text_keep_info *out)
+{
+    memset(out, 0, sizeof *out);
+    if (gx == nullptr || gx->r == nullptr) {
+        return;
+    }
+    embi_text_keep_stats st;
+    embi_renderer_text_keep_stats(gx->r, &st);
+    out->hits = st.hits;
+    out->misses = st.misses;
+    out->stores = st.stores;
+    out->trims = st.trims;
+    out->prims_reused = st.prims_reused;
+    out->entries = st.entries;
+    out->prims = st.prims;
+    out->bytes = st.bytes;
 }
 
 void embi_gfx_test_slug_limit(embi_gfx *gx, uint32_t bytes)

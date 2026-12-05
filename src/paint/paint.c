@@ -1329,7 +1329,7 @@ static bool needs_order(embi_pst *p, const embi_frag *f)
     if (!is_ordered(f)) {
         return false;
     }
-    const uint32_t h = (uint32_t)(((uint64_t)(uintptr_t)f * 0x9E3779B97F4A7C15ull) >> 59);
+    const uint32_t h = (uint32_t)(((uint64_t)(uintptr_t)f * 0x9E3779B97F4A7C15ull) >> (64 - EMBI_PST_ORD_BITS));
     if (p->ord_f[h] == f && p->ord_v[h] != 0) {
         return p->ord_v[h] == 2u;
     }

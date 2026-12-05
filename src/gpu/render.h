@@ -302,6 +302,31 @@ void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves
                           const float to_local[6], uint32_t rgba, float darken_px, bool lcd,
                           uint32_t xform, uint32_t clip);
 
+/* Text kept across frames. A text drawing (the glyphs of one run of a display item) records the same prims in every frame
+ * that draws it with the same content and the same frame state, so the renderer keeps them: embi_frame_text_key gives the key
+ * of a drawing of text whose content (its glyphs, origin and color) has the hash content under transform xform, from what the
+ * text path reads of the frame (embi_frame_text_target, the hinting, the blend) and the glyph cache's generation (its cells'
+ * places); 0 when it is not kept (content 0, a transform that is not fit, keeping turned off). embi_frame_text_reuse records
+ * the prims kept for key with the transform and clip given (true), or does nothing (false: the text is drawn). A drawing is
+ * kept by drawing it between embi_frame_text_keep_begin and embi_frame_text_keep_end(key): it is kept when it recorded only
+ * glyph cache prims (gray grid-fitted text), and at least one. While a keep is open nothing is culled to the damage of a region
+ * frame; the glyphs the damage misses are dropped at its end, as the glyph path drops them. The kept prims are trimmed to what
+ * the last frame drew when they pass EMBI_TKEEP_MAX_PRIMS. Two drawings are taken as the same by their 64-bit keys alone (the
+ * content is not compared), so the content hash must cover everything the drawing reads. */
+#define EMBI_TKEEP_MAX_PRIMS 16384u
+[[nodiscard]] uint64_t embi_frame_text_key(const embi_frame *f, uint64_t content, uint32_t xform);
+[[nodiscard]] bool embi_frame_text_reuse(embi_frame *f, uint64_t key, uint32_t xform, uint32_t clip);
+void embi_frame_text_keep_begin(embi_frame *f);
+void embi_frame_text_keep_end(embi_frame *f, uint64_t key);
+typedef struct embi_text_keep_stats {
+    uint64_t hits, misses, stores, trims, prims_reused;
+    uint32_t entries, prims; /* kept now */
+    uint64_t bytes;          /* the memory they hold */
+} embi_text_keep_stats;
+/* Turns keeping on (the default) or off; either drops what is kept. */
+void embi_renderer_text_keep_set(embi_renderer *r, bool on);
+void embi_renderer_text_keep_stats(const embi_renderer *r, embi_text_keep_stats *out);
+
 /* Uploads the frame and records its copy and render passes into cmd, targeting `target`.
  * clear == true clears to clear_rgba first (non-premultiplied, premultiplied here). Otherwise
  * the target contents are kept. For a region frame (embi_frame_begin_region) only the damage is

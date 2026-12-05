@@ -172,6 +172,8 @@ typedef struct embi_paint_keep_stats {
     uint32_t bare;       /* ... the walks below kept boxes, for their contexts or step 6 units, that it left out: the build
                           * before found nothing there */
     uint32_t laid;       /* ... the parts it copied of step 6 units whose box was only laid out again (EMBI_LCH_LAID) */
+    uint32_t other;      /* ... and of step 6 units whose box the layout cache gave back with another fragment */
+    uint32_t moved;      /* ... the parts that hold nothing it copied to where their box is now */
 } embi_paint_keep_stats;
 void embi_paint_cache_keep_stats(const embi_paint_cache *c, embi_paint_keep_stats *out);
 /* The runs of items of the master that the last call copied whole from the list before it (embi_paint_cache_keep_next), in the
