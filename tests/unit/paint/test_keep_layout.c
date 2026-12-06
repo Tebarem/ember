@@ -1431,4 +1431,76 @@ EMB_TEST(units_under_a_changed_clip_equal_a_full_build)
     EMB_CHECK(copied_all > 0u);
 }
 
+/* The entries of the list's scroll containers whose box makes more than one (with dups) or exactly one. */
+static uint32_t scroll_boxes(const embi_dl *dl, bool dups)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < dl->scrolls.len; i++) {
+        const embi_frag *a = (const embi_frag *)(uintptr_t)dl->scrolls.data[i].key;
+        if (dl->scrolls.data[i].root || a->box == nullptr) {
+            continue;
+        }
+        uint32_t same = 0;
+        for (uint32_t j = 0; j < dl->scrolls.len; j++) {
+            const embi_frag *b = (const embi_frag *)(uintptr_t)dl->scrolls.data[j].key;
+            same += !dl->scrolls.data[j].root && b->box == a->box ? 1u : 0u;
+        }
+        n += (same > 1u) == dups ? 1u : 0u;
+    }
+    return n;
+}
+
+/* Many scroll containers laid out again at once in place, each a new fragment (some scrolled): each one's entry in the list
+ * before is found by its box and takes the new fragment (rescrolled, once a container), and the parts inside them are copied
+ * under it. Every list equals a full build. */
+EMB_TEST(many_resized_scroll_containers_are_each_found_by_their_box)
+{
+    enum { N = 24 };
+    char page[16384];
+    size_t k = (size_t)snprintf(page, sizeof page,
+                                "<style>html,body{margin:0} #col{display:grid;grid-template-columns:repeat(6,100px);"
+                                "grid-auto-rows:60px} .s{overflow:auto;display:grid;grid-auto-rows:15px;height:var(--h,20px);"
+                                "align-self:start} .s>div{height:14px;background:#eef;border-bottom:1px solid #99c} "
+                                ".h{display:inline-block;overflow:hidden;width:40px;white-space:nowrap}</style><div id=col>");
+    for (int i = 0; i < N; i++) {
+        k += (size_t)snprintf(page + k, sizeof page - k,
+                              "<div id=s%d class=s><div>a %d <span class=h>a name too long %d</span></div><div>b %d</div>"
+                              "<div>c</div></div>",
+                              i, i, i, i);
+    }
+    (void)snprintf(page + k, sizeof page - k, "</div>");
+    ph h = ph_make(page, "");
+    embi_paint_cache *c = embi_paint_cache_create();
+    embi_paint_cache_keep_next(c, true);
+    embi_dl out;
+    embi_dl_init(&out);
+    keep_paint(&h, c, &out, false);
+    for (int i = 0; i < N; i += 5) {
+        char id[8];
+        snprintf(id, sizeof id, "s%d", i);
+        embi_frag *f = (embi_frag *)frag_of(embi_layout_root(h.eng, h.doc), ph_id(&h, id));
+        EMB_REQUIRE(f != nullptr);
+        embi_layout_frag_set_scroll(h.eng, h.doc, f, 0.0f, 3.5f + (float)i);
+    }
+    keep_paint(&h, c, &out, true);
+    EMB_CHECK_EQ_INT((int)scroll_boxes(&out, false), 2 * N); /* each container and its name */
+    EMB_CHECK_EQ_INT((int)scroll_boxes(&out, true), 0);
+    static const char *const sizes[] = {"--h:31.5px", "--h:12px", "--h:40px", ""};
+    for (uint32_t s = 0; s < sizeof sizes / sizeof sizes[0]; s++) {
+        set_attr(&h, "col", "style", sizes[s]);
+        embi_paint_keep_stats st = keep_once(&h, c, &out);
+        if (s == 0) {
+            SDL_Log("many resized scroll containers: parts %u items %u painted %u rescrolled %u", st.parts, st.items, st.painted,
+                    st.rescrolled);
+        }
+        EMB_CHECK(equals_full(&h, &out));
+        EMB_CHECK_EQ_INT((int)st.builds, (int)s + 2);
+        EMB_CHECK_EQ_INT((int)st.rescrolled, N); /* the containers, not their names, which were kept */
+        EMB_CHECK(st.parts >= 3u * N); /* every row of every container */
+    }
+    embi_dl_free(&out);
+    embi_paint_cache_free(c);
+    ph_free(&h);
+}
+
 EMB_TEST_MAIN()
