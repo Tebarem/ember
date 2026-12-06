@@ -213,6 +213,7 @@ struct embi_paint_cache {
     /* the box of each scroll container of the master (parallel to master.scrolls, set by a build), and of the list before:
      * a container laid out again has a new fragment, which keep_build takes for the old one's (embi_pkeep_scroll) */
     EMBI_VEC(const struct embi_box *) sbox, osbox;
+    embi_hashmap osidx; /* keep_build: osbox by box: 1 + the index of the box's one entry that is not the root's, 0 for several */
     u32_vec kidx; /* part_copy: where each part it copies goes */
     /* the fragments below which collect and gather find nothing (embi_pst.bare): of the master, and of the list before */
     embi_hashmap bare, obare;
@@ -256,6 +257,7 @@ void embi_paint_cache_free(embi_paint_cache *c)
     embi_vec_free(&c->sidx);
     embi_vec_free(&c->sbox);
     embi_vec_free(&c->osbox);
+    embi_hashmap_free(&c->osidx);
     embi_vec_free(&c->kidx);
     embi_vec_free(&c->kruns);
     embi_thash_free(&c->thash);
@@ -1239,26 +1241,31 @@ static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si, const embi_frag
             break;
         }
     }
-    const uint32_t nr0 = p->prec->len;
-    for (uint32_t r = s->r0; r < s->r1; r++) {
-        embi_prec x = c->oprec.data[r];
-        x.first = x.first - s->i0 + ni0;
-        x.ctx = p->cur_ctx;
-        (void)map_xf(m, x.xf, &x.xf);
-        (void)map_clip(m, x.clip, &x.clip);
-        x.next = 0;
-        x.ibv = 0;
-        if (laid && x.f == s->f) {
-            x.f = f;
-            x.bb[2] = f->w;
-            x.bb[3] = f->h;
+    /* the records are copied whole too, then set in place */
+    const uint32_t nr0 = p->prec->len, nrn = s->r1 - s->r0;
+    embi_vec_reserve(p->prec, nr0 + nrn);
+    if (nrn > 0) {
+        memcpy(p->prec->data + nr0, c->oprec.data + s->r0, (size_t)nrn * sizeof *p->prec->data);
+    }
+    p->prec->len = nr0 + nrn;
+    for (uint32_t r = 0; r < nrn; r++) {
+        embi_prec *x = &p->prec->data[nr0 + r];
+        x->first = x->first - s->i0 + ni0;
+        x->ctx = p->cur_ctx;
+        (void)map_xf(m, x->xf, &x->xf);
+        (void)map_clip(m, x->clip, &x->clip);
+        x->next = 0;
+        x->ibv = 0;
+        if (laid && x->f == s->f) {
+            x->f = f;
+            x->bb[2] = f->w;
+            x->bb[3] = f->h;
         }
         /* the element is found from the fragment again: a box kept by the layouts may hold another element, equal to the one it
          * had (adopt.c; layout.h, embi_layout_changes) */
-        if (x.f != nullptr) {
-            x.el = embi_pb_frag_element(x.f);
+        if (x->f != nullptr) {
+            x->el = embi_pb_frag_element(x->f);
         }
-        embi_vec_push(p->prec, x);
     }
     const uint32_t nu0 = p->ulog->len;
     for (uint32_t u = s->u0; u < s->u1; u++) {
@@ -1285,54 +1292,59 @@ static void part_copy(const kmap *m, embi_pkeep *k, uint32_t si, const embi_frag
         nk += j == si || !seg_empty(&c->osegs.data[j], j) ? 1u : 0u;
     }
     c->kidx.data[s->end - si] = nk;
+    /* each part is written where it goes and set in place there (a part is a large record, and a unit's children with it) */
+    embi_vec_reserve(p->segs, ns0 + nk);
     for (uint32_t j = si; j < s->end; j++) {
         if (j != si && seg_empty(&c->osegs.data[j], j)) {
             continue;
         }
-        embi_pseg g = c->osegs.data[j];
-        g.from = j == si ? s->i0 + 1u : 0u;
-        g.i0 = g.i0 - s->i0 + ni0;
-        g.i1 = g.i1 - s->i0 + ni0;
-        g.r0 = g.r0 - s->r0 + nr0;
-        g.r1 = g.r1 - s->r0 + nr0;
-        g.c0 = g.c0 - s->c0 + m->bc;
-        g.c1 = g.c1 - s->c0 + m->bc;
-        g.x0 = g.x0 - s->x0 + m->bx;
-        g.x1 = g.x1 - s->x0 + m->bx;
-        g.s0 = g.s0 - s->s0 + m->bs;
-        g.s1 = g.s1 - s->s0 + m->bs;
-        g.u0 = g.u0 - s->u0 + nu0;
-        g.u1 = g.u1 - s->u0 + nu0;
-        g.end = c->kidx.data[g.end - si] + ns0;
-        if (g.k0 != UINT32_MAX && p->kids != nullptr) {
-            const uint32_t nk0 = p->kids->len;
-            for (uint32_t i = g.k0; i < g.k1; i++) {
-                embi_vec_push(p->kids, c->okids.data[i]);
+        embi_pseg *g = &p->segs->data[p->segs->len++];
+        *g = c->osegs.data[j];
+        g->from = j == si ? s->i0 + 1u : 0u;
+        g->i0 = g->i0 - s->i0 + ni0;
+        g->i1 = g->i1 - s->i0 + ni0;
+        g->r0 = g->r0 - s->r0 + nr0;
+        g->r1 = g->r1 - s->r0 + nr0;
+        g->c0 = g->c0 - s->c0 + m->bc;
+        g->c1 = g->c1 - s->c0 + m->bc;
+        g->x0 = g->x0 - s->x0 + m->bx;
+        g->x1 = g->x1 - s->x0 + m->bx;
+        g->s0 = g->s0 - s->s0 + m->bs;
+        g->s1 = g->s1 - s->s0 + m->bs;
+        g->u0 = g->u0 - s->u0 + nu0;
+        g->u1 = g->u1 - s->u0 + nu0;
+        g->end = c->kidx.data[g->end - si] + ns0;
+        if (g->k0 != UINT32_MAX && p->kids != nullptr) {
+            const uint32_t nk0 = p->kids->len, nkn = g->k1 - g->k0;
+            embi_vec_reserve(p->kids, nk0 + nkn);
+            if (nkn > 0) {
+                memcpy(p->kids->data + nk0, c->okids.data + g->k0, (size_t)nkn * sizeof *p->kids->data);
             }
-            g.k1 = nk0 + (g.k1 - g.k0);
-            g.k0 = nk0;
+            p->kids->len = nk0 + nkn;
+            g->k0 = nk0;
+            g->k1 = nk0 + nkn;
         } else {
-            g.k0 = UINT32_MAX;
-            g.k1 = UINT32_MAX;
+            g->k0 = UINT32_MAX;
+            g->k1 = UINT32_MAX;
         }
         /* where it is now: a part that holds nothing may be placed again (embi_pkeep_copy), its nested parts with it */
-        g.kx = j == si ? kx : g.kx + (kx - s->kx);
-        g.ky = j == si ? ky : g.ky + (ky - s->ky);
+        g->kx = j == si ? kx : g->kx + (kx - s->kx);
+        g->ky = j == si ? ky : g->ky + (ky - s->ky);
         if (j == si) {
             if (laid) {
-                g.f = f;
-                embi_pshape_of(f, &g.sh);
+                g->f = f;
+                embi_pshape_of(f, &g->sh);
             }
-            g.xf = m->xf;
-            g.clip = m->clip;
-            g.cur_scroll = n->cur_scroll;
-        } else if (!map_xf(m, g.xf, &g.xf) || !map_clip(m, g.clip, &g.clip) || !map_tag(m, g.cur_scroll, &g.cur_scroll)) {
-            g.ok = 0;
+            g->xf = m->xf;
+            g->clip = m->clip;
+            g->cur_scroll = n->cur_scroll;
+        } else if (!map_xf(m, g->xf, &g->xf) || !map_clip(m, g->clip, &g->clip) ||
+                   !map_tag(m, g->cur_scroll, &g->cur_scroll)) {
+            g->ok = 0;
         }
-        if (!map_tag(m, g.scroll_out, &g.scroll_out)) {
-            g.ok = 0;
+        if (!map_tag(m, g->scroll_out, &g->scroll_out)) {
+            g->ok = 0;
         }
-        embi_vec_push(p->segs, g);
     }
     uint32_t out = 0;
     if (map_tag(m, s->scroll_out, &out)) {
@@ -1375,16 +1387,12 @@ void embi_pkeep_scroll(embi_pst *p, const embi_frag *k)
      * A box that had more than one scroll container (its fragments in columns) is left alone. */
     embi_dl *o = (embi_dl *)(uintptr_t)kp->o;
     const uint64_t nk = (uint64_t)(uintptr_t)k;
-    uint32_t at = UINT32_MAX;
-    for (uint32_t i = 0; i < o->scrolls.len; i++) {
-        if (!o->scrolls.data[i].root && c->osbox.data[i] == k->box) {
-            if (at != UINT32_MAX) {
-                return;
-            }
-            at = i;
-        }
+    uint64_t v = 0;
+    if (!embi_hashmap_get(&c->osidx, (uint64_t)(uintptr_t)k->box, &v) || v == 0) {
+        return; /* (no entry of the box, or several) */
     }
-    if (at != UINT32_MAX && o->scrolls.data[at].key != nk) {
+    const uint32_t at = (uint32_t)(v - 1u);
+    if (o->scrolls.data[at].key != nk) {
         o->scrolls.data[at].key = nk;
         kp->rescrolled++;
     }
@@ -1574,6 +1582,15 @@ static bool keep_build(embi_paint_cache *c, embi_layout_engine *e, const embi_do
     embi_hashmap th = c->obare;
     c->obare = c->bare;
     c->bare = th;
+    /* the scroll containers of the list before by box (embi_pkeep_scroll) */
+    embi_hashmap_clear(&c->osidx);
+    for (uint32_t i = 0; i < c->kold.scrolls.len && c->osbox.len == c->kold.scrolls.len; i++) {
+        if (!c->kold.scrolls.data[i].root) {
+            bool added = false;
+            uint64_t *v = embi_hashmap_ref(&c->osidx, (uint64_t)(uintptr_t)c->osbox.data[i], 0, &added);
+            *v = added ? i + 1u : 0u;
+        }
+    }
     /* every layout run makes a new root fragment: the viewport's scroll container of the list before is the new one */
     const uint64_t nroot = (uint64_t)(uintptr_t)root;
     for (uint32_t i = 0; i < c->kold.scrolls.len && c->k_root != nroot; i++) {
