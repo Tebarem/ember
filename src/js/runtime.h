@@ -114,6 +114,9 @@ enum embi_js_proto {
     EMBI_JS_PROTO_REGEXP_STRING_ITER,
     /* Not a prototype: the empty shape cached for null-prototype objects (object.c). */
     EMBI_JS_PROTO_NULL_ROOT_SHAPE,
+    /* Not a prototype: the shape of a new array (its prototype's root shape and a writable length) for the prototype
+     * of the last array made the long way (object.c embi_js_array_create_cap). */
+    EMBI_JS_PROTO_ARRAY_SHAPE,
     EMBI_JS_PROTO_COUNT
 };
 
@@ -201,6 +204,8 @@ struct embi_js_runtime {
     /* J5m1: the megamorphic stub cache (ic.c), allocated by the first megamorphic fill and freed
      * with the runtime. Emptied by every collection. */
     struct embi_js_stub_cache *stub_cache;
+    /* Arrays made with the cached shape of EMBI_JS_PROTO_ARRAY_SHAPE (object.c), for the tests. */
+    uint64_t array_shape_hits;
     /* J6a: the legacy RegExp static properties (builtins_regexp.c). Plain C fields, written on
      * every successful match without a write barrier: the collector marks src and input as roots.
      * src is the string of the last legacy match (the caps refer to it); input is [[RegExpInput]],

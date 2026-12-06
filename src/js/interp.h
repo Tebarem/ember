@@ -90,6 +90,7 @@ typedef struct embi_js_vm {
     struct embi_js_varray *ir_pool[EMBI_JS_IR_POOL_MAX];
     uint32_t nir_pool;
     uint64_t ir_reused; /* records the pool gave back (tests) */
+    uint64_t ir_packed_steps; /* steps of array records that read a packed Array in place (interp.c ir_step; tests) */
 } embi_js_vm;
 
 /* Empties the record pool of rt's interpreter (the collector calls it at the end of every collection). */

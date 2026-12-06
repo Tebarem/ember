@@ -351,8 +351,15 @@ void embi_jsc_emit_sym(cunit *p, uint8_t kind, embi_js_value name, cscope *scope
     cfunc *f = p->fn;
     uint32_t idx = (uint32_t)f->syms.len;
     uint32_t pc = embi_jsc_emit_op32(p, ops[kind], idx);
-    csym s = {name, scope, direct, nullptr, -1, -1, pc, kind};
+    csym s = {name, scope, direct, nullptr, -1, -1, pc, kind, false};
     CF_PUSH(f, syms, s);
+}
+
+void embi_jsc_emit_pre_init(cunit *p, embi_js_value name, cscope *scope, cbind *direct)
+{
+    embi_jsc_emit_op(p, EMBI_JSOP_PUSH_EMPTY);
+    embi_jsc_emit_sym(p, SYM_KIND_INIT, name, scope, direct);
+    p->fn->syms.data[p->fn->syms.len - 1u].pre = true;
 }
 
 /* ------------------------------------------------------------------ unit lifetime */
@@ -600,6 +607,18 @@ void embi_jsc_write_callee_store(cfunc *f, uint32_t pc)
     }
 }
 
+uint32_t embi_jsc_undef_const(cfunc *f)
+{
+    for (size_t i = 0; i < f->consts.len; i++) {
+        if (f->consts.data[i] == EMBI_JS_UNDEFINED) {
+            return (uint32_t)i;
+        }
+    }
+    uint32_t k = (uint32_t)f->consts.len;
+    CF_PUSH(f, consts, EMBI_JS_UNDEFINED);
+    return k;
+}
+
 static void rewrite_global_sites(cunit *p, cfunc *f)
 {
     (void)p;
@@ -613,6 +632,13 @@ static void rewrite_global_sites(cunit *p, cfunc *f)
             }
         }
         if (!upval_is_global(f, s->upidx)) {
+            continue;
+        }
+        if ((s->kind == SYM_KIND_GET || s->kind == SYM_KIND_TYPEOF) && embi_jsc_undef_fold_on &&
+            embi_jsc_is_undefined_name(s->name)) {
+            f->code.data[s->pc] = EMBI_JSOP_PUSH_CONST;
+            embi_js_wr32(&f->code.data[s->pc + 1], embi_jsc_undef_const(f));
+            embi_jsc_undef_folded++;
             continue;
         }
         uint8_t op;
@@ -870,6 +896,98 @@ static void embi_jsc_fuse(cfunc *f)
     }
 }
 
+/* ------------------------------------------------------------------ jump threading */
+
+bool embi_jsc_thread_on = true;
+_Thread_local uint64_t embi_jsc_threaded;
+bool embi_jsc_undef_fold_on = true;
+_Thread_local uint64_t embi_jsc_undef_folded;
+bool embi_jsc_tdz_elide_on = true;
+_Thread_local uint64_t embi_jsc_tdz_elided;
+
+bool embi_jsc_is_undefined_name(embi_js_value name)
+{
+    static const char want[] = "undefined";
+    if (!embi_js_is_string(name)) {
+        return false;
+    }
+    const embi_js_string *s = embi_js_as_string(name);
+    if (embi_js_str_len(s) != sizeof want - 1u || embi_js_str_is_rope(s)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < sizeof want - 1u; i++) {
+        if (embi_js_str_at(s, i) != (uint16_t)want[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The jumps whose target may be moved past an unconditional JMP: they only move the pc to their
+ * operand (at +1), and the JMP they land on does nothing but move it on. SWITCH_JMP keeps its target
+ * (its operand names the first case test), and the generator, async and delegate ops keep theirs. */
+static bool thread_site(uint8_t op)
+{
+    switch (op) {
+    case EMBI_JSOP_JMP:
+    case EMBI_JSOP_JMP_TRUE:
+    case EMBI_JSOP_JMP_FALSE:
+    case EMBI_JSOP_JMP_TRUE_KEEP:
+    case EMBI_JSOP_JMP_FALSE_KEEP:
+    case EMBI_JSOP_JMP_NOT_NULLISH_KEEP:
+    case EMBI_JSOP_ITER_NEXT:
+    case EMBI_JSOP_FOR_IN_NEXT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Jump threading: a jump that lands on a JMP takes that JMP's target instead, along a chain of them.
+ * The compiler leaves such chains where code is laid out behind jumps (a for head's pattern, the end
+ * of a branch that ends in a loop's back edge, a TDZ tail's return), and each link costs a dispatch.
+ * No byte moves: only jump operands change, so the exception, position and dynamic-site tables keep
+ * their pcs. A JMP that goes backward checks for an interrupt (interp.c), so a chain is followed past
+ * a backward link only when the threaded jump is a JMP that goes backward itself (and so checks), and
+ * no further. */
+static void thread_jumps(cfunc *f)
+{
+    uint32_t len = (uint32_t)f->code.len;
+    uint8_t *code = f->code.data;
+    if (!embi_jsc_thread_on) {
+        return;
+    }
+    for (uint32_t p = 0; p < len;) {
+        uint8_t op = code[p];
+        uint32_t sz = embi_js_op_table[op].size;
+        EMBI_ASSERT(sz > 0 && p + sz <= len);
+        if (thread_site(op)) {
+            uint32_t first = embi_js_rd32(code + p + 1);
+            uint32_t to = first;
+            for (uint32_t hops = 0; hops < 16u && to < len && len - to >= 5u && code[to] == EMBI_JSOP_JMP; hops++) {
+                uint32_t next = embi_js_rd32(code + to + 1);
+                if (next == to) {
+                    break;
+                }
+                if (next < to) {
+                    if (op == EMBI_JSOP_JMP && next <= p) {
+                        to = next;
+                    }
+                    break;
+                }
+                to = next;
+            }
+            /* A backward JMP keeps going backward, so its interrupt check stays. */
+            bool keeps_check = !(op == EMBI_JSOP_JMP && first <= p && to > p);
+            if (to != first && keeps_check) {
+                embi_js_wr32(code + p + 1, to);
+                embi_jsc_threaded++;
+            }
+        }
+        p += sz;
+    }
+}
+
 static void build_one(cunit *p, cfunc *f)
 {
     embi_jsc_tdz_upsites(f);
@@ -893,6 +1011,7 @@ static void build_one(cunit *p, cfunc *f)
     const char *file = p->file ? p->file : "";
     size_t file_len = strlen(file);
 
+    thread_jumps(f);
     embi_jsc_fuse(f);
 
     /* FP1a: every side table of the cell lives in one allocation (c->blk), laid out here. A malloc
