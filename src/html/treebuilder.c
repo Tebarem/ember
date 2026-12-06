@@ -922,8 +922,13 @@ static void link_at(loc L, embi_node *node)
     }
     if (before) {
         embi_tree_link_chain(p, node, node, before);
-    } else if (node->first_child == nullptr) {
-        /* The common case, a fresh leaf appended: the links written inline. */
+    } else if (node->first_child == nullptr && node->wrapper == nullptr &&
+               (node->type != EMBI_NODE_ELEMENT || ((embi_element *)node)->attrs == nullptr ||
+                ((embi_element *)node)->attrs->content == nullptr)) {
+        /* The common case, a fresh leaf appended: the links written inline. A node that script has seen (it has a
+         * wrapper; an inline script ran while it was open, and the tree builder moves it now) or that holds template
+         * contents takes the full link, with the DOM's hooks: the bindings list a wrapper by whether its node is
+         * connected, and a clean tree that gets it must be told. */
         embi_node *last = p->last_child;
         node->parent = p;
         node->prev = last;

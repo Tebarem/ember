@@ -394,6 +394,7 @@ static embi_bind_obj *bo_new_in_cell(embi_bind_ctx *c, uint16_t iface, void *ptr
     bo->iface = iface;
     bo->ptr = ptr;
     bo->widx = UINT32_MAX;
+    bo->lidx = 0;
     bo->in_cell = true;
     return bo;
 }
@@ -476,10 +477,73 @@ static void list_wrapped(embi_bind_ctx *c, embi_bind_obj *bo)
     c->wrapped[c->nwrapped++] = bo;
 }
 
+/* bo->lidx: 0, or the place of the record in ctx->rcon, ctx->sdet (LIDX_S) or ctx->sclean (LIDX_S | LIDX_CLEAN): its
+ * index plus one, with the list's bits. */
+#define LIDX_S 0x80000000u
+#define LIDX_CLEAN 0x40000000u
+#define LIDX_INDEX 0x3fffffffu
+
+enum { RL_RCON = 0, RL_SDET = LIDX_S, RL_SCLEAN = LIDX_S | LIDX_CLEAN };
+
+static void rl_push(embi_bind_reclist *l, embi_bind_obj *bo)
+{
+    if (l->len == l->cap) {
+        uint32_t cap = l->cap ? l->cap * 2 : 64;
+        l->data = embi_realloc(l->data, l->cap * sizeof *l->data, cap * sizeof *l->data);
+        l->cap = cap;
+    }
+    l->data[l->len++] = bo;
+}
+
+static void rl_free(embi_bind_reclist *l)
+{
+    embi_free(l->data, l->cap * sizeof *l->data);
+    *l = (embi_bind_reclist){0};
+}
+
+static embi_bind_reclist *rl_list(embi_bind_ctx *c, uint32_t bits)
+{
+    return bits == RL_SCLEAN ? &c->sclean : bits == RL_SDET ? &c->sdet : &c->rcon;
+}
+
+static void rl_add(embi_bind_ctx *c, embi_bind_obj *bo, uint32_t which)
+{
+    embi_bind_reclist *l = rl_list(c, which);
+    rl_push(l, bo);
+    bo->lidx = l->len | which;
+}
+
+/* Takes the record out of its list: the last entry fills its place. */
+static void rl_drop(embi_bind_ctx *c, embi_bind_obj *bo)
+{
+    embi_bind_reclist *l = rl_list(c, bo->lidx & ~LIDX_INDEX);
+    const uint32_t i = (bo->lidx & LIDX_INDEX) - 1u;
+    embi_bind_obj *last = l->data[--l->len];
+    l->data[i] = last;
+    last->lidx = (last->lidx & ~LIDX_INDEX) | (i + 1u);
+    bo->lidx = 0;
+}
+
+static void rl_clear(embi_bind_reclist *l)
+{
+    for (uint32_t i = 0; i < l->len; i++) {
+        l->data[i]->lidx = 0;
+    }
+    l->len = 0;
+}
+
+static bool gc_rooted(const embi_node *n);
+static void clean_touch(embi_bind_ctx *c, embi_node *n);
+static void cset_clear(embi_bind_ctx *c);
+static void clean_move(embi_bind_ctx *c, embi_node *r, uint32_t from, uint32_t to);
+
 /* Removes the record from the list, keeping the records of the last collection's survivors before young_from: a hole
  * among them is filled with the last of them, and its place with the last record. */
 static void unlist_wrapped(embi_bind_ctx *c, embi_bind_obj *bo)
 {
+    if (bo->lidx != 0) {
+        rl_drop(c, bo);
+    }
     uint32_t hole = bo->widx;
     if (hole == UINT32_MAX) {
         return;
@@ -547,6 +611,11 @@ embi_js_value embi_bind_node_value(embi_bind_ctx *c, embi_node *n)
     embi_js_value v = wrap_done(c, bo);
     n->wrapper = bo;
     list_wrapped(c, bo);
+    if (gc_rooted(n)) {
+        rl_add(c, bo, RL_RCON);
+    } else if (c->clen != 0) {
+        clean_touch(c, n); /* a young wrapper in its tree */
+    }
     return v;
 }
 
@@ -663,6 +732,23 @@ static bool node_rooted(const embi_node *n)
 static bool gc_rooted(const embi_node *n)
 {
     return node_rooted(n) && !n->doc->script_made;
+}
+
+/* The root of the tree whose wrappers live and die together (the ephemeron rule, tree_mark): life_root(n), except
+ * that the template contents of a template whose tree is gc-rooted make a tree of their own. The rule keeps a detached
+ * tree from being freed under a live wrapper; contents owned by such a template are not freed with wrappers, and each
+ * template's contents stay a small tree to walk (root_young_wrapped), not the document. */
+static embi_node *group_root(embi_node *n)
+{
+    embi_node *r = n;
+    while (r->parent) {
+        r = r->parent;
+    }
+    if (r->type == EMBI_NODE_FRAGMENT && ((embi_fragment *)r)->host) {
+        embi_node *g = group_root(((embi_fragment *)r)->host);
+        return gc_rooted(g) ? r : g;
+    }
+    return r;
 }
 
 /* The script-made document that holds the memory of n (the node document, or for template contents the document of the
@@ -799,27 +885,61 @@ static bool tree_mark(embi_js_tracer *t, void *data)
     return any;
 }
 
+/* Makes the young record bo old: it moves to wrapped[young_from], and young_from past it. */
+static void promote(embi_bind_ctx *c, embi_bind_obj *bo)
+{
+    const uint32_t i = bo->widx;
+    const uint32_t lo = c->young_from;
+    if (i != lo) {
+        embi_bind_obj *m = c->wrapped[lo];
+        c->wrapped[i] = m;
+        m->widx = i;
+        c->wrapped[lo] = bo;
+        bo->widx = lo;
+    }
+    c->young_from = lo + 1u;
+    if (bo->lidx != 0) {
+        rl_drop(c, bo); /* from rcon */
+    }
+    if (bo->ptr != nullptr && !gc_rooted(bo->ptr)) {
+        rl_add(c, bo, RL_SDET);
+    }
+}
+
 /* Moves the records of wrapped[young_from..nwrapped) whose wrappers become old in this collection before the others,
  * and young_from past them: the records before young_from are the old wrappers', the ones after it the young ones' (or
- * dead ones'), which the young root pass of a minor collection lists (root_young_wrapped). */
+ * dead ones'), which the young root pass of a minor collection reads through ctx->rcon (root_young_wrapped). After a
+ * young pass, the marked young records are the ones it traced (ctx->ysurv); otherwise every record is read, and the
+ * lists are made again. */
 static void young_partition(embi_bind_ctx *c)
 {
-    uint32_t lo = c->roots_listed_all ? 0 : c->young_from;
-    for (uint32_t i = lo; i < c->nwrapped; i++) {
+    if (!c->roots_listed_all) {
+        for (uint32_t k = 0; k < c->ysurv.len; k++) {
+            embi_bind_obj *bo = c->ysurv.data[k];
+            if (bo->widx != UINT32_MAX && bo->widx >= c->young_from && embi_js_gc_promotes(c->rt, &bo->obj->hdr)) {
+                promote(c, bo);
+            }
+        }
+        c->ysurv.len = 0;
+        return;
+    }
+    c->ysurv.len = 0;
+    rl_clear(&c->sdet);
+    rl_clear(&c->sclean);
+    rl_clear(&c->rcon);
+    cset_clear(c);
+    c->young_from = 0;
+    for (uint32_t i = 0; i < c->nwrapped; i++) {
         embi_bind_obj *bo = c->wrapped[i];
-        if (!obj_marked(bo) || !embi_js_gc_promotes(c->rt, &bo->obj->hdr)) {
+        if (!obj_marked(bo)) {
             continue;
         }
-        if (i != lo) {
-            embi_bind_obj *m = c->wrapped[lo];
-            c->wrapped[i] = m;
-            m->widx = i;
-            c->wrapped[lo] = bo;
-            bo->widx = lo;
+        if (embi_js_gc_promotes(c->rt, &bo->obj->hdr)) {
+            promote(c, bo);
+        } else if (bo->ptr != nullptr && gc_rooted(bo->ptr)) {
+            rl_add(c, bo, RL_RCON);
         }
-        lo++;
     }
-    c->young_from = lo;
 }
 
 /* The grouping tables (c->groups, c->group_scratch) up to this size stay on the context after a major collection. */
@@ -839,6 +959,7 @@ static void tree_clear(void *data)
      * gc.c age_survivors) join the records before young_from; the young ones and the records listed from here on
      * follow. */
     young_partition(c);
+    c->young_hook = false;
     /* The grouping tables are rebuilt by every collection. Minor collections reuse them; a major one, rare and the one
      * a heap shrinks after, leaves only small ones. */
     const bool major = embi_js_gc_major_clearing(c->rt);
@@ -853,6 +974,18 @@ static void tree_clear(void *data)
         c->cap_groups = 0;
         c->ngroups = 0;
         c->groups_sorted = false;
+    }
+    if (major && c->wcap * sizeof *c->wset > GROUP_KEEP_BYTES) {
+        embi_free(c->wset, c->wcap * sizeof *c->wset);
+        c->wset = nullptr;
+        c->wcap = 0;
+        c->wlen = 0;
+    }
+    if (major && c->ccap * sizeof *c->cset > GROUP_KEEP_BYTES) {
+        embi_free(c->cset, c->ccap * sizeof *c->cset);
+        c->cset = nullptr;
+        c->ccap = 0;
+        c->clen = 0;
     }
     if (c->nxdocs == 0) {
         return;
@@ -926,125 +1059,376 @@ static void root_wrapped(embi_js_tracer *t, embi_bind_ctx *c, uint32_t from, uin
             embi_js_mark_value(t, embi_js_from_object(bo->obj));
             continue;
         }
-        group_add(c, life_root(bo->ptr), bo);
+        group_add(c, group_root(bo->ptr), bo);
     }
 }
 
-/* The wrapped nodes of the tree of root r (template contents included), counted up to `limit`. *budget counts down the
- * nodes visited; at 0 the walk stops with *over set. */
-static uint32_t tree_wrapped_count(embi_node *r, uint32_t limit, uint32_t *budget, bool *over)
+/* The set of tree roots of a minor collection (ctx->wset). */
+static uint32_t wset_slot(const embi_bind_ctx *c, const embi_node *r)
 {
-    uint32_t n = 0;
-    for (embi_node *x = r; x; x = embi_next_in_tree(r, x)) {
-        if (*budget == 0) {
-            *over = true;
-            return n;
+    uint64_t h = ((uint64_t)(uintptr_t)r >> 6) * 0x9E3779B97F4A7C15ull;
+    return (uint32_t)(h >> 32) & (c->wcap - 1u);
+}
+
+/* Empties the set, with room for `want` roots. */
+static void wset_reset(embi_bind_ctx *c, uint32_t want)
+{
+    uint32_t cap = 64;
+    while (cap / 2u < want) {
+        cap *= 2u;
+    }
+    if (cap > c->wcap) {
+        embi_free(c->wset, c->wcap * sizeof *c->wset);
+        c->wset = embi_calloc(cap, sizeof *c->wset);
+        c->wcap = cap;
+    } else if (c->wlen != 0) {
+        SDL_memset(c->wset, 0, c->wcap * sizeof *c->wset);
+    }
+    c->wlen = 0;
+}
+
+static bool wset_has(const embi_bind_ctx *c, const embi_node *r)
+{
+    for (uint32_t k = wset_slot(c, r);; k = (k + 1u) & (c->wcap - 1u)) {
+        if (c->wset[k] == r) {
+            return true;
         }
-        (*budget)--;
-        if (x->wrapper && ++n > limit) {
-            return n;
+        if (c->wset[k] == nullptr) {
+            return false;
+        }
+    }
+}
+
+/* Adds r; false when it was there. */
+static bool wset_add(embi_bind_ctx *c, embi_node *r)
+{
+    if (2u * (c->wlen + 1u) > c->wcap) {
+        embi_node **old = c->wset;
+        const uint32_t ocap = c->wcap;
+        c->wcap = ocap * 2u;
+        c->wset = embi_calloc(c->wcap, sizeof *c->wset);
+        for (uint32_t i = 0; i < ocap; i++) {
+            if (old[i] != nullptr) {
+                uint32_t k = wset_slot(c, old[i]);
+                while (c->wset[k] != nullptr) {
+                    k = (k + 1u) & (c->wcap - 1u);
+                }
+                c->wset[k] = old[i];
+            }
+        }
+        embi_free(old, ocap * sizeof *old);
+    }
+    uint32_t k = wset_slot(c, r);
+    for (; c->wset[k] != nullptr; k = (k + 1u) & (c->wcap - 1u)) {
+        if (c->wset[k] == r) {
+            return false;
+        }
+    }
+    c->wset[k] = r;
+    c->wlen++;
+    return true;
+}
+
+/* ------------------------------------------------------------------ clean trees
+ *
+ * A tree that is not gc-rooted (a detached tree, or the tree of a document made by script) whose wrappers (of this
+ * context) were all old when a minor collection walked it has no young wrapper to mark, and gets none until something
+ * changes it: a node goes in or out of it (the DOM's touch hook, which covers both kinds of tree), a node of it gets a
+ * wrapper, or a template of it starts or stops being connected (which moves its contents to another tree). Its
+ * root is in ctx->cset, and the old records of its nodes in ctx->sclean, not ctx->sdet: minor collections skip it. The
+ * changes above take the root out of cset and the records back to sdet (clean_touch). A major collection empties both.
+ * The roots of cset are also set in ctx->touch_filter, which the DOM reads before it calls the touch hook: most trees
+ * that change are not clean, and the DOM tells so without a call, from the bit of their root. Only a tree whose document
+ * reads this filter (set_doc_ctx: the context's document, its documents made by script and their template owners) can
+ * be clean: the changes of any other tree would not be reported here. A tree that moves to another document is touched
+ * before it moves (adopt_subtree in tree.c), while its old document still reports it. */
+
+static uint32_t cset_slot(const embi_bind_ctx *c, const embi_node *r)
+{
+    uint64_t h = ((uint64_t)(uintptr_t)r >> 6) * 0x9E3779B97F4A7C15ull;
+    return (uint32_t)(h >> 32) & (c->ccap - 1u);
+}
+
+/* Makes the touch filter anew from cset once 64 more roots were added to it since it was last made than cset holds:
+ * the roots that left cset since then would otherwise fill it. */
+static void filter_refresh(embi_bind_ctx *c)
+{
+    if (++c->filter_adds <= c->clen + 64u) {
+        return;
+    }
+    c->touch_filter = (embi_dom_touch_filter){0};
+    for (uint32_t i = 0; i < c->ccap; i++) {
+        if (c->cset[i] != nullptr) {
+            embi_dom_touch_filter_add(&c->touch_filter, c->cset[i]);
+        }
+    }
+    c->filter_adds = c->clen;
+    c->filter_remakes++;
+}
+
+static void cset_add(embi_bind_ctx *c, embi_node *r)
+{
+    if (2u * (c->clen + 1u) > c->ccap) {
+        embi_node **old = c->cset;
+        const uint32_t ocap = c->ccap;
+        c->ccap = ocap ? ocap * 2u : 64u;
+        c->cset = embi_calloc(c->ccap, sizeof *c->cset);
+        for (uint32_t i = 0; i < ocap; i++) {
+            if (old[i] != nullptr) {
+                uint32_t k = cset_slot(c, old[i]);
+                while (c->cset[k] != nullptr) {
+                    k = (k + 1u) & (c->ccap - 1u);
+                }
+                c->cset[k] = old[i];
+            }
+        }
+        embi_free(old, ocap * sizeof *old);
+    }
+    uint32_t k = cset_slot(c, r);
+    for (; c->cset[k] != nullptr; k = (k + 1u) & (c->ccap - 1u)) {
+        if (c->cset[k] == r) {
+            return;
+        }
+    }
+    c->cset[k] = r;
+    c->clen++;
+    embi_dom_touch_filter_add(&c->touch_filter, r);
+    filter_refresh(c);
+}
+
+/* Removes r (linear probing: the entries after it move back into the hole). False when it was not there. */
+static bool cset_remove(embi_bind_ctx *c, const embi_node *r)
+{
+    if (c->clen == 0) {
+        return false;
+    }
+    const uint32_t mask = c->ccap - 1u;
+    uint32_t k = cset_slot(c, r);
+    while (c->cset[k] != r) {
+        if (c->cset[k] == nullptr) {
+            return false;
+        }
+        k = (k + 1u) & mask;
+    }
+    uint32_t hole = k;
+    for (uint32_t j = (hole + 1u) & mask; c->cset[j] != nullptr; j = (j + 1u) & mask) {
+        const uint32_t home = cset_slot(c, c->cset[j]);
+        /* the entry at j may fill the hole when its home slot is not cyclically in (hole, j] */
+        if (((j - home) & mask) >= ((j - hole) & mask)) {
+            c->cset[hole] = c->cset[j];
+            hole = j;
+        }
+    }
+    c->cset[hole] = nullptr;
+    c->clen--;
+    return true;
+}
+
+static void cset_clear(embi_bind_ctx *c)
+{
+    if (c->clen != 0) {
+        SDL_memset(c->cset, 0, c->ccap * sizeof *c->cset);
+        c->clen = 0;
+    }
+    c->touch_filter = (embi_dom_touch_filter){0};
+    c->filter_adds = 0;
+}
+
+/* Every clean tree stops being clean: its root leaves cset, and its records go back to sdet. */
+static void cset_dirty_all(embi_bind_ctx *c)
+{
+    for (uint32_t i = 0; i < c->ccap && c->clen != 0; i++) {
+        if (c->cset[i] != nullptr) {
+            clean_move(c, c->cset[i], RL_SCLEAN, RL_SDET);
+        }
+    }
+    cset_clear(c);
+}
+
+/* Moves the records of this context in the tree of root r (template contents included) that are in the list `from`
+ * to the list `to` (RL_SDET, RL_SCLEAN). */
+static void clean_move(embi_bind_ctx *c, embi_node *r, uint32_t from, uint32_t to)
+{
+    for (embi_node *x = r; x; x = embi_next_in_tree(r, x)) {
+        embi_bind_obj *w = x->wrapper;
+        if (w != nullptr && w->ctx == c && (w->lidx & ~LIDX_INDEX) == from && w->lidx != 0) {
+            rl_drop(c, w);
+            rl_add(c, w, to);
         }
         if (x->type == EMBI_NODE_ELEMENT) {
             embi_element *el = (embi_element *)x;
             if (el->attrs && el->attrs->content) {
-                n += tree_wrapped_count(el->attrs->content, limit - (n < limit ? n : limit), budget, over);
-                if (*over || n > limit) {
-                    return n;
-                }
+                clean_move(c, el->attrs->content, from, to);
             }
         }
     }
-    return n;
 }
 
-/* True when the tree of root r (the nodes whose life_root is r: r's subtree and the template contents inside it) holds a
- * marked wrapper of this context, listed before old_end (a survivor of the last collection), that the root pass would
- * list under r. The young ones are in the run of r, which the caller looks at. *budget counts down the nodes visited;
- * at 0 the walk stops with *over set. */
-static bool tree_holds_marked(embi_bind_ctx *c, embi_node *r, uint32_t old_end, uint32_t *budget, bool *over)
+/* Something may change the tree of n, or give it a young wrapper: every tree n may belong to (its root, and for
+ * template contents the trees of the templates) stops being clean. */
+static void clean_touch(embi_bind_ctx *c, embi_node *n)
+{
+    for (embi_node *x = n; c->clen != 0;) {
+        embi_node *r = x;
+        while (r->parent) {
+            r = r->parent;
+        }
+        if (embi_dom_touch_filter_has(&c->touch_filter, r) && cset_remove(c, r)) {
+            clean_move(c, r, RL_SCLEAN, RL_SDET);
+        }
+        if (r->type != EMBI_NODE_FRAGMENT || ((embi_fragment *)r)->host == nullptr) {
+            return;
+        }
+        x = ((embi_fragment *)r)->host;
+    }
+}
+
+static embi_bind_ctx *ctx_of_node(const embi_node *n)
+{
+    return n->doc != nullptr ? n->doc->bind_ctx : nullptr;
+}
+
+/* The DOM's touch hook: a detached tree, or the tree of a document made by script, is about to change shape. */
+static void on_touch(embi_node *n)
+{
+    embi_bind_ctx *c = ctx_of_node(n);
+    if (c != nullptr && c->clen != 0) {
+        clean_touch(c, n);
+    }
+}
+
+/* The DOM's connect hook, for each wrapped node and each template that becomes connected or stops being connected. A
+ * young record of a gc-rooted node is in ctx->rcon, an old one of a detached node in ctx->sdet (or ctx->sclean). The
+ * contents of a template that stops being connected join the template's tree. */
+static void on_connect(embi_node *n, bool connected)
+{
+    if (!connected && n->type == EMBI_NODE_ELEMENT && ((embi_element *)n)->attrs != nullptr &&
+        ((embi_element *)n)->attrs->content != nullptr) {
+        on_touch(((embi_element *)n)->attrs->content);
+    }
+    embi_bind_obj *bo = n->wrapper;
+    embi_bind_ctx *c = bo != nullptr ? bo->ctx : nullptr;
+    if (c == nullptr || bo->widx == UINT32_MAX) {
+        return;
+    }
+    const bool old = bo->widx < c->young_from;
+    if (connected) {
+        if (old && (bo->lidx & LIDX_S) != 0 && gc_rooted(n)) {
+            rl_drop(c, bo);
+        } else if (!old && bo->lidx == 0 && gc_rooted(n)) {
+            rl_add(c, bo, RL_RCON);
+        }
+    } else if (old && bo->lidx == 0) {
+        rl_add(c, bo, RL_SDET);
+    } else if (!old && bo->lidx != 0) {
+        rl_drop(c, bo);
+    }
+}
+
+/* Marks the wrappers of this context in the tree of root r (the nodes whose group_root is r: r's subtree and the
+ * template contents in it), and sets *young when one of them is young (listed from young_from on). With a budget,
+ * *budget counts down the nodes visited, and the walk stops, returning false, when it runs out. */
+static bool mark_tree(embi_js_tracer *t, embi_bind_ctx *c, embi_node *r, uint32_t *budget, bool *young)
 {
     for (embi_node *x = r; x; x = embi_next_in_tree(r, x)) {
-        if (*budget == 0) {
-            *over = true;
-            return false;
+        if (budget != nullptr) {
+            if (*budget == 0) {
+                return false;
+            }
+            (*budget)--;
         }
-        (*budget)--;
         embi_bind_obj *w = x->wrapper;
-        if (w && w->widx < old_end && w->ctx == c && !gc_rooted(x) && obj_marked(w)) {
-            return true;
+        if (w != nullptr && w->ctx == c) {
+            if (!obj_marked(w)) {
+                embi_js_mark_value(t, embi_js_from_object(w->obj));
+            }
+            *young = *young || w->widx >= c->young_from;
         }
         if (x->type == EMBI_NODE_ELEMENT) {
             embi_element *el = (embi_element *)x;
-            if (el->attrs && el->attrs->content && tree_holds_marked(c, el->attrs->content, old_end, budget, over)) {
-                return true;
-            }
-            if (*over) {
+            if (el->attrs && el->attrs->content && !mark_tree(t, c, el->attrs->content, budget, young)) {
                 return false;
             }
         }
     }
-    return false;
+    return true;
 }
 
 /* The root pass of a minor collection. The records before young_from survived a collection, so their wrappers are old
  * and marked: a connected one needs nothing, and a detached one matters only to the young wrappers of its tree, which
- * the ephemeron rule keeps when any wrapper of the tree is marked. So only the young records are listed. Each tree they
- * fall in is searched for a marked wrapper (an old one, or one the stack scan reached): when one is found, the tree's
- * young wrappers are marked here and leave the list; the other trees go to tree_mark, already grouped. The result is the
- * full pass's. When the searches would visit more nodes than the full pass looks at records, the full pass runs instead. */
+ * the ephemeron rule keeps. So the pass reads two short lists, not every young record and not the trees they sit in:
+ *  - the young records of gc-rooted nodes (ctx->rcon): their wrappers are roots;
+ *  - the old records of detached nodes in trees that are not clean (ctx->sdet): the young wrappers in their trees are
+ *    marked here. The pass walks those trees (a tree with no young wrapper becomes clean), or, when the walks would
+ *    visit more nodes than the pass reads records otherwise, looks up the tree of each young record;
+ * and the young wrappers of the other detached trees are marked when the marking reaches one of their tree: tracing it
+ * marks the others (embi_bind_trace), once per tree. The result is the full pass's with the ephemeron rule (tree_mark),
+ * which this collection does not need. */
 static void root_young_wrapped(embi_js_tracer *t, embi_bind_ctx *c)
 {
-    uint32_t from = c->young_from;
-    root_wrapped(t, c, from, c->nwrapped);
-    group_runs(c);
-    group_ent *g = c->groups;
-    uint32_t n = c->ngroups;
-    c->groups_sorted = true;
-    c->group_sorts++;
-    uint32_t budget = c->nwrapped > 256u ? c->nwrapped : 256u;
-    bool over = false;
-    uint32_t keep = 0;
-    uint32_t i = 0;
-    while (i < n) {
-        uint32_t j = i;
-        uint32_t linked = 0;
-        bool young_marked = false;
-        while (j < n && g[j].root == g[i].root) {
-            young_marked = young_marked || obj_marked(g[j].bo);
-            linked += ((embi_node *)g[j].bo->ptr)->wrapper == g[j].bo;
-            j++;
+    const uint32_t from = c->young_from;
+    wset_reset(c, c->sdet.len);
+    c->ysurv.len = 0;
+    const uint32_t young = c->nwrapped - from;
+    /* The walks may visit as many nodes as the pass reads records otherwise (young ones, and old ones of detached
+     * nodes): beyond that, looking up the tree of each young record costs less. */
+    uint32_t budget = young + c->sdet.len + 256u;
+    bool walked = true;
+    /* From the end: an entry that a tree turned clean takes out is replaced by one the loop has read already. Neighbors
+     * share a parent, and so a root. */
+    const embi_node *last_parent = nullptr;
+    embi_node *last_root = nullptr;
+    for (uint32_t i = c->sdet.len; i-- > 0;) {
+        if (i >= c->sdet.len) {
+            continue;
         }
-        /* When the tree has no more wrapped nodes than the run has records that their nodes link to (all of them, as
-         * unlink_dead_wrappers keeps it), every wrapped node of the tree has one of the run's young wrappers: no old
-         * one is there, and the walk reads no record. Otherwise the records of the other wrapped nodes are read. */
-        if (young_marked ||
-            (from != 0 && tree_wrapped_count(g[i].root, linked, &budget, &over) != linked && !over &&
-             tree_holds_marked(c, g[i].root, from, &budget, &over))) {
-            for (uint32_t k = i; k < j; k++) {
-                embi_js_mark_value(t, embi_js_from_object(g[k].bo->obj));
-            }
-        } else if (over) {
-            /* the young records are listed again; marking a wrapper twice changes nothing */
-            c->young_fallbacks++;
-            c->ngroups = 0;
-            c->groups_sorted = false;
-            root_wrapped(t, c, 0, c->nwrapped);
-            return;
-        } else {
-            if (keep != i) {
-                SDL_memmove(&g[keep], &g[i], (size_t)(j - i) * sizeof *g);
-            }
-            keep += j - i;
+        embi_bind_obj *bo = c->sdet.data[i];
+        embi_node *n = bo->ptr;
+        if (n == nullptr || gc_rooted(n)) {
+            rl_drop(c, bo);
+            continue;
         }
-        i = j;
+        if (n->parent == nullptr || n->parent != last_parent) {
+            last_parent = n->parent;
+            last_root = group_root(n);
+        }
+        if (!wset_add(c, last_root) || !walked) {
+            continue;
+        }
+        bool has_young = false;
+        walked = mark_tree(t, c, last_root, &budget, &has_young);
+        if (walked && !has_young && last_root->doc->touch_filter == &c->touch_filter) {
+            cset_add(c, last_root);
+            clean_move(c, last_root, RL_SDET, RL_SCLEAN);
+        }
     }
-    c->ngroups = keep;
+    if (!walked) {
+        c->young_fallbacks++;
+    }
+    for (uint32_t i = 0; i < c->rcon.len;) {
+        embi_bind_obj *bo = c->rcon.data[i];
+        if (bo->ptr == nullptr || !gc_rooted(bo->ptr)) {
+            rl_drop(c, bo);
+            continue;
+        }
+        embi_js_mark_value(t, embi_js_from_object(bo->obj));
+        i++;
+    }
+    if (!walked) {
+        for (uint32_t i = from; i < c->nwrapped; i++) {
+            embi_bind_obj *bo = c->wrapped[i];
+            embi_node *n = bo->ptr;
+            if (n != nullptr && !gc_rooted(n) && wset_has(c, group_root(n))) {
+                embi_js_mark_value(t, embi_js_from_object(bo->obj));
+            }
+        }
+    }
+    c->young_hook = true;
 }
 
 static void bind_root(embi_js_tracer *t, void *user)
 {
     embi_bind_ctx *c = user;
-    c->epoch++;
     for (int i = 0; i < EMBI_IF_COUNT; i++) {
         embi_js_mark_value(t, c->protos[i]);
     }
@@ -1059,6 +1443,18 @@ static void bind_root(embi_js_tracer *t, void *user)
     }
     /* Wrappers of connected nodes live as long as the document. The others are listed by the root of
      * their tree for tree_mark. */
+    if (embi_js_tracer_verifying(t)) {
+        /* The verifier's mark, after the marking of a minor collection and before its end (tree_clear): the lists and
+         * counters stay as this collection's root pass left them. */
+        for (uint32_t i = 0; i < c->nwrapped; i++) {
+            embi_bind_obj *bo = c->wrapped[i];
+            if (bo->ptr && gc_rooted(bo->ptr)) {
+                embi_js_mark_value(t, embi_js_from_object(bo->obj));
+            }
+        }
+        return;
+    }
+    c->epoch++;
     if (embi_js_tracer_partial(t)) {
         /* The pass that starts an incremental collection marks from the connected nodes' wrappers. The final pause
          * runs this pass again, and only that one lists the detached wrappers for tree_mark. */
@@ -1073,9 +1469,11 @@ static void bind_root(embi_js_tracer *t, void *user)
     }
     c->ngroups = 0;
     c->groups_sorted = false;
+    c->young_hook = false;
     if (embi_js_tracer_minor(t) && c->young_from <= c->nwrapped) {
         c->young_passes++;
         c->roots_listed_all = false;
+        c->groups_sorted = true; /* nothing to group: tree_mark has no work */
         root_young_wrapped(t, c);
     } else {
         c->roots_listed_all = true;
@@ -1099,6 +1497,23 @@ void embi_bind_trace(embi_js_object *o, embi_js_tracer *t)
     embi_js_mark_value(t, bo->listeners);
     if (bo->owner && bo->owner->obj) {
         embi_js_mark_value(t, embi_js_from_object(bo->owner->obj));
+    }
+    /* The ephemeron rule in a minor collection's young pass (root_young_wrapped): the first wrapper of a detached tree
+     * that the marking reaches marks the others. The verifier's mark (embi_js_tracer_verifying) is not a minor one, so
+     * it changes nothing here. */
+    embi_bind_ctx *c = bo->ctx;
+    if (!bo->is_node || c == nullptr || !c->young_hook || !embi_js_tracer_minor(t)) {
+        return;
+    }
+    if (bo->widx != UINT32_MAX && bo->widx >= c->young_from) {
+        rl_push(&c->ysurv, bo);
+    }
+    if (bo->ptr != nullptr && !gc_rooted(bo->ptr)) {
+        embi_node *r = group_root(bo->ptr);
+        if (wset_add(c, r)) {
+            bool young = false;
+            (void)mark_tree(t, c, r, nullptr, &young);
+        }
     }
 }
 
@@ -1147,6 +1562,9 @@ void embi_bind_finalize(embi_js_object *o)
              * stop referring to it first. */
             if (!node_rooted(root) && root->parent == nullptr &&
                 root->type != EMBI_NODE_DOCUMENT) {
+                if (c->clen != 0) {
+                    (void)cset_remove(c, root); /* the address may serve a new node */
+                }
                 if (!release_tree_wrappers(root)) {
                     embi_destroy_detached_unheld(root);
                 }
@@ -1256,6 +1674,7 @@ embi_bind_ctx *embi_bind_new_detached(embi_js_runtime *rt)
      * so every call that needs scratch memory would allocate and free a block. */
     (void)embi_arena_alloc(&c->arena, 1, 1);
     embi_js_root_add(rt, bind_root, c);
+    embi_dom_set_hooks(on_connect, on_touch);
 
     embi_bind_obj *gbo = bo_new(c, EMBI_IF_Window, c);
     c->gbo = gbo;
@@ -1286,11 +1705,29 @@ embi_bind_ctx *embi_bind_new_detached(embi_js_runtime *rt)
     return c;
 }
 
+/* The context of the document's nodes and of its template contents' (ctx_of_node). */
+static void set_doc_ctx(embi_document *doc, embi_bind_ctx *c)
+{
+    doc->bind_ctx = c;
+    doc->touch_filter = c != nullptr ? &c->touch_filter : nullptr;
+    if (doc->template_owner != nullptr) {
+        doc->template_owner->bind_ctx = c;
+        doc->template_owner->touch_filter = doc->touch_filter;
+    }
+}
+
 void embi_bind_attach_doc(embi_bind_ctx *c, embi_document *doc)
 {
     embi_impl_frag_cache_free(c); /* its fragments are nodes of the document it had */
     embi_impl_sel_cache_free(c);  /* so are the kept query results */
+    if (c->doc != nullptr && c->doc != doc && c->doc->bind_ctx == c) {
+        /* The document it had stops reporting to this context, which may be freed while that document lives on: its
+         * trees stop being clean (their changes would no longer be reported). */
+        set_doc_ctx(c->doc, nullptr);
+        cset_dirty_all(c);
+    }
     c->doc = doc;
+    set_doc_ctx(doc, c);
     embi_bind_observe_doc(c, doc);
 }
 
@@ -1323,6 +1760,7 @@ void embi_bind_add_xdoc(embi_bind_ctx *c, embi_document *doc)
     c->xdocs[c->nxdocs++] = doc;
     doc->script_made = true;
     doc->xfresh = true;
+    set_doc_ctx(doc, c);
     embi_bind_observe_doc(c, doc);
 }
 
@@ -1352,6 +1790,9 @@ void embi_bind_free(embi_bind_ctx *c)
         embi_impl_canvas_release(c);
         embi_observers_release(c);
         embi_document_unobserve(c->doc, c);
+        if (c->doc->bind_ctx == c) {
+            set_doc_ctx(c->doc, nullptr);
+        }
     }
     /* Every node wrapper becomes stale: it stops referring to its node and to this context. The
      * detached trees they own are freed with the document. */
@@ -1406,6 +1847,12 @@ void embi_bind_free(embi_bind_ctx *c)
     embi_free(c->wrapped, c->cap_wrapped * sizeof *c->wrapped);
     embi_free(c->groups, c->cap_groups * sizeof *c->groups);
     embi_free(c->group_scratch, c->group_scratch_bytes);
+    rl_free(&c->sdet);
+    rl_free(&c->sclean);
+    rl_free(&c->rcon);
+    rl_free(&c->ysurv);
+    embi_free(c->cset, c->ccap * sizeof *c->cset);
+    embi_free(c->wset, c->wcap * sizeof *c->wset);
     embi_free(c->pins, c->cap_pins * sizeof *c->pins);
     embi_free(c->protos, EMBI_IF_COUNT * sizeof *c->protos);
     embi_free(c, sizeof *c);

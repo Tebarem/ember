@@ -42,6 +42,12 @@ typedef struct embi_bind_ctx embi_bind_ctx;
 typedef struct embi_bind_member embi_bind_member;
 typedef struct embi_bind_obj embi_bind_obj;
 
+/* A list of records. */
+typedef struct embi_bind_reclist {
+    struct embi_bind_obj **data;
+    uint32_t len, cap;
+} embi_bind_reclist;
+
 /* The internal slot of a wrapper. ptr is the wrapped C object (an embi_node for node wrappers,
  * the implementation's own pointer otherwise, nullptr when the wrapper is stale). owned is C memory
  * the finalizer frees (owned_size bytes). same caches the [SameObject] values of the wrapper. */
@@ -58,7 +64,7 @@ struct embi_bind_obj {
     embi_js_value listeners; /* event listeners (impl_eventtarget.c), traced; 0 = none */
     uint32_t aux;         /* small implementation payload (a view kind, ...) */
     uint32_t widx;        /* index in ctx->wrapped, UINT32_MAX when the record is not listed */
-    uint32_t seen;        /* GC epoch stamp of the tree grouping pass */
+    uint32_t lidx;        /* node wrappers: list and place in ctx->rcon, sdet or sclean (bind.c LIDX_*), 0: none */
     uint16_t iface;       /* EMBI_IF_* of the most derived interface */
     bool is_node;         /* ptr is an embi_node */
     bool in_cell;         /* the record lives in the wrapper's own cell, after the object (bind.c bo_new_in_cell) */
@@ -272,8 +278,33 @@ struct embi_bind_ctx {
     uint32_t group_sorts;
     void *group_scratch; /* the grouping's tables (bind.c group_runs), kept between collections (bind.c tree_clear) */
     size_t group_scratch_bytes;
-    /* Root passes by kind (bind.c bind_root): minor ones that listed only the young records, minor ones whose tree
-     * searches ran over budget and fell back to the full listing, and partial ones (the start of an incremental major). */
+    /* Lists of records kept for minor collections (bind.c root_young_wrapped):
+     *  - sdet: records before young_from whose node may be detached (not gc-rooted, bind.c gc_rooted): every old record
+     *    of a detached node, and maybe a few of connected ones (a minor collection drops them);
+     *  - rcon: records from young_from on whose node may be gc-rooted: every young record of a gc-rooted node, and
+     *    maybe a few others (a minor collection drops them);
+     *  - sclean: the records of sdet whose tree is clean (bind.c clean_touch), which minor collections skip;
+     *  - ysurv: the young records a minor collection marks, gathered as it traces them (embi_bind_trace). */
+    embi_bind_reclist sdet, sclean, rcon, ysurv;
+    /* The roots of the clean trees (bind.c clean_touch), whose old records are in sclean: an open-addressing set of ccap
+     * slots (a power of two, or 0), clen of them used. */
+    embi_node **cset;
+    uint32_t ccap, clen;
+    /* The DOM's filter of the roots it reports to the touch hook (embi_dom_touch_filter), shared by this context's
+     * documents: every root of cset is set in it, and so may be roots that left cset since it was last made anew from
+     * cset, filter_adds roots ago (bind.c cset_add). */
+    embi_dom_touch_filter touch_filter;
+    uint32_t filter_adds;
+    uint32_t filter_remakes; /* times the filter was made anew from cset */
+    /* The roots of the trees a minor collection has handled (bind.c root_young_wrapped): an open-addressing set of
+     * wcap slots (a power of two, or 0), wlen of them used. */
+    embi_node **wset;
+    uint32_t wcap, wlen;
+    /* a minor collection's young pass runs: tracing a detached wrapper marks its tree (bind.c embi_bind_trace) */
+    bool young_hook;
+    /* Root passes by kind (bind.c bind_root): minor ones that listed only the young records, minor ones whose walk of
+     * the trees of old detached wrappers ran over budget and looked up the tree of each young record instead, and
+     * partial ones (the start of an incremental major). */
     uint32_t young_passes, young_fallbacks, partial_passes;
     uint32_t dead_relinks; /* nodes whose dead, unswept wrapper was replaced by a new one (embi_bind_node_value) */
     uint32_t epoch;          /* GC epoch, bumped by every root pass */

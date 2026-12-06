@@ -5,12 +5,17 @@
  */
 #include "dom/dom.h"
 
-/* Raw tree links: no validity checks, no hooks. Linking sets EMBI_NF_CONNECTED on the moved
- * nodes when the parent is connected; unlinking leaves the flag alone (embi_detach clears it). */
+/* Raw tree links: no validity checks and no mutation records. Linking sets EMBI_NF_CONNECTED on the moved nodes when
+ * the parent is connected (with the connect hook for wrapped nodes and templates), and calls the touch hook for the
+ * trees of the parent and of the moved nodes (embi_dom_set_hooks); unlinking leaves the flag alone (embi_detach clears
+ * it). */
 void embi_tree_unlink(embi_node *node);
 /* Links the chain first..last (linked through next) before `before` (nullptr appends). */
 void embi_tree_link_chain(embi_node *parent, embi_node *first, embi_node *last, embi_node *before);
 void embi_tree_append_raw(embi_node *parent, embi_node *child);
+/* embi_tree_append_raw without the touch hook, for a copy being built: parent and child are in trees that no script has
+ * seen yet. */
+void embi_tree_append_fresh(embi_node *parent, embi_node *child);
 
 /* Deep or shallow copy into doc with no hooks. Template contents are cloned into the template
  * owner of doc. Does not handle Document nodes. */

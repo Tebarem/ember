@@ -624,9 +624,11 @@ EMB_TEST(gc_minor_does_not_revive_dead_cells_of_unswept_pages)
     scrub();
 }
 
-/* The pages a collection queues are swept while the mutator allocates: half the budget later, none is left. Near the end
- * of each cycle a page's worth of cells goes to each of a few size classes that are not used otherwise, so their pages
- * are young at the collection and queued, and no allocation of their class sweeps them in the first half of the next. */
+/* The pages a collection queues are swept while the mutator allocates: a quarter of the budget later, none is left.
+ * Halfway through each cycle a page's worth of cells goes to each of a few size classes that are not used otherwise
+ * (well within the cycle, so the next one starts with the budget unspent), so their pages are young at the collection
+ * and queued, and no allocation of their class sweeps them in the next. The sweep is spread over that quarter: at an
+ * eighth of the budget, some are still queued. */
 static EMB_TEST_NOIPA void paced_body(void)
 {
     embi_js_runtime *rt = embi_js_runtime_new();
@@ -636,27 +638,86 @@ static EMB_TEST_NOIPA void paced_body(void)
     embi_js_gc(rt);
     size_t count = rt->heap.gc_count;
     size_t seen = count - 1u;
+    size_t drained = count - 1u;
     uint32_t checked = 0;
     bool ok = true;
+    bool spread = false;
     for (uint32_t k = 0; k < 2000000u && rt->heap.gc_count < count + 6u; k++) {
-        if (rt->heap.gc_count != seen && rt->heap.bytes_since_gc >= rt->heap.threshold - rt->heap.threshold / 8u) {
-            seen = rt->heap.gc_count;
-            for (uint32_t b = 96u; b <= 480u; b += 64u) {
-                for (uint32_t i = 0; i <= EMBI_JS_PAGE_BYTES / b; i++) {
-                    (void)node_new(rt, b, EMBI_JS_UNDEFINED, EMBI_JS_UNDEFINED);
-                }
-            }
-        }
         (void)node_new(rt, sizeof(inc_node), EMBI_JS_UNDEFINED, EMBI_JS_UNDEFINED);
-        if (rt->heap.gc_count > count + 1u && rt->heap.bytes_since_gc >= rt->heap.threshold / 2u + 2u * EMBI_JS_PAGE_BYTES) {
+        const size_t t = rt->heap.threshold;
+        const size_t b = rt->heap.bytes_since_gc;
+        /* a refill of the class allocated here comes at least once a page */
+        if (rt->heap.gc_count > count + 1u && rt->heap.gc_count != drained && b >= t / 4u + EMBI_JS_PAGE_BYTES) {
+            drained = rt->heap.gc_count;
             ok = ok && rt->heap.unswept_total == 0u;
             checked++;
         }
+        if (rt->heap.gc_count != seen && b >= t / 2u) {
+            seen = rt->heap.gc_count;
+            for (uint32_t c = 96u; c <= 480u; c += 64u) {
+                for (uint32_t i = 0; i <= EMBI_JS_PAGE_BYTES / c; i++) {
+                    (void)node_new(rt, c, EMBI_JS_UNDEFINED, EMBI_JS_UNDEFINED);
+                }
+            }
+        }
+        if (rt->heap.gc_count > count + 1u && b >= t / 8u + EMBI_JS_PAGE_BYTES &&
+            b < t / 8u + 2u * EMBI_JS_PAGE_BYTES) {
+            spread = spread || rt->heap.unswept_total != 0u;
+        }
     }
     EMB_CHECK(ok);
+    EMB_CHECK(spread);
     EMB_CHECK(checked > 0u);
     EMB_CHECK(rt->heap.gc_count >= count + 6u);
     embi_js_runtime_free(rt);
+}
+
+/* After a minor collection, an allocation sweeps the queued pages of its class until one gives it a free cell. A page
+ * that held only garbage gives the cell, and stays with the class rather than go back to the pool: the allocation does
+ * not sweep on through the other garbage pages, which the pace takes later. Here the window's first pages of a class
+ * are full of live cells and its last ones (the first the queue gives) are garbage: the first allocation after the
+ * collection sweeps one page, and the rest of that page's cells wait on the class's free list. */
+static EMB_TEST_NOIPA void one_page_body(void)
+{
+    embi_js_runtime *rt = embi_js_runtime_new();
+    install_type(rt);
+    embi_js_gc_set_generational(rt, true);
+    embi_js_gc_set_incremental(rt, 0, 1.0);
+    embi_js_gc(rt);
+    const size_t b = 96u;
+    const uint32_t cls = rt->heap.class_of[(b + 15u) / 16u];
+    const uint32_t per_page = (uint32_t)(EMBI_JS_PAGE_BYTES / b);
+    embi_js_value head = EMBI_JS_UNDEFINED;
+    for (uint32_t i = 0; i < 3u * per_page || rt->heap.free_lists[cls] != nullptr; i++) {
+        head = node_new(rt, b, head, EMBI_JS_UNDEFINED);
+    }
+    uint32_t id = embi_js_persistent_new(rt, head);
+    for (uint32_t i = 0; i < 4u * per_page; i++) {
+        (void)node_new(rt, b, EMBI_JS_UNDEFINED, EMBI_JS_UNDEFINED);
+    }
+    const size_t count = rt->heap.gc_count;
+    const size_t majors = rt->heap.major_count;
+    /* a minor collection at the next allocation (of another class), which leaves the queues to the lazy sweep */
+    embi_js_gc_set_stress(rt, 1);
+    (void)node_new(rt, 32u, EMBI_JS_UNDEFINED, EMBI_JS_UNDEFINED);
+    embi_js_gc_set_stress(rt, 0);
+    EMB_CHECK(rt->heap.gc_count == count + 1u && rt->heap.major_count == majors);
+    const uint32_t queued = rt->heap.unswept[cls].len;
+    EMB_CHECK(queued >= 7u);
+    const size_t pooled = rt->heap.free_pages.len;
+    (void)node_new(rt, b, EMBI_JS_UNDEFINED, EMBI_JS_UNDEFINED);
+    EMB_CHECK_EQ_INT((int)(queued - rt->heap.unswept[cls].len), 1);
+    EMB_CHECK(rt->heap.free_pages.len == pooled);
+    EMB_CHECK(rt->heap.free_lists[cls] != nullptr);
+    embi_js_persistent_free(rt, id);
+    embi_js_runtime_free(rt);
+}
+
+EMB_TEST(gc_allocation_after_a_minor_sweeps_one_garbage_page)
+{
+    scrub();
+    one_page_body();
+    scrub();
 }
 
 /* Atoms interned while an incremental collection clears or marks: the final pause marks them (the fresh list). */
@@ -702,7 +763,7 @@ EMB_TEST(gc_incremental_keeps_atoms_interned_meanwhile)
     scrub();
 }
 
-EMB_TEST(gc_paced_sweep_drains_by_half_the_budget)
+EMB_TEST(gc_paced_sweep_drains_by_a_quarter_of_the_budget)
 {
     scrub();
     paced_body();
