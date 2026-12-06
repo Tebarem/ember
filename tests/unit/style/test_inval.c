@@ -1570,6 +1570,24 @@ static bool grave_is_set_of(fx *f, const embi_style *const *want, uint32_t n)
     return true;
 }
 
+/* Whether two of the styles share a slot of the grave's table of recent puts (embi_style_grave_put): a style put between two
+ * puts of another of its slot is kept twice, as the table only remembers the last put of each slot. */
+static bool recent_slots_collide(const embi_style *const *s, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t j = i + 1; j < n; j++) {
+            const uint32_t a = (uint32_t)((((uint64_t)(uintptr_t)s[i] >> 4) * 0x9e3779b97f4a7c15ull) >> 56) &
+                               (EMBI_GRAVE_RECENT - 1u);
+            const uint32_t b = (uint32_t)((((uint64_t)(uintptr_t)s[j] >> 4) * 0x9e3779b97f4a7c15ull) >> 56) &
+                               (EMBI_GRAVE_RECENT - 1u);
+            if (s[i] != s[j] && a == b) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool grave_keeps(void *user, const embi_style *s)
 {
     const embi_style *const *two = user;
@@ -1946,9 +1964,30 @@ EMB_TEST(the_grave_takes_the_pseudo_element_styles_of_rows_taken_out_once)
     }
     embi_style_resolve_document(f.eng, f.doc);
     embi_style_take_delta(f.eng, f.doc, &d);
-    EMB_CHECK_EQ_INT(embi_style_grave_count(f.eng, f.doc), nw);
-    EMB_CHECK(grave_is_set_of(&f, want, nw));
-    EMB_CHECK_EQ_INT((long long)(ds->grave_dups - dups0), (ROWS - 1) + (ROWS / 2 - 1));
+    if (!recent_slots_collide(want, nw)) {
+        EMB_CHECK_EQ_INT(embi_style_grave_count(f.eng, f.doc), nw);
+        EMB_CHECK(grave_is_set_of(&f, want, nw));
+        EMB_CHECK_EQ_INT((long long)(ds->grave_dups - dups0), (ROWS - 1) + (ROWS / 2 - 1));
+    } else {
+        /* (two of the styles share a slot of the grave's recent table, so the one put between the other's puts is kept
+         * again: every put is still either kept or counted, and nothing else is kept) */
+        const uint32_t g = embi_style_grave_count(f.eng, f.doc);
+        EMB_CHECK_EQ_INT((long long)g + (long long)(ds->grave_dups - dups0), (long long)nw + (ROWS - 1) + (ROWS / 2 - 1));
+        for (uint32_t i = 0; i < g; i++) {
+            bool in = false;
+            for (uint32_t k = 0; k < nw && !in; k++) {
+                in = embi_style_grave_at(f.eng, f.doc, i) == want[k];
+            }
+            EMB_CHECK(in);
+        }
+        for (uint32_t k = 0; k < nw; k++) {
+            bool in = false;
+            for (uint32_t i = 0; i < g && !in; i++) {
+                in = embi_style_grave_at(f.eng, f.doc, i) == want[k];
+            }
+            EMB_CHECK(in);
+        }
+    }
     for (uint32_t k = 0; k < nw; k++) {
         EMB_CHECK(embi_style_kept_for_layout(f.eng, f.doc, want[k]));
     }
