@@ -394,6 +394,9 @@ void embi_js_obj_ic_add(embi_js_runtime *rt, embi_js_object *o, embi_js_shape *n
 [[nodiscard]] embi_js_object *embi_js_array_create_cap(embi_js_runtime *rt, double len, embi_js_value proto,
                                                        uint32_t cap);
 [[nodiscard]] embi_js_object *embi_js_array_create_default_cap(embi_js_runtime *rt, double len, uint32_t cap);
+/* CreateArrayFromList(vals[0..n)) with the intrinsic Array.prototype: a packed array of the n values (none of them
+ * EMPTY), written in place. */
+[[nodiscard]] embi_js_object *embi_js_array_of(embi_js_runtime *rt, const embi_js_value *vals, uint32_t n);
 /* Wrapper object for a Boolean, Number, String or Symbol primitive (ToObject). Never throws. */
 [[nodiscard]] embi_js_object *embi_js_primitive_wrapper_new(embi_js_runtime *rt,
                                                             embi_js_value prim);

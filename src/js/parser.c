@@ -4091,8 +4091,7 @@ static bool pat_declare(cunit *p, const pat *c, embi_js_value nm)
             return false;
         }
         if (c->head) {
-            OPC(PUSH_EMPTY);
-            embi_jsc_emit_sym(p, SYM_KIND_INIT, nm, f->cur, b);
+            embi_jsc_emit_pre_init(p, nm, f->cur, b);
         }
         return true;
     }
@@ -5944,8 +5943,7 @@ static bool parse_lexical_decls(cunit *p, bool is_const, bool no_in, bool for_he
             return false;
         }
         if (for_head) {
-            OPC(PUSH_EMPTY);
-            embi_jsc_emit_sym(p, SYM_KIND_INIT, nm, p->fn->cur, b);
+            embi_jsc_emit_pre_init(p, nm, p->fn->cur, b);
         }
         if (is(p, EMBI_JST_ASSIGN)) {
             adv(p);
@@ -6177,6 +6175,7 @@ static void block_leave(cunit *p, cblk *b)
                 x->prebox = true;
                 x->stub_pc = embi_jsc_here(p);
                 embi_jsc_emit_sym(p, SYM_KIND_INIT, x->name, b->scope, x);
+                p->fn->syms.data[p->fn->syms.len - 1u].pre = true;
             }
         }
         /* Every function binding of the block (a fresh box for a captured one) exists before any of its closures is
@@ -6563,6 +6562,17 @@ static bool parse_for_in_tail(cunit *p, ctl *c, const forin_target *t)
     if (t->pattern) {
         /* The replayed pattern consumed the key: the loop body runs with the iterator only. */
         p->fn->depth = iter_depth;
+        if (t->restore) {
+            /* A let or const pattern: every iteration binds all of its names before the body runs,
+             * so the body's references need no check. The pattern's own code and the head
+             * expression lie before this point and keep theirs. */
+            uint32_t done = embi_jsc_here(p) - 1u;
+            for (cbind *b = p->fn->cur->first; b; b = b->next_in_scope) {
+                if ((b->kind == BK_LET || b->kind == BK_CONST) && b->init_pc == 0xFFFFFFFFu) {
+                    b->init_pc = done;
+                }
+            }
+        }
     } else if (t->member == EX_VAR && t->direct) {
         t->direct->init_pc = embi_jsc_here(p);
         embi_jsc_emit_sym(p, SYM_KIND_INIT, t->name, t->scope, t->direct);

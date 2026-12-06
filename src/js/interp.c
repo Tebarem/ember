@@ -1537,6 +1537,21 @@ static int ir_step(embi_js_runtime *rt, embi_js_varray *r, embi_js_value *out)
     }
     if (flags & IR_ARRAY) {
         embi_js_object *a = embi_js_as_object(r->elems[0]);
+        if (a->klass == &embi_js_class_array && embi_js_obj_is_packed(a) && !embi_js_obj_sparse(a)) {
+            /* A packed Array: its length is elements_len and it has no hole, so the step reads the element in place
+             * (what the length read and the [[Get]] below give). */
+            double di = embi_js_is_int32(r->elems[1]) ? (double)embi_js_as_int32(r->elems[1])
+                                                      : embi_js_as_double(r->elems[1]);
+            if (di >= (double)a->elements_len) {
+                ir_set_flags(r, flags | IR_DONE);
+                return 0;
+            }
+            uint32_t i = (uint32_t)di;
+            EMBI_JS_STORE(r, r->elems[1], embi_js_number((double)i + 1.0));
+            *out = a->elements[i];
+            rt->vm->ir_packed_steps++;
+            return 1;
+        }
         double len = 0;
         if (!embi_js_length_of_array_like(rt, a, &len)) {
             ir_set_flags(r, flags | IR_DONE);
@@ -2998,17 +3013,10 @@ static bool push_frame(embi_js_runtime *rt, embi_js_object *callee, embi_js_code
     }
     if (code->flags & EMBI_JS_CODE_REST) {
         uint32_t k = code->rest_slot;
-        embi_js_object *ra = embi_js_array_create_default_cap(rt, 0, argc > (int)k ? (uint32_t)(argc - (int)k) : 0);
-        bool ok = ra != nullptr;
-        if (ok && argc > (int)k) {
-            embi_js_array_reserve(rt, ra, (uint32_t)(argc - (int)k));
-        }
-        for (int i = (int)k; ok && i < argc; i++) {
-            uint32_t j = (uint32_t)(i - (int)k);
-            ok = embi_js_obj_create_index_fast(rt, ra, j, argv[i]) ||
-                 embi_js_create_data_property(rt, ra, embi_js_key_from_index(j), argv[i]) != EMBI_JS_THREW;
-        }
-        if (!ok) {
+        /* CreateArrayFromList of the arguments past k, written in place. */
+        uint32_t nrest = argc > (int)k ? (uint32_t)(argc - (int)k) : 0;
+        embi_js_object *ra = embi_js_array_of(rt, nrest ? argv + k : nullptr, nrest);
+        if (!ra) {
             pop_frame(vm);
             return false;
         }

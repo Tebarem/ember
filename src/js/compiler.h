@@ -84,6 +84,7 @@ struct cbind {
     bool plain_fn;        /* BK_FUNC of a plain function declaration (not a generator or async): a block may repeat it */
     bool prebox;          /* block let/const: the block entry stub made the box (stub_pc) */
     uint32_t stub_pc;     /* the SYM_INIT of that stub */
+    bool tdz_ref;         /* lexical: a reference of the owner checks it for initialization (resolve pass) */
     int32_t slot;         /* local slot, assigned by the resolve pass (-1 before, or global) */
     uint32_t init_pc;     /* lexical: pc of the initializing SYM_INIT (0 before it is emitted) */
     embi_js_value import_token; /* BK_IMPORT: the token [module holder, import index] (a constant) */
@@ -126,6 +127,7 @@ typedef struct csym {
     int32_t dyn;     /* dynamic site index, or -1 when the reference is static */
     uint32_t pc;     /* offset of the SYM op */
     uint8_t kind;    /* enum csym_kind */
+    bool pre;        /* SYM_INIT of the uninitialized marker that a PUSH_EMPTY just before it pushed */
 } csym;
 
 /* One scope entry of a dynamic site or an eval site. The binding is in this function (bind) or
@@ -475,9 +477,32 @@ cbind *embi_jsc_find_in_scope(cscope *s, embi_js_value name);
 /* The implicit arguments binding of a non-top function, created on demand. */
 cbind *embi_jsc_ensure_arguments(cunit *p, cfunc *f);
 void embi_jsc_emit_sym(cunit *p, uint8_t kind, embi_js_value name, cscope *scope, cbind *direct);
+/* PUSH_EMPTY and the SYM_INIT that stores it: a lexical binding enters its temporal dead zone. */
+void embi_jsc_emit_pre_init(cunit *p, embi_js_value name, cscope *scope, cbind *direct);
 void embi_jsc_unit_free(cunit *p);
 /* Builds the CODE cells of every function (children first) and returns the top CODE value. */
 embi_js_value embi_jsc_build(cunit *p);
+
+/* Jump threading at build time (compiler.c thread_jumps). embi_jsc_thread_on (default true) lets the
+ * tests compile the unthreaded code to compare; embi_jsc_threaded counts the jump operands moved (per thread). */
+extern bool embi_jsc_thread_on;
+extern _Thread_local uint64_t embi_jsc_threaded;
+
+/* Build-time shortcuts of the resolve pass, each with a switch for the tests to compile the plain
+ * code and a per-thread count of the sites it rewrote:
+ * - a read of the global undefined (a non-writable, non-configurable property of every global
+ *   object, so its value never changes) is the constant undefined (embi_jsc_undef_fold);
+ * - a lexical binding of the function's own storage that no reference checks for initialization
+ *   (every reference follows its initializer, see scope.c needs_tdz) is not first set to the
+ *   uninitialized marker (embi_jsc_tdz_elide). */
+extern bool embi_jsc_undef_fold_on;
+extern _Thread_local uint64_t embi_jsc_undef_folded;
+extern bool embi_jsc_tdz_elide_on;
+extern _Thread_local uint64_t embi_jsc_tdz_elided;
+/* Whether name is the identifier undefined. */
+bool embi_jsc_is_undefined_name(embi_js_value name);
+/* The index of a constant undefined in f's table (added when there is none). */
+uint32_t embi_jsc_undef_const(cfunc *f);
 
 /* Resolve pass (scope.c). Writes the init block and rewrites the symbolic ops. Runs once every
  * function of the unit is parsed. */

@@ -319,6 +319,12 @@ static void write_local_op(cfunc *f, uint32_t pc, uint8_t kind, const cbind *b, 
 static void write_global_op(cfunc *f, uint32_t pc, uint8_t kind, embi_js_value name,
                             const cbind *b)
 {
+    if ((kind == SYM_KIND_GET || kind == SYM_KIND_TYPEOF) && embi_jsc_undef_fold_on &&
+        embi_jsc_is_undefined_name(name)) {
+        write_op(f, pc, EMBI_JSOP_PUSH_CONST, embi_jsc_undef_const(f));
+        embi_jsc_undef_folded++;
+        return;
+    }
     uint32_t k = const_in(f, name);
     if (kind == SYM_KIND_INIT && b && b->glex) {
         write_op(f, pc, EMBI_JSOP_INIT_GLEX, k);
@@ -636,6 +642,17 @@ static void resolve_sym(cunit *p, cfunc *f, csym *s)
     }
 }
 
+/* Whether f may leave the lexical binding b out of its temporal dead zone: b lives in a slot of f (not
+ * a box, a global or an import), no reference to it checks for initialization, and f has no dynamic
+ * scope or eval site that could look it up by name. The uninitialized marker is then never read, so
+ * the stores of it are dropped (embi_jsc_tdz_elide_on). */
+static bool tdz_elide(const cfunc *f, const cbind *b)
+{
+    return embi_jsc_tdz_elide_on && b && b->owner == f && is_lexical(b) && !b->captured && !b->global &&
+           !b->glex && b->kind != BK_IMPORT && b->slot >= 0 && !b->tdz_ref && f->dsites.len == 0 &&
+           f->eents.len == 0 && f->enames.len == 0 && !f->ve_bind && !f->chain_bind;
+}
+
 /* Writes the init block and jumps to the body from pc 0. */
 static void emit_init_block(cunit *p, cfunc *f)
 {
@@ -659,6 +676,10 @@ static void emit_init_block(cunit *p, cfunc *f)
         const cscope *sc = sci == 0 ? f->root : f->vroot;
         for (const cbind *b = sc ? sc->first : nullptr; b; b = b->next_in_scope) {
             if (is_lexical(b) && !b->global) {
+                if (tdz_elide(f, b)) {
+                    embi_jsc_tdz_elided++;
+                    continue;
+                }
                 embi_jsc_emit_op(p, EMBI_JSOP_PUSH_EMPTY);
                 embi_jsc_emit_op32(p, EMBI_JSOP_PUT_LOC, (uint32_t)b->slot);
             }
@@ -900,9 +921,28 @@ bool embi_jsc_finish_function(cunit *p, cfunc *f)
         }
     }
 
-    /* 4. Rewrite the symbolic ops. A dynamic reference keeps its static code after the body. */
+    /* 4. Rewrite the symbolic ops. A dynamic reference keeps its static code after the body. The
+     * references that check a binding for initialization are found first (tdz_elide). */
     for (uint32_t i = 0; i < f->syms.len; i++) {
         csym *s = &f->syms.data[i];
+        cbind *b = s->res;
+        if (b && !b->global && b->kind != BK_IMPORT && is_lexical(b) && s->kind != SYM_KIND_INIT &&
+            s->kind != SYM_KIND_DELETE && s->kind != SYM_KIND_REF && needs_tdz(f, s, b)) {
+            b->tdz_ref = true;
+        }
+    }
+    for (uint32_t i = 0; i < f->syms.len; i++) {
+        csym *s = &f->syms.data[i];
+        if (s->pre && s->dyn < 0 && tdz_elide(f, s->res)) {
+            /* The PUSH_EMPTY before the store and the store become a jump past them (and a NOP, so
+             * that the bytes still read as ops): the slot keeps undefined, or the value of an earlier
+             * entry of its block, which nothing reads before the initializer. */
+            EMBI_ASSERT(s->pc >= 1u && f->code.data[s->pc - 1u] == EMBI_JSOP_PUSH_EMPTY);
+            write_op(f, s->pc - 1u, EMBI_JSOP_JMP, s->pc + 5u);
+            f->code.data[s->pc + 4u] = EMBI_JSOP_NOP;
+            embi_jsc_tdz_elided++;
+            continue;
+        }
         if (s->kind == SYM_KIND_REF) {
             write_op(f, s->pc, EMBI_JSOP_DYN_REF, (uint32_t)s->dyn);
             continue;

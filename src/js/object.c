@@ -2056,12 +2056,42 @@ embi_js_object *embi_js_array_create_cap(embi_js_runtime *rt, double len, embi_j
         (void)embi_js_throw_range_error(rt, "Invalid array length");
         return nullptr;
     }
-    embi_js_object *a = alloc_object_cap(rt, proto, &embi_js_class_array, cap <= EMBI_JS_ARRAY_INLINE_MAX ? cap : 0);
+    uint32_t icap = cap <= EMBI_JS_ARRAY_INLINE_MAX ? cap : 0;
+    /* The shape every new array of a prototype reaches (its root shape and a writable length) is kept for the last
+     * prototype, so an array is made without the walk to it: the root shape's lookup, the add of length and its
+     * transition lookup. The shape is rooted there; the walk below gives that same node while it lives. */
+    embi_js_value cached = rt->protos[EMBI_JS_PROTO_ARRAY_SHAPE];
+    if (!embi_js_is_empty(cached) && ((const embi_js_shape *)embi_js_as_cell(cached))->proto == proto) {
+        size_t bytes = sizeof(embi_js_object) + (icap ? ((size_t)icap + 1u) * sizeof(embi_js_value) : 0);
+        embi_js_object *a = (embi_js_object *)embi_js_alloc_cell(rt, bytes, EMBI_JS_CELL_OBJECT);
+        a->hdr.flags = EMBI_JS_OBJ_EXTENSIBLE;
+        a->klass = &embi_js_class_array;
+        if (icap) {
+            embi_js_value *base = (embi_js_value *)(a + 1);
+            base[0] = icap;
+            a->elements = base + 1;
+            a->hdr.flags |= EMBI_JS_OBJ_INLINE_ELEMS;
+        }
+        if (len == 0.0) {
+            a->hdr.flags |= EMBI_JS_OBJ_PACKED;
+        }
+        embi_js_shape *s = (embi_js_shape *)embi_js_as_cell(cached);
+        EMBI_JS_WB(a, embi_js_from_cell(s));
+        a->shape = s;
+        embi_js_value lv = embi_js_number(len);
+        EMBI_JS_STORE(a, *slot_at(a, 0), lv);
+        rt->array_shape_hits++;
+        return a;
+    }
+    embi_js_object *a = alloc_object_cap(rt, proto, &embi_js_class_array, icap);
     /* PACKED means elements_len == length with no hole, so only the empty array starts packed. */
     if (len == 0.0) {
         a->hdr.flags |= EMBI_JS_OBJ_PACKED;
     }
     store_add(rt, a, embi_js_name_val(rt, EMBI_JS_NAME_LENGTH), embi_js_number(len), ATTR_W);
+    if (a->shape->count == 1u && !embi_js_obj_dict(a)) {
+        rt->protos[EMBI_JS_PROTO_ARRAY_SHAPE] = embi_js_from_cell(a->shape);
+    }
     return a;
 }
 
@@ -2073,6 +2103,28 @@ embi_js_object *embi_js_array_create_default(embi_js_runtime *rt, double len)
 embi_js_object *embi_js_array_create_default_cap(embi_js_runtime *rt, double len, uint32_t cap)
 {
     return embi_js_array_create_cap(rt, len, intrinsic_proto(rt, EMBI_JS_PROTO_ARRAY), cap);
+}
+
+embi_js_object *embi_js_array_of(embi_js_runtime *rt, const embi_js_value *vals, uint32_t n)
+{
+    /* CreateArrayFromList: each CreateDataProperty on the new array defines an own element (no prototype is
+     * consulted), so the elements are written in place and the array stays packed. */
+    embi_js_object *a = embi_js_array_create_default_cap(rt, 0.0, n);
+    if (!a) {
+        return nullptr;
+    }
+    if (n == 0) {
+        return a;
+    }
+    reserve_elements(rt, a, n);
+    for (uint32_t i = 0; i < n; i++) {
+        EMBI_ASSERT(!embi_js_is_empty(vals[i]));
+        EMBI_JS_STORE(a, a->elements[i], vals[i]);
+    }
+    a->elements_len = n;
+    embi_js_value lv = embi_js_number((double)n);
+    EMBI_JS_STORE(a, *slot_at(a, 0), lv);
+    return a;
 }
 
 embi_js_object *embi_js_primitive_wrapper_new(embi_js_runtime *rt, embi_js_value prim)
