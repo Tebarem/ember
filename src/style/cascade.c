@@ -173,15 +173,12 @@ embi_str embi_style_attr_utf8(const embi_dstr *d, size_t *cap_out, char **buf_ou
 }
 
 /* Preparsed declarations of a style attribute, cached by the text. */
-void embi_style_gather_attr(embi_style_engine *e, embi_sctx *sc, embi_element *el)
+/* The declarations of a style attribute value (kept in e->hints by its text). */
+static const embi_pdecl *attr_decls(embi_style_engine *e, const embi_dstr *value, uint32_t *n_out)
 {
-    const embi_attr *attr = embi_el_get_attribute(el, EMBI_STR("style"));
-    if (attr == nullptr || attr->value.len == 0) {
-        return;
-    }
     size_t cap = 0;
     char *buf = nullptr;
-    embi_str text = embi_style_attr_utf8(&attr->value, &cap, &buf);
+    embi_str text = embi_style_attr_utf8(value, &cap, &buf);
     uint64_t key = embi_hash_bytes(text.ptr, text.len, 0x5374u);
     uint64_t found = 0;
     const embi_pdecl *decls = nullptr;
@@ -220,6 +217,40 @@ void embi_style_gather_attr(embi_style_engine *e, embi_sctx *sc, embi_element *e
         n = cnt;
     }
     embi_free(buf, cap);
+    *n_out = n;
+    return decls;
+}
+
+static bool decls_custom_only(const embi_pdecl *decls, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        if ((decls[i].flags & EMBI_PD_CUSTOM) == 0) {
+            return false;
+        }
+    }
+    return n > 0;
+}
+
+bool embi_style_attr_custom_only(embi_style_engine *e, const embi_dstr *value)
+{
+    if (value->len == 0) {
+        return false;
+    }
+    uint32_t n = 0;
+    const embi_pdecl *decls = attr_decls(e, value, &n);
+    return decls_custom_only(decls, n);
+}
+
+void embi_style_gather_attr(embi_style_engine *e, embi_sctx *sc, embi_element *el)
+{
+    sc->attr_custom = false;
+    const embi_attr *attr = embi_el_get_attribute(el, EMBI_STR("style"));
+    if (attr == nullptr || attr->value.len == 0) {
+        return;
+    }
+    uint32_t n = 0;
+    const embi_pdecl *decls = attr_decls(e, &attr->value, &n);
+    sc->attr_custom = decls_custom_only(decls, n);
     /* Author origin, unlayered, above every author rule by specificity. */
     embi_sel_spec spec = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
     embi_style_push_decls(sc, decls, n, EMBI_ORIGIN_AUTHOR, EMBI_LAYER_UNLAYERED, spec,
@@ -384,8 +415,13 @@ static void build_custom(embi_sctx *sc)
     }
 
     uint32_t pn = sc->pcustom != nullptr ? sc->pcustom->n : 0;
-    uint32_t cap = pn + sc->ncw + 64;
-    cust_tmp *tmp = embi_alloc(sizeof(cust_tmp) * cap);
+    /* (the parent's entries, the declared ones and the registered resets below: every upsert may add one) */
+    uint32_t cap = pn + sc->ncw;
+    for (uint32_t s = 0; s < sc->nsets; s++) {
+        cap += sc->sets[s]->nregs;
+    }
+    cust_tmp stack[192];
+    cust_tmp *tmp = cap <= 192 ? stack : embi_alloc(sizeof(cust_tmp) * cap);
     uint32_t n = 0;
     for (uint32_t i = 0; i < pn; i++) {
         tmp[n].name = sc->pcustom->e[i].name;
@@ -459,9 +495,27 @@ static void build_custom(embi_sctx *sc)
         }
     }
 
-    qsort(tmp, n, sizeof(cust_tmp), cust_cmp);
-    sc->ccustom = embi_style_custom_intern(e, tmp, n); /* CF1: the same map as the last restyle when nothing changed */
-    embi_free(tmp, sizeof(cust_tmp) * cap);
+    if (n <= 256) {
+        /* (the parent's entries come first and in order, and the element declares a few more: an insertion sort) */
+        for (uint32_t i = 1; i < n; i++) {
+            if (tmp[i].name < tmp[i - 1].name) {
+                const cust_tmp x = tmp[i];
+                uint32_t j = i;
+                while (j > 0 && tmp[j - 1].name > x.name) {
+                    tmp[j] = tmp[j - 1];
+                    j--;
+                }
+                tmp[j] = x;
+            }
+        }
+    } else {
+        qsort(tmp, n, sizeof(cust_tmp), cust_cmp);
+    }
+    /* CF1: the same map as the last restyle when nothing changed. The entries passed on from the parent's map are its own. */
+    sc->ccustom = embi_style_custom_intern_ref(e, tmp, n, sc->pcustom);
+    if (tmp != stack) {
+        embi_free(tmp, sizeof(cust_tmp) * cap);
+    }
     sc->custom_ready = true;
 }
 
@@ -583,8 +637,9 @@ embi_style *embi_style_finish_groups(embi_style_engine *e, embi_sctx *sc)
 
 /* The cascade and computation of one element. The caller gathered the candidates (and the
  * presentational hints and style attribute). Returns the element's style, owned by the caller. */
-embi_style *embi_style_cascade_finish(embi_style_engine *e, embi_sctx *sc)
+void embi_style_cascade_custom(embi_style_engine *e, embi_sctx *sc)
 {
+    (void)e;
     sc->gen++;
     sc->pread = 0;
     sc->dirty = 0;
@@ -595,6 +650,14 @@ embi_style *embi_style_cascade_finish(embi_style_engine *e, embi_sctx *sc)
     sc->dir = EMBI_KW_ltr;
     embi_style_cands_sort(sc);
     build_custom(sc);
+}
+
+embi_style *embi_style_cascade_finish(embi_style_engine *e, embi_sctx *sc)
+{
+    embi_style_cascade_custom(e, sc);
+    /* (the names the values look up, apart from those the custom properties did: embi_style_enter_own_custom) */
+    const uint64_t vcustom = sc->vrefs;
+    sc->vrefs = 0;
 
     /* Pass A: writing mode and direction. */
     stamp_pass(sc, true);
@@ -632,6 +695,8 @@ embi_style *embi_style_cascade_finish(embi_style_engine *e, embi_sctx *sc)
     embi_style_fix_display(sc);
     embi_style_fix_widths(sc);
     embi_style_fix_text_align(sc);
+    sc->vval = sc->vrefs;
+    sc->vrefs |= vcustom;
     sc->sflags = (custom_pass(sc) ? EMBI_STYLEF_CUSTOM_PASS : 0u) | (custom_decl(sc) ? EMBI_STYLEF_CUSTOM_DECL : 0u) |
                  (sc->inh_reset ? EMBI_STYLEF_INHERIT_RESET : 0u);
     return embi_style_finish_groups(e, sc);

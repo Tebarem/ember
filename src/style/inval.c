@@ -960,6 +960,14 @@ bool embi_inval_attr_reaches_below(embi_docstate *ds, embi_atom local)
     return (embi_inval_attr_reach(ds, nullptr, local) & EMBI_REACH_BELOW) != 0;
 }
 
+/* The style attribute changed, and the old and the new value declare custom properties and nothing else. */
+static bool style_custom_only(embi_docstate *ds, embi_element *el, uint8_t ns, embi_atom ns_uri, embi_atom local,
+                              const embi_dstr *old)
+{
+    const embi_attr *now = embi_el_find_attr(el, ns, ns_uri, local);
+    return now != nullptr && embi_style_attr_custom_only(ds->eng, old) && embi_style_attr_custom_only(ds->eng, &now->value);
+}
+
 void embi_inval_attr(embi_docstate *ds, embi_element *el, uint8_t ns, embi_atom ns_uri, embi_atom local, embi_dstr old,
                      bool had)
 {
@@ -986,7 +994,9 @@ void embi_inval_attr(embi_docstate *ds, embi_element *el, uint8_t ns, embi_atom 
     /* The element is restyled when the attribute can matter to its own style: the box build and the hints read it (an
      * attribute that is not neutral), it is the inline style, or a selector reads it (the masks below carry SELF). */
     bool neutral = attr_layout_neutral(ds, ln);
-    if (!neutral || name_is(ln, "style")) {
+    if (neutral && had && name_is(ln, "style") && style_custom_only(ds, el, ns, ns_uri, local, &old)) {
+        mark(ds, el, EMBI_IVD_CUST);
+    } else if (!neutral || name_is(ln, "style")) {
         mark(ds, el, EMBI_IVD_SELF);
     }
     if (!neutral) {

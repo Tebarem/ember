@@ -274,16 +274,66 @@ static embi_css_slice cust_canon(embi_style_engine *e, embi_css_slice v)
     return *c;
 }
 
-const embi_custom_map *embi_style_custom_intern(embi_style_engine *e, const embi_cust_entry *ents, uint32_t n)
+#ifndef NDEBUG
+/* Whether v is a canonical token list (cust_canon gives it back as it is). */
+static bool cust_is_canon(const embi_style_engine *e, embi_css_slice v)
+{
+    uint64_t found = 0;
+    return v.n == 0 ? v.p == nullptr : embi_hashmap_get(&e->cvown, (uint64_t)(uintptr_t)v.p, &found) && found == v.n;
+}
+#endif
+
+/* ref: a map (interned, so its tokens are canonical) whose entries ents may hold as they are, sorted by name like ents; an
+ * entry with ref's name and tokens needs no cust_canon. all_canon: every entry's tokens are canonical, and sum (when not all
+ * ones) is the sum of their parts (embi_style_cust_part; a map whose sum is all ones has it computed again: the same). */
+static const embi_custom_map *custom_intern(embi_style_engine *e, const embi_cust_entry *ents, uint32_t n,
+                                            const embi_custom_map *ref, bool all_canon, uint64_t sum)
 {
     embi_cust_entry stack[64];
-    embi_cust_entry *c = n <= 64 ? stack : embi_alloc(sizeof(embi_cust_entry) * n);
-    uint64_t h = embi_hash64(0x63757374u ^ n);
-    for (uint32_t i = 0; i < n; i++) {
-        c[i].name = ents[i].name;
-        c[i].val = cust_canon(e, ents[i].val);
-        h = embi_hash64(h ^ c[i].name ^ ((uint64_t)c[i].val.n << 32) ^ embi_hash64((uint64_t)(uintptr_t)c[i].val.p));
+    embi_cust_entry *buf = nullptr;
+    const embi_cust_entry *c = ents; /* (the canonical entries: ents itself when all of them are) */
+    uint64_t acc = 0;
+    if (all_canon) {
+#ifndef NDEBUG
+        for (uint32_t i = 0; i < n; i++) {
+            EMBI_ASSERT(cust_is_canon(e, ents[i].val));
+        }
+#endif
+        if (sum != ~0ull) {
+            acc = sum;
+#ifndef NDEBUG
+            uint64_t chk = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                chk += embi_style_cust_part(&ents[i]);
+            }
+            EMBI_ASSERT(chk == sum);
+#endif
+        } else {
+            for (uint32_t i = 0; i < n; i++) {
+                acc += embi_style_cust_part(&ents[i]);
+            }
+        }
+    } else {
+        buf = n <= 64 ? stack : embi_alloc(sizeof(embi_cust_entry) * n);
+        uint32_t r = 0, nr = ref != nullptr ? ref->n : 0;
+        for (uint32_t i = 0; i < n; i++) {
+            buf[i].name = ents[i].name;
+            while (r < nr && ref->e[r].name < ents[i].name) {
+                r++;
+            }
+            if (r < nr && ref->e[r].name == ents[i].name && ref->e[r].val.p == ents[i].val.p && ref->e[r].val.n == ents[i].val.n) {
+#ifndef NDEBUG
+                EMBI_ASSERT(cust_is_canon(e, ents[i].val));
+#endif
+                buf[i].val = ents[i].val; /* (what cust_canon gives a canonical list back: itself) */
+            } else {
+                buf[i].val = cust_canon(e, ents[i].val);
+            }
+            acc += embi_style_cust_part(&buf[i]);
+        }
+        c = buf;
     }
+    const uint64_t h = embi_hash64(acc ^ (0x63757374ull << 32) ^ n);
     uint64_t found = 0;
     const embi_custom_map *res = nullptr;
     if (embi_hashmap_get(&e->ctab, h, &found)) {
@@ -298,16 +348,34 @@ const embi_custom_map *embi_style_custom_intern(embi_style_engine *e, const embi
     }
     if (res == nullptr) {
         embi_custom_map *m = embi_style_custom_alloc(e, n);
+        m->sum = acc;
         memcpy(m->e, c, sizeof(embi_cust_entry) * n);
         if (found == 0) {
             embi_hashmap_put(&e->ctab, h, (uint64_t)(uintptr_t)m);
         }
         res = m;
     }
-    if (c != stack) {
-        embi_free(c, sizeof(embi_cust_entry) * n);
+    if (buf != nullptr && buf != stack) {
+        embi_free(buf, sizeof(embi_cust_entry) * n);
     }
     return res;
+}
+
+const embi_custom_map *embi_style_custom_intern(embi_style_engine *e, const embi_cust_entry *ents, uint32_t n)
+{
+    return custom_intern(e, ents, n, nullptr, false, ~0ull);
+}
+
+const embi_custom_map *embi_style_custom_intern_ref(embi_style_engine *e, const embi_cust_entry *ents, uint32_t n,
+                                                    const embi_custom_map *ref)
+{
+    return custom_intern(e, ents, n, ref, false, ~0ull);
+}
+
+const embi_custom_map *embi_style_custom_intern_sum(embi_style_engine *e, const embi_cust_entry *ents, uint32_t n,
+                                                    uint64_t sum)
+{
+    return custom_intern(e, ents, n, nullptr, true, sum);
 }
 
 /* ------------------------------------------------------------------ groups */
@@ -501,10 +569,16 @@ const embi_style *embi_style_values_key(const embi_style *s, uint32_t *serial)
 
 const embi_style *embi_style_intern_swap(embi_style_engine *e, const embi_style *old, const embi_custom_map *custom)
 {
+    return embi_style_intern_swap_v(e, old, custom, old->vrefs);
+}
+
+const embi_style *embi_style_intern_swap_v(embi_style_engine *e, const embi_style *old, const embi_custom_map *custom,
+                                           uint64_t vrefs)
+{
     uint32_t ng = embi_layout_get()->ngroups;
-    uint64_t h = style_hash(old->ghash, custom, old->flags, old->vrefs);
+    uint64_t h = style_hash(old->ghash, custom, old->flags, vrefs);
     bool taken = false;
-    embi_style *s = style_find(e, h, old->ghash, old->groups, ng, custom, old->flags, old->vrefs, &taken);
+    embi_style *s = style_find(e, h, old->ghash, old->groups, ng, custom, old->flags, vrefs, &taken);
     if (s != nullptr) {
         s->refs++;
         return s;
@@ -516,7 +590,7 @@ const embi_style *embi_style_intern_swap(embi_style_engine *e, const embi_style 
     s->hash = (uint32_t)(h ^ (h >> 32));
     s->custom = custom;
     s->flags = old->flags;
-    s->vrefs = old->vrefs;
+    s->vrefs = vrefs;
     s->ghash = old->ghash;
     s->ighash = old->ighash;
     s->ihash = inherited_hash(s->ighash, custom);

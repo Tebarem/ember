@@ -24,6 +24,9 @@ enum {
     EMBI_IVD_NEXT = 0x80,     /* restyle the next element sibling */
     EMBI_IVD_NEXTDEEP = 0x100, /* restyle the next element sibling and everything below it */
     EMBI_IVD_ANIM = 0x200,    /* WPTASAN: restyle this element, for its animations only (its own inputs did not change) */
+    /* restyle this element: its style attribute changed, and the old and the new one declare custom properties and nothing
+     * else (its rules match as they did; embi_style_enter_own_custom) */
+    EMBI_IVD_CUST = 0x400,
 };
 
 /* What a name reaches (embi_ivset.names values, embi_ivset.anyattr). */
@@ -125,12 +128,19 @@ const embi_style *embi_style_enter_element(embi_style_engine *e, embi_docstate *
 const embi_style *embi_style_enter_custom_only(embi_style_engine *e, embi_docstate *ds, embi_element *el,
                                                const embi_style *parent, const embi_custom_map *pmap,
                                                const embi_custom_map *pomap, uint64_t changed);
+/* The restyle of el when the only change of its inputs is its style attribute's custom property declarations (EMBI_IVD_CUST,
+ * and no change of its parent's style), when its last cascade's values read none of the custom properties whose entries
+ * change (its own map's): the cascade of its custom properties alone, and the old values with the new map (its children
+ * see a change of custom properties alone). nullptr when that does not apply (the caller restyles el in full). */
+const embi_style *embi_style_enter_own_custom(embi_style_engine *e, embi_docstate *ds, embi_element *el,
+                                              const embi_style *parent, const embi_custom_map *pmap,
+                                              const embi_custom_map *pomap);
 /* Whether el needs no restyle at all when its parent's custom properties named in the bloom changed change and nothing else
  * of its inputs does: its style passes the parent's map on (EMBI_STYLEF_CUSTOM_PASS: its map follows the parent's without a
- * new style), reads none of the changed names, no pseudo-element of it can change with them (EMBI_NF_PSEUDO_LIVE), it is not
- * an SVG use element (whose style is read as the parent of its instances: it holds its map) and the animation layer has
- * nothing to do with it. */
-bool embi_style_custom_follows(const embi_style_engine *e, const embi_element *el, uint64_t changed);
+ * new style), reads none of the changed names, no pseudo-element of it can change with them (each one that could is
+ * generated, passes el's map on and reads none of them), it is not an SVG use element (whose style is read as the parent of
+ * its instances: it holds its map) and the animation layer has nothing to do with it (no state, no animation declared). */
+bool embi_style_custom_follows(const embi_style_engine *e, const embi_docstate *ds, const embi_element *el, uint64_t changed);
 /* Whether two custom maps hold the same values (by text). */
 bool embi_style_maps_same(const embi_custom_map *x, const embi_custom_map *y);
 void embi_style_full_resolve(embi_style_engine *e, embi_docstate *ds, embi_document *doc);
