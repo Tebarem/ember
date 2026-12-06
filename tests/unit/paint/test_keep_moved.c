@@ -12,6 +12,7 @@
 #include "dom/dstr.h"
 #include "layout/box.h"
 #include "layout/fragment.h"
+#include "layout/layout_int.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -374,8 +375,11 @@ static void unit_rows_page(char *buf, size_t cap, int n)
     (void)snprintf(buf + k, cap - k, "</div></div><div id=side>side</div></div><div id=after>after</div>");
 }
 
-EMB_TEST(a_unit_the_layout_cache_gave_back_is_copied)
+/* With elastic layout-cache entries (lcache.c) the rows are given back at the new width and recorded as laid, so the copies
+ * of other fragments are counted only with them off; the lists equal a full build either way. */
+static void rows_given_back(bool elastic)
 {
+    embi_lay_lc_set_elastic(elastic);
     char page[8192];
     unit_rows_page(page, sizeof page, 8);
     ph h = ph_make(page, "");
@@ -398,7 +402,9 @@ EMB_TEST(a_unit_the_layout_cache_gave_back_is_copied)
         other += st.other;
         EMB_CHECK(equals_full(&h, &out));
     }
-    EMB_CHECK(other >= 7u);
+    if (!elastic) {
+        EMB_CHECK(other >= 7u);
+    }
     /* a row's child that changes as the width comes back: that row is painted again */
     set_attr(&h, "n5", "style", "padding-left:2px");
     set_attr(&h, "side", "style", "--w:300px");
@@ -414,12 +420,24 @@ EMB_TEST(a_unit_the_layout_cache_gave_back_is_copied)
     embi_dl_free(&out);
     embi_paint_cache_free(c);
     ph_free(&h);
+    embi_lay_lc_set_elastic(true);
+}
+
+EMB_TEST(a_unit_the_layout_cache_gave_back_is_copied)
+{
+    rows_given_back(false);
+}
+
+EMB_TEST(rows_given_back_at_another_width_equal_a_full_build)
+{
+    rows_given_back(true);
 }
 
 /* Generated widths from a few values (so that the layout cache gives earlier layouts back), with rows' children and classes
  * changed in between: every list equals a full build. */
-EMB_TEST(generated_units_the_layout_cache_gives_back_equal_a_full_build)
+static void generated_units(bool elastic)
 {
+    embi_lay_lc_set_elastic(elastic);
     char page[8192];
     unit_rows_page(page, sizeof page, 8);
     ph h = ph_make(page, "");
@@ -454,10 +472,23 @@ EMB_TEST(generated_units_the_layout_cache_gives_back_equal_a_full_build)
         other += st.other;
     }
     SDL_Log("generated widths: %u units copied with another fragment", other);
-    EMB_CHECK(other > 20u);
+    if (!elastic) {
+        EMB_CHECK(other > 20u);
+    }
     embi_dl_free(&out);
     embi_paint_cache_free(c);
     ph_free(&h);
+    embi_lay_lc_set_elastic(true);
+}
+
+EMB_TEST(generated_units_the_layout_cache_gives_back_equal_a_full_build)
+{
+    generated_units(false);
+}
+
+EMB_TEST(generated_units_given_back_at_other_widths_equal_a_full_build)
+{
+    generated_units(true);
 }
 
 EMB_TEST_MAIN()

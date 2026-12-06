@@ -873,8 +873,9 @@ static bool ratio_h_definite(const embi_lctx *c, const embi_box *b)
  * (CSS Sizing 4 section 5). */
 static float block_width(embi_lctx *c, embi_box *b, const embi_cs *cs, float edges_h, float edges_v,
                          float *ml, float *mr, bool border_box, float hspec, bool has_ratio,
-                         float ratio, bool ratio_bb, float sbv, float minh, float maxh)
+                         float ratio, bool ratio_bb, float sbv, float minh, float maxh, float intr[2])
 {
+    intr[0] = intr[1] = NAN;
     float cbw = cs->cb_w;
     /* A definite height inside its min-height and max-height is the one the ratio transfers from; an auto height
      * transfers its min-height and max-height as a minimum and maximum width (CSS Sizing 4 section 5.1). */
@@ -922,6 +923,8 @@ static float block_width(embi_lctx *c, embi_box *b, const embi_cs *cs, float edg
          * width again. */
         imn += sbv;
         imx += sbv;
+        intr[0] = imn;
+        intr[1] = imx;
     }
     /* A ratio box with a definite height: its min-content and max-content widths are the width the ratio transfers
      * (CSS Sizing 4 section 5.1), so the content keywords of width, min-width and max-width give that; the content's
@@ -1426,8 +1429,10 @@ static void block_pass(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *
     bool has_ratio = embi_lay_ratio(c, b, &ratio);
     bool ratio_bb = border_box && !embi_lay_ratio_content(c, b);
 
+    float intr[2]; /* the content sizes block_width read (NaN: none) */
     float cw_total = block_width(c, b, cs, edges_h, edges_v, &ml, &mr, border_box, hspec, has_ratio,
-                                 ratio, ratio_bb, sbv, minh, maxh);
+                                 ratio, ratio_bb, sbv, minh, maxh, intr);
+    const float ml_w = ml, mr_w = mr; /* (the elastic width below) */
     /* Horizontal position: the margins resolve against the available width (10.3.3). */
     {
         float bw = cw_total + edges_h;
@@ -1549,6 +1554,8 @@ static void block_pass(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *
     float ch = 0;
     float bl1 = NAN, bl2 = NAN;
     bool flex_calc = false; /* the flex container applied calc-size() to its main size */
+    bool el = false;        /* the flex content holds at any content width above el_lo (embi_flex_out.el) */
+    float el_lo = 0;
     bool empty = true;
     embi_strut top = {0, 0};
     embi_strut bot = {0, 0};
@@ -1560,7 +1567,7 @@ static void block_pass(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *
         const embi_value *fx_expr = isnan(hspec) ? hx : nullptr;
         embi_flex_in fin = {cw, child_cb_h, minh, maxh, ox, oy, fx_expr, border_box ? edges_v : 0.0f,
                             isnan(cs->cb_h) ? NAN : cs->cb_h};
-        embi_flex_out fo = {0, NAN, NAN, false};
+        embi_flex_out fo = {0, NAN, NAN, false, false, 0};
         if (b->kind == EMBI_BK_FLEX) {
             embi_flex_content(c, b, f, &fin, &fo);
         } else if (b->kind == EMBI_BK_GRID) {
@@ -1572,6 +1579,8 @@ static void block_pass(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *
         bl1 = fo.bl1;
         bl2 = fo.bl2;
         flex_calc = fo.main_calc;
+        el = fo.el && b->kind == EMBI_BK_FLEX;
+        el_lo = fo.el_lo;
         empty = false;
     } else if (b->flags & EMBI_BF_IFC) {
         /* The floats among the inline content are placed in the line they fall in (W3c). */
@@ -1822,6 +1831,42 @@ static void block_pass(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *
     out->frag = f;
     out->ml = ml;
     out->mr = mr;
+    /* An elastic layout (embi_lay_el, lcache.c): one that reads the widths of cs only for its width, which is the fill width
+     * of an auto width without limits (and the margins that follow from it) or its set width, with flex content that
+     * holds at other widths; or the max-content width of a shrink-to-fit box, which is its width at every available width
+     * that fits it. */
+    c->el.box = nullptr;
+    if (!root && !rtl && sbv == 0 && sbh == 0 && !has_ratio && !mc && !is_container && !selfc && b->tr == EMBI_TR_NONE &&
+        (b->kind == EMBI_BK_BLOCK || b->kind == EMBI_BK_FLEX || b->kind == EMBI_BK_GRID) &&
+        (b->flags & (EMBI_BF_SCROLL | EMBI_BF_REPLACED | EMBI_BF_CENTER)) == 0 &&
+        (b->flags2 & (EMBI_BF2_BUTTON | EMBI_BF2_CONTROL)) == 0 && !embi_lay_is_table(b)) {
+        const embi_lay_ssum *sm = embi_lay_ssum_of(c, (b->flags & EMBI_BF_ANON) != 0 || b->style == nullptr ? c->initial : b->style);
+        const bool set = c->force_box == b && c->force_wset;
+        uint8_t mode = 0;
+        if (sm->edges_vary || sm->h_vary || sm->calc_size || sm->w_vary || sm->incr_dep || sm->clamp) {
+            mode = 0;
+        } else if (set) {
+            mode = el && cs->fit == EMBI_FIT_SHRINK ? EMBI_EL_SET : 0; /* (the margins are the box's own, above) */
+        } else {
+            const embi_value *wv = embi_lay_prop(c, b, EMBI_PROP_width);
+            const embi_value *maxv = embi_lay_prop(c, b, EMBI_PROP_max_width);
+            if ((wv == nullptr || kw_of(wv) == EMBI_KW_auto) && embi_lay_is_auto(embi_lay_prop(c, b, EMBI_PROP_min_width)) &&
+                (maxv == nullptr || kw_of(maxv) == EMBI_KW_none)) {
+                if (cs->fit == EMBI_FIT_FILL && el && !isnan(ml_w) && !isnan(mr_w)) {
+                    mode = EMBI_EL_FILL;
+                } else if (cs->fit == EMBI_FIT_SHRINK && !isnan(intr[1]) && cw_total == intr[1]) {
+                    mode = EMBI_EL_FIT;
+                }
+            }
+        }
+        if (mode != 0) {
+            const bool fit = mode == EMBI_EL_FIT;
+            c->el = (embi_lay_el){.box = b, .mode = mode, .cb_rtl = mode == EMBI_EL_FILL && embi_lay_cb_rtl(c, b),
+                                  .lo = fit ? intr[1] : el_lo, .imn = fit ? intr[0] : 0.0f, .eh = edges_h,
+                                  .ml = isnan(ml_w) ? 0.0f : ml_w, .mr = isnan(mr_w) ? 0.0f : mr_w, .br = bdr.r,
+                                  .pr = pad.r, .ox = ox};
+        }
+    }
 }
 
 /* Lays out a block: the scrollbar gutters are reserved for scroll containers, and overflow: auto

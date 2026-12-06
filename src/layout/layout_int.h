@@ -211,6 +211,11 @@ typedef struct embi_lay_ssum {
     bool calc_size;                  /* W3q: one of width, min-width, max-width, height, min-height, max-height is calc-size() */
     bool h_vary;                     /* height, min-height or max-height is other than a length, auto or none: it can read the
                                       * containing block's height (a percentage, calc(), stretch, a content keyword) */
+    bool w_vary;                     /* width, min-width or max-width is other than a length, auto or none: it can read the
+                                      * containing block's width or the available width (a percentage, calc(), a container
+                                      * unit, stretch, a content keyword, fit-content()) */
+    bool fb_vary;                    /* flex-basis is other than a length, auto or content (a percentage of the flex
+                                      * container's size, calc(), a container unit, a content keyword) */
     bool mc;                         /* column-count or column-width is not auto (a multi-column container when it is a block container) */
     bool clamp;                      /* continue: collapse or discard: a line-clamp container when it is a block container (linecl.c) */
     bool incr_dep;                   /* W6b: the box's size can depend on its content or on more than the containing block's size
@@ -403,6 +408,10 @@ typedef struct embi_lay_doc {
     uint32_t lc_rvisit;                  /* ... the references their write-backs visited (a count for the tests) */
     uint32_t lc_compacts;                /* the times the entries' arrays were compacted (a count for the tests) */
     uint32_t flex_pre;                   /* stretched flex items measured at their stretched width (flex.c, a count for the tests) */
+    uint32_t flex_min_lazy;              /* column items whose automatic minimum was not measured first (flex.c min_can_wait) ... */
+    uint32_t flex_min_exact;             /* ... and those of them a shrinking line measured after all (counts for the tests) */
+    uint32_t lc_elastic;                 /* hits of the last layout run that gave a layout back at another width (lcache.c) ... */
+    uint32_t lc_fit_free;                /* ... and at another available width, a shrink-to-fit box at its max-content width */
     uint32_t lc_evicted;                 /* the entries removed by the compactions for their age (a count for the tests) */
     uint32_t lc_compact_drops;           /* the compactions that dropped the whole cache (a count for the tests) */
     uint32_t lc_compact_unordered;       /* the compactions whose ranges could not move in the entries' order (for the tests) */
@@ -471,6 +480,26 @@ typedef struct embi_clamp {
     uint32_t left;      /* lines that may still be laid out */
 } embi_clamp;
 
+/* The width of a box whose layout holds at other widths (block.c block_pass, lcache.c), which reads nothing else of its
+ * constraint space's widths:
+ *   - EMBI_EL_FILL, EMBI_EL_SET: a flex container whose content reads its content width only through lo < it
+ *     (embi_flex_out.el), and whose own width is the fill width of its available width, avail_w - eh - ml - mr, or its
+ *     set width force_w - eh;
+ *   - EMBI_EL_FIT: a shrink-to-fit box whose width is its max-content width lo: the same layout at every available width
+ *     whose fit, max(avail_w - eh - ml - mr, imn), is at least lo. */
+enum { EMBI_EL_FILL = 1, EMBI_EL_SET = 2, EMBI_EL_FIT = 3 };
+typedef struct embi_lay_el {
+    const struct embi_box *box; /* the box the rest is for */
+    uint8_t mode;               /* EMBI_EL_* */
+    bool cb_rtl;                /* the containing block's direction is rtl (embi_lay_hmargins) */
+    float lo;                   /* the content width must be above this (EMBI_EL_FIT: the max-content width) */
+    float imn;                  /* EMBI_EL_FIT: the min-content width */
+    float eh;                   /* the horizontal borders and paddings */
+    float ml, mr;               /* the horizontal margins before embi_lay_hmargins (auto: 0) */
+    float br, pr;               /* the right border and padding */
+    float ox;                   /* the left border and padding: the content's left edge */
+} embi_lay_el;
+
 typedef struct embi_lctx {
     embi_layout_engine *eng;
     embi_lay_doc *ld;
@@ -538,6 +567,9 @@ typedef struct embi_lctx {
     /* The box whose fragments embi_lay_clear_before was asked to clear, until its layout starts (embi_lay_box): a hit of the
      * layout cache gives every box of the subtree its fragment back, so the clear is needed only for a layout. */
     embi_box *clear_box;
+    /* What the layout of el.box that just ended says of its width (block.c block_pass, read by embi_lay_lc_put): its layout
+     * holds at another width too (lcache.c, the elastic entries). el.box is nullptr, or another box, otherwise. */
+    embi_lay_el el;
 } embi_lctx;
 
 /* Elements nested deeper than this get no box, in every build: the recursion of the box builder and of
@@ -1032,6 +1064,11 @@ typedef struct embi_flex_in {
 typedef struct embi_flex_out {
     float ch, bl1, bl2;
     bool main_calc;   /* the container's main size already has the calc-sum applied (ch is final) */
+    /* A flex container's content whose layout reads the content width cw only through el_lo < cw (a single row of
+     * inflexible items packed at the start, none of which reads the container's size: flex.c el_content): the same
+     * layout holds at any content width above el_lo (the layout cache gives it back there, lcache.c). */
+    bool el;
+    float el_lo;
 } embi_flex_out;
 void embi_flex_content(embi_lctx *c, embi_box *b, embi_frag *f, const embi_flex_in *in,
                        embi_flex_out *out);
@@ -1306,6 +1343,15 @@ void embi_lay_lc_set_size_free(bool on);
 /* Test switch: the keys of the blocks whose layout reads nothing of the containing block's height leave it out (lcache.c
  * cbh_free; on by default). */
 void embi_lay_lc_set_cbh_free(bool on);
+/* Test switch: a flex container whose layout holds at other widths is given back at another width (lcache.c, the elastic
+ * entries; on by default). */
+void embi_lay_lc_set_elastic(bool on);
+/* Test switch: the automatic minimum of a column flex item with a specified height is measured only when its line shrinks
+ * (flex.c min_can_wait; on by default). */
+void embi_lay_flex_set_min_lazy(bool on);
+/* Whether the layout of the flex item k, at a set main size, reads nothing of its container's size (lcache.c): what a
+ * container whose content may be given back at another width asks of each item (flex.c). */
+bool embi_lay_lc_el_item(const embi_lctx *c, const embi_box *k);
 /* position.c: the out-of-flow records [from, to) of this layout are made again (a cached layout of this layout that made
  * them); records [from, to) of an earlier layout, kept by embi_lay_lc_keep_pos, are made again in this one. */
 void embi_lay_pos_replay(embi_lctx *c, uint32_t from, uint32_t to);
