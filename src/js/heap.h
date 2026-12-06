@@ -165,6 +165,7 @@ typedef struct embi_js_heap {
      * minor collection that reaches it makes it old. These are the cells aged by the last minor collection. */
     EMBI_VEC(embi_js_cell *) aged;
     embi_hashmap large; /* cell address -> size, for cells above EMBI_JS_MAX_SMALL */
+    uintptr_t large_lo, large_hi; /* the large cells' addresses lie in [large_lo, large_hi) (both 0: none yet) */
     uint8_t class_of[EMBI_JS_MAX_SMALL / 16u + 1u];
     size_t unswept_total;     /* pages queued for lazy sweep and not yet swept */
     size_t sweep_goal;        /* pages queued by the last collection: the paced sweep's goal (gc.c sweep_paced) */
@@ -330,6 +331,9 @@ void embi_js_mark_cell(embi_js_tracer *t, embi_js_cell *c);
 bool embi_js_tracer_minor(const embi_js_tracer *t);
 /* True in the partial root pass that starts an incremental collection's marking (embi_js_tracer.partial). */
 bool embi_js_tracer_partial(const embi_js_tracer *t);
+/* True in the mark of the debug builds' verifier, which runs after a minor collection's marking and calls the root
+ * tracers once more: a root tracer marks its roots then and changes nothing of its own. */
+bool embi_js_tracer_verifying(const embi_js_tracer *t);
 /* Registers a weak table during marking (see embi_js_ephemeron). data stays valid until the
  * collection ends. Each table is traced once per collection, when its owner is marked. */
 void embi_js_trace_ephemeron(embi_js_tracer *t, void *data, embi_js_ephemeron_mark_fn mark,

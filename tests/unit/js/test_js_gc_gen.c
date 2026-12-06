@@ -326,7 +326,7 @@ static EMB_TEST_NOIPA void garbage_big(embi_js_runtime *rt, uint32_t count)
  * children on the pages already swept are cleared. Enabling generational mode then must not
  * leave those stale marks behind: the parents would look old, their children young, and the next
  * minor would free the children (the verifier aborts on that in debug builds). The parents' class
- * keeps its queue because nothing allocates from it after the last automatic collection. */
+ * keeps its queue because nothing allocates from it after the last collection. */
 static EMB_TEST_NOIPA void enable_after_sweep_body(void)
 {
     embi_js_runtime *rt = embi_js_runtime_new();
@@ -339,7 +339,17 @@ static EMB_TEST_NOIPA void enable_after_sweep_body(void)
         head = gen_new(rt, head, child);
     }
     uint32_t id = embi_js_persistent_new(rt, head);
-    garbage_big(rt, 8000); /* several automatic collections, the last one not yet swept */
+    garbage_big(rt, 8000); /* several automatic collections */
+    /* One more, which queues every page with its survivors marked. Then the children's class is swept (its pages lose
+     * their marks) and the parents' is not: the budget is set out of reach, so nothing paces the sweep. */
+    embi_js_gc_set_stress(rt, 1);
+    garbage_big(rt, 1);
+    embi_js_gc_set_stress(rt, 0);
+    rt->heap.threshold = (size_t)1 << 40;
+    const uint32_t bcls = rt->heap.class_of[(sizeof(gen_big) + 15u) / 16u];
+    for (uint32_t i = 0; i < 100000u && rt->heap.unswept[bcls].len != 0; i++) {
+        garbage_big(rt, 1);
+    }
     scrub();
     uint32_t pcls = rt->heap.class_of[(sizeof(gen_node) + 15u) / 16u];
     EMB_CHECK(rt->heap.unswept[pcls].len > 0u);
@@ -638,6 +648,47 @@ EMB_TEST(gc_aging_off_promotes_at_the_first_minor)
     scrub();
     no_aging_body();
     scrub();
+}
+
+/* The verifier of debug builds runs the root tracers once more after a minor collection's marking, and says so to
+ * them (embi_js_tracer_verifying): a root tracer that keeps lists of its own (the bindings' root pass) leaves them as
+ * the collection's own pass made them. */
+typedef struct root_calls {
+    int normal, verifying, verifying_first;
+} root_calls;
+
+static void count_root(embi_js_tracer *t, void *user)
+{
+    root_calls *rc = user;
+    if (embi_js_tracer_verifying(t)) {
+        rc->verifying++;
+        rc->verifying_first += rc->normal == 0;
+    } else {
+        rc->normal++;
+    }
+}
+
+EMB_TEST(gc_verifier_mark_tells_root_tracers_it_is_the_verifier)
+{
+    embi_js_runtime *rt = embi_js_runtime_new();
+    embi_js_gc_set_generational(rt, true);
+    embi_js_gc(rt);
+    root_calls rc = {0};
+    embi_js_root_add(rt, count_root, &rc);
+    embi_js_gc_minor(rt);
+    EMB_CHECK_EQ_INT(rc.normal, 1);
+    EMB_CHECK_EQ_INT(rc.verifying_first, 0);
+#ifdef EMBI_JS_GC_VERIFY
+    EMB_CHECK_EQ_INT(rc.verifying, 1);
+#else
+    EMB_CHECK_EQ_INT(rc.verifying, 0);
+#endif
+    rc = (root_calls){0};
+    embi_js_gc(rt); /* majors are not verified */
+    EMB_CHECK(rc.normal >= 1);
+    EMB_CHECK_EQ_INT(rc.verifying, 0);
+    embi_js_root_remove(rt, count_root, &rc);
+    embi_js_runtime_free(rt);
 }
 
 EMB_TEST_MAIN()

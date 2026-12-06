@@ -376,7 +376,7 @@ static void page_set_young(embi_js_heap *h, embi_js_chunk *c, uint32_t p)
     }
 }
 
-static void sweep_page(embi_js_heap *h, embi_js_chunk *c, uint32_t p, uint8_t cls);
+static void sweep_page(embi_js_heap *h, embi_js_chunk *c, uint32_t p, uint8_t cls, bool keep_empty);
 
 /* Chunks are released once the lazy sweep has drained, not only when a collection finishes it, so
  * an alloc-triggered major still gives back its whole chunks as soon as the queues empty. */
@@ -402,19 +402,21 @@ static void sweep_others_for_pool(embi_js_heap *h, uint32_t cls)
         }
         embi_js_page_ref r = embi_vec_pop(&h->unswept[c]);
         h->unswept_total--;
-        sweep_page(h, r.chunk, r.index, (uint8_t)c);
+        sweep_page(h, r.chunk, r.index, (uint8_t)c, false);
     }
 }
 
 /* Paced sweep: the pages a collection queued are swept a few at a time while the mutator allocates (every refill), so
- * that the queue is empty once half the allocation budget is spent. The next collection would otherwise sweep what is
- * left at its start, and after a major collection that is most of the heap at once. */
+ * that the queue is empty once a quarter of the allocation budget is spent. The next collection would otherwise sweep
+ * what is left at its start, and after a major collection that is most of the heap at once. The span is a fraction of
+ * the budget: the finalizers run while what they free is recent (and in the cache), and most of the allocations (most
+ * frames of a page that allocates at a steady rate) come after it and sweep nothing. */
 static void sweep_paced(embi_js_heap *h)
 {
     if (h->unswept_total == 0) {
         return;
     }
-    size_t span = h->threshold / 2u;
+    size_t span = h->threshold / 4u;
     size_t due = span == 0 || h->bytes_since_gc >= span ? h->sweep_goal : h->sweep_goal * h->bytes_since_gc / span;
     size_t done = h->sweep_goal > h->unswept_total ? h->sweep_goal - h->unswept_total : 0;
     uint32_t c = h->sweep_rr;
@@ -425,21 +427,25 @@ static void sweep_paced(embi_js_heap *h)
         }
         embi_js_page_ref r = embi_vec_pop(&h->unswept[c]);
         h->unswept_total--;
-        sweep_page(h, r.chunk, r.index, (uint8_t)c);
+        sweep_page(h, r.chunk, r.index, (uint8_t)c, false);
         done++;
     }
     h->sweep_rr = c;
 }
 
 /* Gives the class a free cell. It sweeps queued pages of the class first, so that a page that has
- * free cells is reused before a new one is carved from the pool. */
+ * free cells is reused before a new one is carved from the pool. A page that held no live cell stays with the class
+ * here, its cells free, rather than go back to the pool: so an allocation sweeps one page of its class, and the rest of
+ * the queue is left to the pace (after a collection that found most of a window garbage, sweeping on to a page with a
+ * live cell would take every garbage page of the class at one allocation: a burst), and it takes its cells from the page
+ * it swept, still in the cache, not from one carved anew. */
 static void refill_class(embi_js_heap *h, uint32_t cls)
 {
     sweep_paced(h);
     while (h->free_lists[cls] == nullptr && h->unswept[cls].len != 0) {
         embi_js_page_ref r = embi_vec_pop(&h->unswept[cls]);
         h->unswept_total--;
-        sweep_page(h, r.chunk, r.index, (uint8_t)cls);
+        sweep_page(h, r.chunk, r.index, (uint8_t)cls, true);
     }
     if (h->free_lists[cls] != nullptr) {
         release_if_drained(h);
@@ -632,6 +638,12 @@ embi_js_cell *embi_js_alloc_cell(embi_js_runtime *rt, size_t bytes, uint8_t type
         sz = (bytes + 15u) & ~(size_t)15u;
         c = embi_calloc(1, sz);
         embi_hashmap_put(&h->large, (uint64_t)(uintptr_t)c, (uint64_t)sz);
+        if (h->large_hi == 0 || (uintptr_t)c < h->large_lo) {
+            h->large_lo = (uintptr_t)c;
+        }
+        if ((uintptr_t)c >= h->large_hi) {
+            h->large_hi = (uintptr_t)c + 1u;
+        }
     } else {
         uint32_t cls = h->class_of[(bytes + 15u) / 16u];
         if (!h->free_lists[cls]) {
@@ -775,8 +787,23 @@ static void drain(embi_js_tracer *t)
 EMBI_NO_ASAN
 static void scan_words(embi_js_tracer *t, uintptr_t lo, uintptr_t hi)
 {
+    /* Most stack words (return addresses, stack addresses, numbers) fall outside both the chunks (sorted by address)
+     * and the large cells: two compares skip them. */
+    const embi_js_heap *h = t->heap;
+    uintptr_t clo = 0;
+    uintptr_t cspan = 0;
+    if (h->chunks.len != 0) {
+        const embi_js_chunk *last = h->chunks.data[h->chunks.len - 1u];
+        clo = (uintptr_t)h->chunks.data[0]->base;
+        cspan = (uintptr_t)last->base + chunk_bytes(last) - clo;
+    }
+    const uintptr_t llo = h->large_lo;
+    const uintptr_t lspan = h->large_hi - h->large_lo;
     for (uintptr_t p = lo; hi - p >= sizeof(uint64_t); p += sizeof(uint64_t)) {
         uint64_t w = *(const volatile uint64_t *)p;
+        if (((uintptr_t)w - clo >= cspan && (uintptr_t)w - llo >= lspan) || (w & 7u) != 0) {
+            continue;
+        }
         if (embi_js_is_cell(w)) {
             embi_js_cell *c = embi_js_heap_find_cell(t->heap, (uintptr_t)w);
             if (c) {
@@ -999,11 +1026,11 @@ static void verify_minor(embi_js_runtime *rt, uintptr_t lo)
 
 /* Sweeps one size-class page. Dead cells are finalized and turned into FREE cells. Survivors keep
  * their marks in a generational heap (sticky) and lose them otherwise. A page left with no live
- * cell goes back to the pool. Otherwise its free cells are linked onto the class free list (the
+ * cell goes back to the pool, unless keep_empty. Otherwise its free cells are linked onto the class free list (the
  * lists were emptied when the collection started, so every free cell of the page is linked here)
  * and the page is recorded as young, because the allocator can take cells from it. One pass from
  * the page's end links the free cells as it goes, so the list starts at the lowest address. */
-static void sweep_page(embi_js_heap *h, embi_js_chunk *c, uint32_t p, uint8_t cls)
+static void sweep_page(embi_js_heap *h, embi_js_chunk *c, uint32_t p, uint8_t cls, bool keep_empty)
 {
     c->page_unswept[p] = 0;
     size_t sz = g_class_size[cls];
@@ -1042,7 +1069,7 @@ static void sweep_page(embi_js_heap *h, embi_js_chunk *c, uint32_t p, uint8_t cl
     }
     h->live_bytes -= freed;
 
-    if (live_n == 0) {
+    if (live_n == 0 && !keep_empty) {
         pool_push(h, c, p);
         return;
     }
@@ -1066,7 +1093,7 @@ static void finish_sweep(embi_js_heap *h)
         while (h->unswept[cls].len != 0) {
             embi_js_page_ref r = embi_vec_pop(&h->unswept[cls]);
             h->unswept_total--;
-            sweep_page(h, r.chunk, r.index, (uint8_t)cls);
+            sweep_page(h, r.chunk, r.index, (uint8_t)cls, false);
         }
     }
     if (h->release_pending) {
@@ -1103,6 +1130,10 @@ static void sweep_large(embi_js_heap *h)
         embi_free((void *)dead.data[i].addr, dead.data[i].size);
     }
     embi_vec_free(&dead);
+    if (h->large.len == 0) {
+        h->large_lo = 0;
+        h->large_hi = 0;
+    }
 }
 
 /* Moves the young set into the sweep queues (a minor collection), or queues every page (a major
@@ -1813,6 +1844,16 @@ bool embi_js_tracer_minor(const embi_js_tracer *t)
 bool embi_js_tracer_partial(const embi_js_tracer *t)
 {
     return t->partial;
+}
+
+bool embi_js_tracer_verifying(const embi_js_tracer *t)
+{
+#ifdef EMBI_JS_GC_VERIFY
+    return t->seen != nullptr;
+#else
+    (void)t;
+    return false;
+#endif
 }
 
 void embi_js_gc_set_stress(embi_js_runtime *rt, uint32_t every)

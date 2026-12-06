@@ -38,6 +38,8 @@ embi_document *embi_document_template_owner(embi_document *doc)
     if (!doc->template_owner) {
         embi_document *owner = embi_document_new(doc->is_html);
         owner->inert = true;
+        owner->bind_ctx = doc->bind_ctx;
+        owner->touch_filter = doc->touch_filter;
         doc->template_owner = owner;
     }
     return doc->template_owner;

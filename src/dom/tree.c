@@ -1,6 +1,8 @@
 #include "dom/internal.h"
 #include "dom/mutation.h"
 
+#include <stdatomic.h>
+
 /* ------------------------------------------------------------------ raw links */
 
 void embi_tree_unlink(embi_node *node)
@@ -24,18 +26,63 @@ void embi_tree_unlink(embi_node *node)
     node->next = nullptr;
 }
 
+static _Atomic(embi_dom_connect_fn) g_connect_hook;
+static _Atomic(embi_dom_touch_fn) g_touch_hook;
+
+void embi_dom_set_hooks(embi_dom_connect_fn connect, embi_dom_touch_fn touch)
+{
+    atomic_store_explicit(&g_connect_hook, connect, memory_order_relaxed);
+    atomic_store_explicit(&g_touch_hook, touch, memory_order_relaxed);
+}
+
+static bool has_template_contents(const embi_node *x)
+{
+    return x->type == EMBI_NODE_ELEMENT && ((const embi_element *)x)->attrs != nullptr &&
+           ((const embi_element *)x)->attrs->content != nullptr;
+}
+
+/* Before a tree that script owns changes shape: see embi_dom_set_hooks. A connected node of a document not made by
+ * script is in a tree that script does not own; otherwise the trees of n (its root's, and for template contents the
+ * template's) are looked up in the filter. */
+static void touch(embi_node *n)
+{
+    const embi_dom_touch_fn hook = atomic_load_explicit(&g_touch_hook, memory_order_relaxed);
+    if (hook == nullptr || ((n->flags & EMBI_NF_CONNECTED) != 0 && !n->doc->script_made)) {
+        return;
+    }
+    for (embi_node *x = n;;) {
+        embi_node *r = x;
+        while (r->parent != nullptr) {
+            r = r->parent;
+        }
+        const embi_dom_touch_filter *f = r->doc->touch_filter;
+        if (f != nullptr && embi_dom_touch_filter_has(f, r)) {
+            hook(n);
+            return;
+        }
+        if (r->type != EMBI_NODE_FRAGMENT || ((embi_fragment *)r)->host == nullptr) {
+            return;
+        }
+        x = ((embi_fragment *)r)->host;
+    }
+}
+
 void embi_set_connected_subtree(embi_node *root, bool on)
 {
+    const embi_dom_connect_fn hook = atomic_load_explicit(&g_connect_hook, memory_order_relaxed);
     for (embi_node *x = root; x; x = embi_next_in_tree(root, x)) {
         if (on) {
             x->flags |= EMBI_NF_CONNECTED;
         } else {
             x->flags &= (uint8_t)~EMBI_NF_CONNECTED;
         }
+        if (hook != nullptr && (x->wrapper != nullptr || has_template_contents(x))) {
+            hook(x, on);
+        }
     }
 }
 
-void embi_tree_link_chain(embi_node *parent, embi_node *first, embi_node *last, embi_node *before)
+static void link_chain(embi_node *parent, embi_node *first, embi_node *last, embi_node *before)
 {
     embi_node *prev = before ? before->prev : parent->last_child;
     embi_node *n = first;
@@ -63,7 +110,7 @@ void embi_tree_link_chain(embi_node *parent, embi_node *first, embi_node *last, 
     }
     if (parent->flags & EMBI_NF_CONNECTED) {
         for (embi_node *x = first;; x = x->next) {
-            if (x->first_child == nullptr) {
+            if (x->first_child == nullptr && x->wrapper == nullptr && !has_template_contents(x)) {
                 x->flags |= EMBI_NF_CONNECTED;
             } else {
                 embi_set_connected_subtree(x, true);
@@ -75,9 +122,29 @@ void embi_tree_link_chain(embi_node *parent, embi_node *first, embi_node *last, 
     }
 }
 
+void embi_tree_link_chain(embi_node *parent, embi_node *first, embi_node *last, embi_node *before)
+{
+    touch(parent);
+    for (embi_node *x = first;; x = x->next) {
+        touch(x);
+        if (x == last) {
+            break;
+        }
+    }
+    link_chain(parent, first, last, before);
+}
+
 void embi_tree_append_raw(embi_node *parent, embi_node *child)
 {
     embi_tree_link_chain(parent, child, child, nullptr);
+}
+
+/* No touch: the trees of parent and child are new, built by a copy that no script has seen, so neither can be a clean
+ * tree of a bindings context. The touch would walk to the root for every node: a deep copy would cost its size times its
+ * depth. */
+void embi_tree_append_fresh(embi_node *parent, embi_node *child)
+{
+    link_chain(parent, child, child, nullptr);
 }
 
 /* ------------------------------------------------------------------ validity */
@@ -258,10 +325,12 @@ static void keep_owner(embi_slab *dst, embi_slab **last, const void *p)
 }
 
 /* Moves the subtree rooted at root into doc: node documents change, and doc keeps alive the
- * slabs that the moved memory lives in. Template contents are re-created in the template owner
- * of doc so that they never point at an owner document that may go away. */
+ * slabs that the moved memory lives in. Template contents are adopted into the template owner of
+ * doc (DOM Standard, the template's adopting steps), so that they never point at an owner
+ * document that may go away; the owner's slab keeps their memory. */
 static void adopt_subtree(embi_document *doc, embi_node *root)
 {
+    touch(root); /* the tree leaves its document, and maybe that document's bindings context */
     embi_slab *last = nullptr;
     for (embi_node *x = root; x; x = embi_next_in_tree(root, x)) {
         keep_owner(doc->slab, &last, x);
@@ -287,11 +356,11 @@ static void adopt_subtree(embi_document *doc, embi_node *root)
                     }
                 }
                 embi_node *content = el->attrs->content;
-                if (content && content->doc != embi_document_template_owner(doc)) {
-                    embi_node *fresh = embi_clone_tree(embi_document_template_owner(doc), content, true);
-                    ((embi_fragment *)fresh)->host = x;
-                    el->attrs->content = fresh;
-                    embi_destroy_detached(content);
+                if (content) {
+                    embi_document *owner = embi_document_template_owner(doc);
+                    if (content->doc != owner) {
+                        adopt_subtree(owner, content); /* the same nodes: script may hold them, and the fragment */
+                    }
                 }
             }
         }
@@ -326,6 +395,7 @@ static void insert_node(embi_node *parent, embi_node *node, embi_node *child, bo
             }
             return;
         }
+        touch(node);
         /* Empty the fragment. The children keep their chain links for the link step below. */
         node->first_child = nullptr;
         node->last_child = nullptr;
@@ -406,6 +476,7 @@ static bool detach_ex(embi_node *node, bool record, bool notify)
     embi_node *prev = node->prev;
     embi_node *next = node->next;
     bool was_connected = node->flags & EMBI_NF_CONNECTED;
+    touch(parent);
     embi_tree_unlink(node);
     if (was_connected) {
         embi_set_connected_subtree(node, false);

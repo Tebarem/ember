@@ -217,6 +217,30 @@ typedef enum embi_ctype {
     EMBI_CT_SVG,      /* image/svg+xml */
 } embi_ctype;
 
+/* The roots of the trees whose changes the touch hook reports (embi_dom_set_hooks): a filter of 1024 bits that the
+ * bindings fill, one per bindings context, which its documents share (embi_document.touch_filter). The hook is not
+ * called for a tree whose root's bit is clear; a set bit may be another root's. */
+typedef struct embi_dom_touch_filter {
+    uint64_t bits[16];
+} embi_dom_touch_filter;
+
+static inline uint32_t embi_dom_touch_bit(const embi_node *root)
+{
+    return (uint32_t)((((uint64_t)(uintptr_t)root >> 6) * 0x9E3779B97F4A7C15ull) >> 54);
+}
+
+static inline void embi_dom_touch_filter_add(embi_dom_touch_filter *f, const embi_node *root)
+{
+    const uint32_t b = embi_dom_touch_bit(root);
+    f->bits[b >> 6] |= (uint64_t)1 << (b & 63u);
+}
+
+static inline bool embi_dom_touch_filter_has(const embi_dom_touch_filter *f, const embi_node *root)
+{
+    const uint32_t b = embi_dom_touch_bit(root);
+    return (f->bits[b >> 6] >> (b & 63u)) & 1u;
+}
+
 typedef struct embi_document {
     embi_node base; /* type EMBI_NODE_DOCUMENT; base.doc == this */
     embi_slab *slab;
@@ -236,6 +260,11 @@ typedef struct embi_document {
     bool script_made;
     bool xfresh;
     uint32_t xseen;
+    /* The bindings context whose wrappers refer to this document's nodes (opaque here), nullptr: none, and the filter
+     * of its touch hook (nullptr: no tree of the document is reported). The inert template owner gets its document's
+     * (embi_document_template_owner). */
+    void *bind_ctx;
+    const embi_dom_touch_filter *touch_filter;
 } embi_document;
 
 /* Optional. The static atoms (EMBI_ATOM_*) are interned by base before anything else, so the ids
@@ -367,6 +396,20 @@ embi_dom_err embi_adopt_node(embi_document *doc, embi_node *node);
 embi_node *embi_clone_node(embi_node *node, bool deep);
 /* importNode: clone into doc. Returns nullptr for documents. */
 embi_node *embi_import_node(embi_document *doc, embi_node *node, bool deep);
+/* Hooks of the tree updates, in any document, whether observed or not. One set for the process: the bindings set
+ * them, and setting them again replaces them.
+ *  - connect: for each node that has a wrapper, and each template element, when it becomes connected (connected
+ *    true) or stops being connected (false);
+ *  - touch: before a tree that script owns changes shape (a node goes in or out of it), with the parent, and with
+ *    each node that goes in (a fragment before it gives its children away), and before a tree moves to another
+ *    document (adoption); not while a copy is built (cloneNode, importNode), whose trees no script has seen. Script
+ *    owns the detached trees, and the tree of a document made by script (script_made),
+ *    whose connected nodes live only while script reaches it. Only trees whose root is set in the filter of the root's
+ *    document (embi_document.touch_filter) are reported: for template contents, the root of the contents or of the
+ *    template's tree. */
+typedef void (*embi_dom_connect_fn)(embi_node *node, bool connected);
+typedef void (*embi_dom_touch_fn)(embi_node *node);
+void embi_dom_set_hooks(embi_dom_connect_fn connect, embi_dom_touch_fn touch);
 /* Frees a detached subtree (parent must be nullptr; documents are not allowed). */
 void embi_destroy_detached(embi_node *node);
 /* The same for a caller that walked the subtree already and found no node held by a MutationObserver (EMBI_NF_HELD;

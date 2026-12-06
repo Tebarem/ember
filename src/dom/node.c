@@ -242,7 +242,7 @@ embi_node *embi_clone_tree(embi_document *doc, const embi_node *src, bool deep)
         if (s->first_child) {
             s = s->first_child;
             embi_node *c = clone_shallow(doc, s);
-            embi_tree_append_raw(d, c);
+            embi_tree_append_fresh(d, c);
             if (s->type == EMBI_NODE_ELEMENT) {
                 clone_template_contents(doc, (const embi_element *)s, (embi_element *)c);
             }
@@ -258,7 +258,7 @@ embi_node *embi_clone_tree(embi_document *doc, const embi_node *src, bool deep)
         }
         s = s->next;
         embi_node *c = clone_shallow(doc, s);
-        embi_tree_append_raw(d->parent, c);
+        embi_tree_append_fresh(d->parent, c);
         if (s->type == EMBI_NODE_ELEMENT) {
             clone_template_contents(doc, (const embi_element *)s, (embi_element *)c);
         }
@@ -277,7 +277,7 @@ embi_node *embi_clone_node(embi_node *node, bool deep)
         d->xml_class = src->xml_class;
         if (deep) {
             for (embi_node *c = node->first_child; c; c = c->next) {
-                embi_tree_append_raw(&d->base, embi_clone_tree(d, c, true));
+                embi_tree_append_fresh(&d->base, embi_clone_tree(d, c, true));
             }
         }
         return &d->base;

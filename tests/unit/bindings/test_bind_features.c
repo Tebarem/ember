@@ -7,6 +7,7 @@
 
 #include "bindings/bind.h"
 #include "bindings/gen/types.h"
+#include "html/parser.h"
 #include "js/heap.h"
 #include "js/js.h"
 #include "js/string.h"
@@ -513,8 +514,9 @@ EMB_TEST(bind_detached_tree_wrappers_live_together_and_group_once)
     env_done(&e);
 }
 
-/* Detached trees across many minor collections and incremental majors: the young root pass (only the records listed since
- * the last collection, with each of their trees searched for a marked wrapper) and the partial pass that starts an
+/* Detached trees across many minor collections and incremental majors: the young root pass (the young records of
+ * connected nodes and the old ones of detached nodes, with the ephemeron rule applied as the marking reaches a tree)
+ * and the partial pass that starts an
  * incremental collection must keep exactly what full stop-the-world passes keep. The script holds some trees by one
  * node, gives old held trees new young wrappers, splits trees, connects and disconnects them, and reads every expando
  * back at the end: a wrapper dropped while its tree lived would come back without its expando. */
@@ -522,9 +524,9 @@ static const char gen_src[] =
     "var held = [], sig = [];"
     "function tree(i) { var r = document.createElement('div'); var a = document.createElement('a');"
     "  var b = document.createElement('b'); r.append(a, b); r.x = 'r' + i; a.x = 'a' + i; b.x = 'b' + i; return r; }"
-    /* Big trees built by innerHTML, each held by its last leaf: the leaf's wrapper gets old, then young wrappers of its
-     * ancestors join; garbage trees of the same kind hold young wrappers only, and a minor collection's search for a marked
-     * wrapper in one runs over its budget (few wrappers are listed yet). */
+    /* Big trees built by innerHTML, each held by its last leaf: the leaf's wrapper gets old, then young wrappers of
+     * its ancestors join, and a minor collection's walk of the old leaves' trees runs over its budget (few young
+     * wrappers are listed yet); garbage trees of the same kind hold young wrappers only. */
     "var big = [], uid = 0;"
     /* (several garbage trees in a row, made in a call: a stale stack slot can keep the last one's wrappers marked) */
     "function gtree() { var g = document.createElement('div'); g.innerHTML = '<p><i></i></p>'.repeat(900);"
@@ -556,32 +558,37 @@ static const char gen_src[] =
     "  sig.push(row.join('/')); }"
     "sig.join('|')";
 
-static void gen_run(int mode, char *res, size_t cap, embi_bind_ctx *counters)
+/* The collector settings of each mode the generation tests run in. */
+static void gen_set_mode(env *e, int mode)
 {
-    env e;
-    env_init(&e, false);
     if (mode == 1) {
-        embi_js_gc_set_generational(e.rt, false);
+        embi_js_gc_set_generational(e->rt, false);
     } else if (mode == 2) {
-        embi_js_gc_set_incremental(e.rt, 0, 1.0);
+        embi_js_gc_set_incremental(e->rt, 0, 1.0);
     } else if (mode == 3) {
-        embi_js_gc_set_stress(e.rt, 211);
+        embi_js_gc_set_stress(e->rt, 211);
     } else if (mode == 4) {
-        embi_js_gc_set_incremental(e.rt, 4096, 1.0);
-        embi_js_gc_set_stress_incremental(e.rt, 97);
+        embi_js_gc_set_incremental(e->rt, 4096, 1.0);
+        embi_js_gc_set_stress_incremental(e->rt, 97);
     } else if (mode == 5) {
-        embi_js_gc_set_aging(e.rt, false);
+        embi_js_gc_set_aging(e->rt, false);
     } else if (mode == 6) {
-        embi_js_gc_set_incremental(e.rt, 0, 1.0);
-        embi_js_gc_set_aging(e.rt, false);
+        embi_js_gc_set_incremental(e->rt, 0, 1.0);
+        embi_js_gc_set_aging(e->rt, false);
+    } else if (mode == 7) {
+        embi_js_gc_set_stress(e->rt, 1); /* a collection at every allocation */
     }
     /* what the setup ran (it may have started an incremental collection) does not count */
-    e.c->young_passes = e.c->young_fallbacks = e.c->partial_passes = 0;
-    embi_js_value v = embi_js_eval(embi_bind_realm(e.c), gen_src, sizeof gen_src - 1, "gen.js", 0);
-    embi_js_gc_set_stress(e.rt, 0);
+    e->c->young_passes = e->c->young_fallbacks = e->c->partial_passes = e->c->filter_remakes = 0;
+}
+
+/* Ends a generation run: the string v (or "threw") goes to res, the counters to counters (when not nullptr). */
+static void gen_finish(env *e, embi_js_value v, char *res, size_t cap, embi_bind_ctx *counters)
+{
+    embi_js_gc_set_stress(e->rt, 0);
     res[0] = '\0';
     if (v == EMBI_JS_EXCEPTION || !embi_js_is_string(v)) {
-        embi_js_exception_clear(e.rt);
+        embi_js_exception_clear(e->rt);
         SDL_strlcpy(res, "threw", cap);
     } else {
         embi_sb sb = {0};
@@ -590,11 +597,40 @@ static void gen_run(int mode, char *res, size_t cap, embi_bind_ctx *counters)
         embi_sb_free(&sb);
     }
     if (counters) {
-        counters->young_passes = e.c->young_passes;
-        counters->young_fallbacks = e.c->young_fallbacks;
-        counters->partial_passes = e.c->partial_passes;
+        counters->young_passes = e->c->young_passes;
+        counters->young_fallbacks = e->c->young_fallbacks;
+        counters->partial_passes = e->c->partial_passes;
+        counters->filter_remakes = e->c->filter_remakes;
     }
+}
+
+static void gen_run_src(const char *src, size_t len, int mode, char *res, size_t cap, embi_bind_ctx *counters)
+{
+    env e;
+    env_init(&e, false);
+    gen_set_mode(&e, mode);
+    embi_js_value v = embi_js_eval(embi_bind_realm(e.c), src, len, "gen.js", 0);
+    gen_finish(&e, v, res, cap, counters);
     env_done(&e);
+}
+
+/* Runs src with R (its rounds) and J (the garbage it makes to age the wrappers) set first. */
+static void gen_run_sized(const char *src, int rounds, int junk, int mode, char *res, size_t cap,
+                          embi_bind_ctx *counters)
+{
+    char head[64];
+    const int hn = SDL_snprintf(head, sizeof head, "var R = %d, J = %d;", rounds, junk);
+    const size_t sn = SDL_strlen(src);
+    char *prog = SDL_malloc((size_t)hn + sn + 1);
+    SDL_memcpy(prog, head, (size_t)hn);
+    SDL_memcpy(prog + hn, src, sn + 1);
+    gen_run_src(prog, (size_t)hn + sn, mode, res, cap, counters);
+    SDL_free(prog);
+}
+
+static void gen_run(int mode, char *res, size_t cap, embi_bind_ctx *counters)
+{
+    gen_run_src(gen_src, sizeof gen_src - 1, mode, res, cap, counters);
 }
 
 EMB_TEST(bind_young_and_partial_root_passes_keep_what_full_passes_keep)
@@ -611,7 +647,7 @@ EMB_TEST(bind_young_and_partial_root_passes_keep_what_full_passes_keep)
     EMB_CHECK(counters.partial_passes > 0u);
     gen_run(2, got, sizeof got, &counters);
     EMB_CHECK(SDL_strcmp(want, got) == 0);
-    /* without incremental majors, the big garbage trees meet minor collections: their searches run over budget */
+    /* without incremental majors, the big held trees meet minor collections: their walks run over budget */
     EMB_CHECK(counters.young_passes > 0u && counters.young_fallbacks > 0u && counters.partial_passes == 0u);
     gen_run(3, got, sizeof got, &counters);
     EMB_CHECK(SDL_strcmp(want, got) == 0);
@@ -627,6 +663,715 @@ EMB_TEST(bind_young_and_partial_root_passes_keep_what_full_passes_keep)
     gen_run(6, got, sizeof got, &counters);
     EMB_CHECK(SDL_strcmp(want, got) == 0);
     EMB_CHECK(counters.young_passes > 0u);
+}
+
+/* Old wrappers that leave a document, in each way a minor collection has to learn of: a node of the page document, a
+ * node connected in the document of template contents (no context observes it), and the contents of a template in the
+ * page. Each is held by script once its wrapper is old; a young wrapper then joins its tree, reachable only through the
+ * tree, and must keep its expando across the minor collections that follow. */
+static const char gen_left_src[] =
+    "var keep = [], sig = [];"
+    "function junk(n) { var j = []; for (var k = 0; k < n; k++) j.push({k: k, s: 'j' + k}); return j.length; }"
+    "var idoc = document.createElement('template').content.ownerDocument;"
+    "for (var round = 0; round < R; round++) {"
+    "  var x = idoc.createElement('div'); x.x = 'x' + round; idoc.appendChild(x);"
+    "  var t = document.body.appendChild(document.createElement('template'));"
+    "  t.innerHTML = '<p><u></u></p>'; var p = t.content.firstChild; p.x = 'p' + round;"
+    "  var d = document.body.appendChild(document.createElement('div')); d.x = 'd' + round;"
+    "  junk(J); junk(J); junk(J);"
+    "  x.remove(); d.remove(); keep.push(x, p, d);"
+    "  x.appendChild(idoc.createElement('i')).y = 'xi' + round;"
+    "  p.lastChild.y = 'pu' + round;"
+    "  d.appendChild(document.createElement('s')).y = 'ds' + round;"
+    "  x = p = d = t = null; junk(J); junk(J); }"
+    "for (var k of keep) { var row = [k.x];"
+    "  for (var c = k.firstChild; c; c = c.nextSibling) row.push(c.localName + ':' + c.y);"
+    "  sig.push(row.join(',')); }"
+    "sig.join('|')";
+
+EMB_TEST(bind_young_pass_keeps_the_trees_of_old_wrappers_that_left_a_document)
+{
+    static char want[1 << 16], got[1 << 16];
+    static embi_bind_ctx counters;
+    gen_run_sized(gen_left_src, 30, 3000, 1, want, sizeof want, nullptr);
+    EMB_CHECK(SDL_strstr(want, "undefined") == nullptr);
+    EMB_CHECK(SDL_strstr(want, "i:xi29") != nullptr && SDL_strstr(want, "u:pu29") != nullptr &&
+              SDL_strstr(want, "s:ds29") != nullptr);
+    const int modes[] = {0, 3, 5};
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        gen_run_sized(gen_left_src, 30, 3000, modes[i], got, sizeof got, &counters);
+        EMB_CHECK(SDL_strcmp(want, got) == 0);
+        EMB_CHECK(counters.young_passes > 0u);
+    }
+    /* Under the stress hooks, smaller: a collection at every allocation ages the wrappers without garbage. */
+    gen_run_sized(gen_left_src, 3, 40, 1, want, sizeof want, nullptr);
+    EMB_CHECK(SDL_strstr(want, "i:xi2") != nullptr && SDL_strstr(want, "undefined") == nullptr);
+    gen_run_sized(gen_left_src, 3, 40, 7, got, sizeof got, &counters);
+    EMB_CHECK(SDL_strcmp(want, got) == 0);
+    EMB_CHECK(counters.young_passes > 0u);
+    /* incremental collections under the stress hook, with enough garbage for minor collections between their steps */
+    gen_run_sized(gen_left_src, 6, 3000, 1, want, sizeof want, nullptr);
+    gen_run_sized(gen_left_src, 6, 3000, 4, got, sizeof got, &counters);
+    EMB_CHECK(SDL_strcmp(want, got) == 0);
+    EMB_CHECK(counters.young_passes > 0u && counters.partial_passes > 0u);
+}
+
+/* Detached trees whose wrappers are all old are clean: minor collections skip them until they change. Each way of
+ * changing one must make it walked again: a node of it gets its first wrapper, a young node goes in, it is split, a
+ * template of it leaves the document, it goes under a young parent. The young wrappers that join are reachable only
+ * through their tree, and must keep their expandos; a tree freed under a live wrapper would show as a missing name. */
+static const char gen_clean_src[] =
+    "var keep = [], sig = [];"
+    "function junk(n) { var j = []; for (var k = 0; k < n; k++) j.push({k: k, s: 'j' + k}); return j.length; }"
+    "function age() { junk(J); junk(J); junk(J); }"
+    /* in a call, so that no register of the loop's frame keeps the young node */
+    "function leave(r) { var fd = document.getElementById('f' + r); fd.remove();"
+    "  fd.appendChild(document.createElement('ins')).y = 'fi' + r; }"
+    "for (var round = 0; round < R; round++) {"
+    "  var a = document.createElement('div'); a.innerHTML = '<b></b><i></i>'; a.x = 'a' + round;"
+    "  var b = document.createElement('div'); b.x = 'b' + round;"
+    "  var c = document.createElement('div'); c.innerHTML = '<p><q></q></p>'; var cp = c.firstChild; cp.x = 'cp' + round;"
+    "  var t = document.body.appendChild(document.createElement('template')); t.innerHTML = '<s></s>';"
+    "  var ts = t.content.firstChild; ts.x = 'ts' + round;"
+    "  var e = document.createElement('div'); e.x = 'e' + round;"
+    /* f: template contents whose template leaves the document with its parent, which then gets a young node; g: a
+     * connected node that gets its first wrapper late */
+    "  var f = document.body.appendChild(document.createElement('div')); f.id = 'f' + round;"
+    "  f.innerHTML = '<template><s></s></template>'; var fs = f.firstChild.content.firstChild; fs.x = 'fs' + round;"
+    "  var g = document.body.appendChild(document.createElement('div')); g.id = 'g' + round; g.innerHTML = '<b></b>';"
+    "  f = g = null;"
+    "  keep.push(a, b, cp, ts, e, fs); age(); age();"
+    "  a.lastChild.y = 'ai' + round;"
+    "  b.appendChild(document.createElement('em')).y = 'bem' + round;"
+    "  c.removeChild(cp); cp.firstChild.y = 'cq' + round;"
+    "  t.remove(); t.appendChild(document.createElement('del')).y = 'td' + round;"
+    "  var ep = document.createElement('section'); ep.y = 'ep' + round; ep.appendChild(e);"
+    "  leave(round);"
+    "  document.getElementById('g' + round).firstChild.y = 'gb' + round;"
+    "  a = b = c = cp = t = ts = e = ep = fs = null; age(); }"
+    "for (var k of keep) { var p = k.parentNode; var row = [k.localName, k.x, p ? p.localName + ':' + p.y : '-'];"
+    "  for (var n = k.firstChild; n; n = n.nextSibling) row.push(n.localName + ':' + n.y);"
+    "  sig.push(row.join(',')); }"
+    "for (var r = 0; r < R; r++) sig.push(document.getElementById('g' + r).firstChild.y);"
+    "sig.join('|')";
+
+EMB_TEST(bind_minor_collections_walk_a_clean_tree_again_once_it_changes)
+{
+    static char want[1 << 16], got[1 << 16];
+    static embi_bind_ctx counters;
+    gen_run_sized(gen_clean_src, 20, 3000, 1, want, sizeof want, nullptr);
+    EMB_CHECK(SDL_strstr(want, "i:ai19") != nullptr && SDL_strstr(want, "em:bem19") != nullptr &&
+              SDL_strstr(want, "q:cq19") != nullptr && SDL_strstr(want, "section:ep19") != nullptr &&
+              SDL_strstr(want, "s,fs19,") != nullptr && SDL_strstr(want, "|gb19") != nullptr);
+    const int modes[] = {0, 3, 5};
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        gen_run_sized(gen_clean_src, 20, 3000, modes[i], got, sizeof got, &counters);
+        EMB_CHECK(SDL_strcmp(want, got) == 0);
+        EMB_CHECK(counters.young_passes > 0u);
+    }
+    gen_run_sized(gen_clean_src, 3, 40, 1, want, sizeof want, nullptr);
+    EMB_CHECK(SDL_strstr(want, "section:ep2") != nullptr);
+    gen_run_sized(gen_clean_src, 3, 40, 7, got, sizeof got, &counters);
+    EMB_CHECK(SDL_strcmp(want, got) == 0);
+    EMB_CHECK(counters.young_passes > 0u);
+    /* incremental collections under the stress hook, with enough garbage for minor collections between their steps */
+    gen_run_sized(gen_clean_src, 6, 3000, 1, want, sizeof want, nullptr);
+    gen_run_sized(gen_clean_src, 6, 3000, 4, got, sizeof got, &counters);
+    EMB_CHECK(SDL_strcmp(want, got) == 0);
+    EMB_CHECK(counters.young_passes > 0u && counters.partial_passes > 0u);
+}
+
+/* The DOM reports a change of a tree to the bindings only when the tree's root is set in their filter of clean roots,
+ * which is made anew from the clean roots once many roots have come and gone. Here a hundred held detached trees
+ * become clean and are changed again, round after round, with little garbage that survives (so few major collections
+ * clear the roots between the rounds), while one kept tree becomes clean and gets a young node each round: the young
+ * nodes must keep their expandos, whatever the filter went through. */
+static const char gen_filter_src[] =
+    "function junk(n) { var j = []; for (var k = 0; k < n; k++) j.push({k: k, s: 'j' + k}); return j.length; }"
+    "function churn() { for (var q = 0; q < 40; q++) junk(J); }"
+    "var k = document.createElement('div'); k.innerHTML = '<b></b>'; k.x = 'k';"
+    "var many = [];"
+    "for (var i = 0; i < 100; i++) {"
+    "  var d = document.createElement('div'); d.innerHTML = '<i></i>'; d.firstChild.y = 'i' + i; many.push(d); }"
+    "d = null; churn(); churn();"
+    "for (var round = 0; round < R; round++) {"
+    "  for (var i = 0; i < 100; i++) many[i].appendChild(many[i].firstChild);"
+    "  k.firstChild.appendChild(document.createElement('em')).y = 'em' + round;"
+    "  churn(); }"
+    "var sig = [k.x, many[0].firstChild.y, many[99].firstChild.y];"
+    "for (var n = k.firstChild.firstChild; n; n = n.nextSibling) sig.push(n.localName + ':' + n.y);"
+    "sig.join(',')";
+
+EMB_TEST(bind_minor_collections_see_changes_of_clean_trees_after_the_filter_is_made_anew)
+{
+    static char want[1 << 14], got[1 << 14];
+    static embi_bind_ctx counters;
+    gen_run_sized(gen_filter_src, 30, 200, 1, want, sizeof want, nullptr);
+    EMB_CHECK(SDL_strstr(want, "k,i0,i99,em:em0,") != nullptr && SDL_strstr(want, ",em:em29") != nullptr &&
+              SDL_strstr(want, "undefined") == nullptr);
+    const int modes[] = {0, 3, 5};
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        gen_run_sized(gen_filter_src, 30, 200, modes[i], got, sizeof got, &counters);
+        EMB_CHECK(SDL_strcmp(want, got) == 0);
+        EMB_CHECK(counters.young_passes > 0u);
+        EMB_CHECK(counters.filter_remakes > 0u);
+    }
+}
+
+/* The template contents of a connected template are a tree of their own for minor collections (bind.c group_root): an
+ * old wrapper in them has its contents walked, not the document around the template, which would run the walks over
+ * their budget on a large page. */
+static const char gen_contents_src[] =
+    "function junk(n) { var j = []; for (var k = 0; k < n; k++) j.push({k: k, s: 'j' + k}); return j.length; }"
+    "var big = document.body.appendChild(document.createElement('div'));"
+    "big.innerHTML = '<p><i></i><b></b></p>'.repeat(4000); big = null;"
+    "var t = document.body.appendChild(document.createElement('template')); t.innerHTML = '<s></s><u></u>';"
+    "var ts = t.content.firstChild; ts.x = 'ts'; t = null; var keep = [];"
+    "for (var r = 0; r < R; r++) { var d = document.createElement('div'); d.appendChild(document.createElement('b')).y = r;"
+    "  keep.push(d.firstChild); d = null; junk(J); junk(J);"
+    "  if (r % 4 == 3) ts.parentNode.lastChild.y = 'u' + r; }"
+    "ts.x + ',' + ts.nextSibling.y + ',' + keep.map(function (b) { return b.y + ':' + b.parentNode.localName; }).join(',')";
+
+EMB_TEST(bind_young_pass_walks_template_contents_apart_from_the_document)
+{
+    static char want[1 << 14], got[1 << 14];
+    static embi_bind_ctx counters;
+    gen_run_sized(gen_contents_src, 16, 3000, 1, want, sizeof want, nullptr);
+    EMB_CHECK(SDL_strstr(want, "ts,u15,0:div,") != nullptr);
+    gen_run_sized(gen_contents_src, 16, 3000, 0, got, sizeof got, &counters);
+    EMB_CHECK(SDL_strcmp(want, got) == 0);
+    EMB_CHECK(counters.young_passes > 0u);
+    EMB_CHECK_EQ_INT((int)counters.young_fallbacks, 0);
+}
+
+/* A clean tree reached again through what script holds besides its wrappers: a live collection, the records of a
+ * MutationObserver, and an event dispatched in it. The node script reaches gets its first wrapper (young, in a tree
+ * minor collections skipped) or a young node goes in through it; both must keep their expandos, and the collection and
+ * the records must still answer with the same nodes and wrappers. */
+static const char gen_reach_body[] =
+    "var keep = [], sig = [];"
+    "function junk(n) { var j = []; for (var k = 0; k < n; k++) j.push({k: k, s: 'j' + k}); return j.length; }"
+    "function age() { junk(J); junk(J); junk(J); }"
+    "for (var round = 0; round < R; round++) {"
+    "  var f = root(); f.innerHTML = '<i></i><b><i></i></b>'; f.x = 'f' + round;"
+    "  var coll = f.getElementsByTagName('i');"
+    "  var g = root(); g.x = 'g' + round;"
+    "  var recs = watch(g, '<p><q></q></p>');"
+    "  var h = root(); h.innerHTML = '<a><s></s></a>'; h.x = 'h' + round;"
+    "  h.addEventListener('z', function (e) { e.target.y = 'hs' + e.detail; });"
+    "  var hs = h.firstChild.firstChild; hs = null;"
+    "  keep.push({coll: coll, recs: recs, h: h}); f = g = h = coll = recs = null; age(); age();"
+    "  var k = keep[keep.length - 1];"
+    "  k.coll[1].y = 'fi' + round;"
+    "  k.recs[0].addedNodes[0].appendChild(document.createElement('em')).y = 'gem' + round;"
+    "  k.h.firstChild.firstChild.dispatchEvent(new CustomEvent('z', {bubbles: true, detail: round}));"
+    "  k = null; age(); }"
+    "for (var k of keep) {"
+    "  var c1 = k.coll[1], p = k.recs[0].addedNodes[0], s = k.h.firstChild.firstChild;"
+    "  sig.push([k.coll.length, c1.y, c1.parentNode.parentNode.x, k.coll[1] === c1, k.recs[0].target.x,"
+    "    p.lastChild.localName + ':' + p.lastChild.y, p.parentNode === k.recs[0].target, s.y].join(',')); }"
+    "sig.join('|')";
+
+static size_t row_len(const char *s)
+{
+    const char *e = SDL_strchr(s, '|');
+    return e != nullptr ? (size_t)(e - s) : SDL_strlen(s);
+}
+
+/* Runs src (through runner: a run of src with R rounds and J garbage objects, in a mode) with no generations and
+ * compares what the other modes give with that: generations with incremental majors, the stress hook, aging off (20
+ * rounds of 3000 garbage objects), a collection at every allocation (3 rounds of 40), and incremental collections under
+ * the stress hook (6 rounds of 3000). Each of need (printf formats of the last round's number) must be in what the run
+ * without generations gives. */
+typedef void (*gen_runner)(const char *src, int rounds, int junk, int mode, char *res, size_t cap,
+                           embi_bind_ctx *counters);
+
+static void gen_check_modes_with(gen_runner runner, const char *src, const char *const *need, size_t nneed)
+{
+    static char want[1 << 16], got[1 << 16];
+    static embi_bind_ctx counters;
+    static const struct {
+        int rounds, junk, mode;
+    } runs[] = {{20, 3000, 0}, {20, 3000, 3}, {20, 3000, 5}, {3, 40, 7}, {6, 3000, 4}};
+    int wrounds = 0;
+    for (size_t i = 0; i < sizeof runs / sizeof runs[0]; i++) {
+        if (runs[i].rounds != wrounds) {
+            wrounds = runs[i].rounds;
+            runner(src, wrounds, runs[i].junk, 1, want, sizeof want, nullptr);
+            EMB_CHECK(SDL_strcmp(want, "threw") != 0);
+            for (size_t k = 0; k < nneed; k++) {
+                char needle[128];
+                const int n = wrounds - 1; /* the same number for each %d */
+                SDL_snprintf(needle, sizeof needle, need[k], n, n, n, n, n, n, n, n);
+                EMB_CHECK(SDL_strstr(want, needle) != nullptr);
+            }
+        }
+        runner(src, runs[i].rounds, runs[i].junk, runs[i].mode, got, sizeof got, &counters);
+        /* the first rows (between '|') that differ */
+        const char *w = want, *g = got;
+        for (int shown = 0; shown < 6 && (*w != '\0' || *g != '\0');) {
+            const size_t wn = row_len(w), gn = row_len(g);
+            if (wn != gn || SDL_memcmp(w, g, wn) != 0) {
+                SDL_Log("    mode %d, %d rounds: \"%.*s\" for \"%.*s\"", runs[i].mode, runs[i].rounds,
+                        (int)SDL_min(gn, 160u), g, (int)SDL_min(wn, 160u), w);
+                shown++;
+            }
+            w += wn + (w[wn] == '|');
+            g += gn + (g[gn] == '|');
+        }
+        EMB_CHECK(SDL_strcmp(want, got) == 0);
+        EMB_CHECK(counters.young_passes > 0u);
+        EMB_CHECK(runs[i].mode != 4 || counters.partial_passes > 0u);
+    }
+}
+
+static void gen_check_modes(const char *src, const char *const *need, size_t nneed)
+{
+    gen_check_modes_with(gen_run_sized, src, need, nneed);
+}
+
+static char *gen_join(const char *a, const char *b)
+{
+    const size_t an = SDL_strlen(a), bn = SDL_strlen(b);
+    char *s = SDL_malloc(an + bn + 1);
+    SDL_memcpy(s, a, an);
+    SDL_memcpy(s + an, b, bn + 1);
+    return s;
+}
+
+static const char *const gen_reach_need[] = {"2,fi%d,f%d,true,g%d,em:gem%d,true,hs%d"};
+
+EMB_TEST(bind_minor_collections_keep_clean_trees_reached_through_collections_records_and_events)
+{
+    char *src = gen_join("function root() { return document.createElement('div'); }"
+                         "function watch(g, html) { var mo = new MutationObserver(function () {});"
+                         "  mo.observe(g, {childList: true, subtree: true}); g.innerHTML = html; var recs = mo.takeRecords();"
+                         "  mo.disconnect(); return recs; }",
+                         gen_reach_body);
+    gen_check_modes(src, gen_reach_need, 1);
+    SDL_free(src);
+}
+
+/* The same in documents made by script: their nodes are connected, but live only while script reaches the document,
+ * so their trees are walked like detached ones, and a young node that goes into one must make it walked again. */
+EMB_TEST(bind_minor_collections_keep_script_made_document_trees_reached_through_collections_records_and_events)
+{
+    char *src = gen_join("function root() { var d = new DOMParser().parseFromString('<p></p>', 'text/html');"
+                         "  return d.body.appendChild(d.createElement('div')); }"
+                         /* MutationObserver observes the page document only: records made by hand */
+                         "function watch(g, html) { g.innerHTML = html; return [{target: g, addedNodes: [g.firstChild]}]; }",
+                         gen_reach_body);
+    gen_check_modes(src, gen_reach_need, 1);
+    SDL_free(src);
+}
+
+/* Documents made by script (DOMParser, createHTMLDocument) go clean like detached trees: their nodes are connected but
+ * live only while script reaches the document. Each change of such a document, or of a page tree, must make its tree
+ * walked again before a young wrapper that only the tree keeps meets a minor collection: a page node going in, a node
+ * imported or adopted into it, an old subtree or its template leaving it (and then getting a young node), the contents
+ * of one of its nodes wrapped in a new element (replaceChildren), normalize(), a clean page tree split, a clean
+ * fragment inserted under a young node; and an Attr made on an old element. A tree freed under a held wrapper shows as a missing name, or a crash. */
+static const char gen_xdoc_src[] =
+    "var keep = [], sig = [];"
+    "function junk(n) { var j = []; for (var k = 0; k < n; k++) j.push({k: k, s: 'j' + k}); return j.length; }"
+    "function age() { junk(J); junk(J); junk(J); }"
+    "var html = '<p></p><div><b></b><i></i></div><template><s></s></template><section><u></u></section><h1><b></b></h1>';"
+    "function mk(r) { if (r % 2) { var h = document.implementation.createHTMLDocument('t'); h.body.innerHTML = html;"
+    "  return h; } return new DOMParser().parseFromString(html, 'text/html'); }"
+    /* each change in a call of its own, so that no register of the loop's frame keeps the young node */
+    "function addA(d, r) { var y = document.createElement('p'); y.y = 'ya' + r; d.body.appendChild(y); }"
+    "function impC(d, r) { var n = d.importNode(document.createElement('u'), false); n.y = 'ic' + r; d.body.appendChild(n); }"
+    "function split(s, tag) { s.remove(); s.appendChild(document.createElement('em')).y = tag; }"
+    "function wrapI(sec, r) { var m = document.createElement('mark'); m.y = 'rg' + r; var u = sec.firstChild;"
+    "  sec.replaceChildren(m); m.appendChild(u); }"
+    "function adoptD(z, r) { document.adoptNode(z); z.appendChild(document.createElement('em')).y = 'ad' + r; }"
+    "function adoptE(d, q, r) { d.body.appendChild(d.adoptNode(q)); q.appendChild(document.createElement('em')).y = 'ae' + r; }"
+    "function attrH(e, r) { e.setAttribute('k', 'v' + r); e.getAttributeNode('k').y = 'at' + r; }"
+    "function normN(e, r) { e.appendChild(e.ownerDocument.createTextNode('n')); e.appendChild(e.ownerDocument.createTextNode('m'));"
+    "  e.normalize(); e.appendChild(document.createElement('em')).y = 'nm' + r; }"
+    "function fragJ(fr, r) { var t = document.createElement('section'); t.y = 'fj' + r; t.appendChild(fr); }"
+    "function change(k, r) { var d = k[0].ownerDocument; addA(d, r); impC(d, r); split(k[1], 'sb' + r);"
+    "  split(k[2], 'tf' + r); wrapI(k[4], r); adoptD(k[5], r); adoptE(d, k[6], r); split(k[7], 'pb' + r);"
+    "  attrH(k[0], r); normN(k[0], r); fragJ(k[8], r); }"
+    /* (no live collection of the body: it would hold the wrappers of what goes in) */
+    "function setup(r) { var d = mk(r), bd = d.body; var a = bd.firstChild; a.x = 'a' + r;"
+    "  var s = a.nextSibling; s.x = 's' + r; var t = s.nextSibling; t.x = 't' + r;"
+    "  var ts = t.content.firstChild; ts.x = 'ts' + r; var sec = t.nextSibling; sec.x = 'sec' + r;"
+    "  var z = sec.nextSibling; z.x = 'z' + r; var q = document.createElement('div'); q.innerHTML = '<b></b>'; q.x = 'q' + r;"
+    "  var pt = document.createElement('div'); pt.innerHTML = '<div><b></b></div>'; var ps = pt.firstChild; ps.x = 'ps' + r;"
+    "  var fr = document.createDocumentFragment(); var fk = fr.appendChild(document.createElement('div')); fk.x = 'fk' + r;"
+    "  keep.push([a, s, t, ts, sec, z, q, ps, fr, fk]); }"
+    "for (var round = 0; round < R; round++) { setup(round); age(); age(); change(keep[round], round); age(); }"
+    "function kids(n) { var o = []; for (var c = n.firstChild; c; c = c.nextSibling) o.push((c.localName || '#') + ':' + c.y);"
+    "  return o.join(' '); }"
+    "function row(fn) { try { sig.push(fn()); } catch (e) { sig.push('threw ' + e); } }"
+    "for (var k of keep) { var a = k[0];"
+    "  row(function () { return [a.x, kids(a.parentNode), kids(a), a.getAttributeNode('k').y].join(','); });"
+    "  row(function () { return [k[1].x, kids(k[1]), k[1].parentNode === null].join(','); });"
+    "  row(function () { return [k[2].x, kids(k[2]), k[3].x, k[3].parentNode.firstChild === k[3]].join(','); });"
+    "  row(function () { return [k[4].x, kids(k[4]), kids(k[4].firstChild)].join(','); });"
+    "  row(function () { return [k[5].x, k[5].ownerDocument === document, kids(k[5])].join(','); });"
+    "  row(function () { return [k[6].x, kids(k[6]), k[6].ownerDocument === a.ownerDocument].join(','); });"
+    "  row(function () { return [k[7].x, kids(k[7])].join(','); });"
+    "  row(function () { return [k[9].x, k[9].parentNode.localName + ':' + k[9].parentNode.y, k[8].firstChild].join(','); }); }"
+    "sig.join('|')";
+
+EMB_TEST(bind_minor_collections_walk_script_made_documents_and_split_trees_again_once_they_change)
+{
+    static const char *const need[] = {
+        "a%d,p:undefined section:undefined p:ya%d u:ic%d div:undefined,#:undefined em:nm%d,at%d|",
+        "|s%d,b:undefined i:undefined em:sb%d,true|t%d,em:tf%d,ts%d,true|sec%d,mark:rg%d,u:undefined|",
+        "|z%d,true,b:undefined em:ad%d|q%d,b:undefined em:ae%d,true|ps%d,b:undefined em:pb%d|fk%d,section:fj%d,"};
+    gen_check_modes(gen_xdoc_src, need, sizeof need / sizeof need[0]);
+}
+
+/* ------------------------------------------------------------------ clean trees: filter, documents, parser */
+
+static bool cset_has(const embi_bind_ctx *c, const embi_node *r)
+{
+    for (uint32_t i = 0; i < c->ccap; i++) {
+        if (c->cset[i] == r) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The node of the wrapper src evaluates to, or nullptr. */
+static embi_node *node_of(env *e, const char *src)
+{
+    embi_js_value v = embi_js_eval(embi_bind_realm(e->c), src, strlen(src), "n.js", 0);
+    if (v == EMBI_JS_EXCEPTION) {
+        embi_js_exception_clear(e->rt);
+        return nullptr;
+    }
+    embi_bind_obj *bo = embi_bind_obj_of(v);
+    return bo != nullptr ? bo->ptr : nullptr;
+}
+
+static bool gen_true(env *e, const char *src)
+{
+    return embi_js_eval(embi_bind_realm(e->c), src, strlen(src), "g.js", 0) == embi_js_from_bool(true);
+}
+
+/* Makes garbage (junk(J), defined by the caller's script) until the tree of root r is clean, a few hundred times at
+ * most: a major collection between the minor ones empties cset. */
+static bool age_until_clean(env *e, const embi_node *r)
+{
+    for (int k = 0; k < 300 && !cset_has(e->c, r); k++) {
+        (void)gen_true(e, "junk(J); true");
+    }
+    return cset_has(e->c, r);
+}
+
+#define GEN_AGE_SRC                                                                                                    \
+    "function junk(n) { var j = []; for (var k = 0; k < n; k++) j.push({k: k, s: 'j' + k}); return j.length; }"        \
+    "function age() { junk(J); junk(J); junk(J); }"
+
+/* A clean tree that stays clean while the filter is made anew keeps its bit: ten kept trees get old, then a hundred
+ * other trees go clean and change again, round after round, until the filter is made anew from cset (the kept trees
+ * are in cset, not added again); then each kept tree gets a young node with an expando. A filter made anew without the
+ * roots of cset would let those changes go unreported, and the young nodes be freed. */
+static const char gen_remake_src[] =
+    "function junk(n) { var j = []; for (var k = 0; k < n; k++) j.push({k: k, s: 'j' + k}); return j.length; }"
+    "function churn() { for (var q = 0; q < 40; q++) junk(J); }"
+    "var ks = [], many = [];"
+    "for (var i = 0; i < 10; i++) { var k = document.createElement('div'); k.innerHTML = '<b></b>'; k.x = 'k' + i; ks.push(k); }"
+    "for (var i = 0; i < 100; i++) {"
+    "  var d = document.createElement('div'); d.innerHTML = '<i></i>'; d.firstChild.y = 'i' + i; many.push(d); }"
+    "k = d = null; churn(); churn();"
+    "for (var round = 0; round < R; round++) {"
+    "  for (var t = 0; t < 4; t++) { for (var i = 0; i < 100; i++) many[i].appendChild(many[i].firstChild); churn(); }"
+    "  for (var i = 0; i < 10; i++) ks[i].firstChild.appendChild(document.createElement('em')).y = 'em' + round;"
+    "  churn(); }"
+    "var sig = [];"
+    "for (var k of ks) { var s = [k.x]; for (var n = k.firstChild.firstChild; n; n = n.nextSibling) s.push(n.y);"
+    "  sig.push(s.join(':')); }"
+    "sig.join(',')";
+
+EMB_TEST(bind_a_clean_root_kept_while_the_filter_is_made_anew_still_reports_its_changes)
+{
+    static char want[1 << 14], got[1 << 14];
+    static embi_bind_ctx counters;
+    gen_run_sized(gen_remake_src, 6, 200, 1, want, sizeof want, nullptr);
+    EMB_CHECK(SDL_strstr(want, "k0:em0:em1:em2:em3:em4:em5,") != nullptr && SDL_strstr(want, "k9:em0:") != nullptr &&
+              SDL_strstr(want, "undefined") == nullptr);
+    const int modes[] = {0, 3, 5};
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        gen_run_sized(gen_remake_src, 6, 200, modes[i], got, sizeof got, &counters);
+        EMB_CHECK(SDL_strcmp(want, got) == 0);
+        EMB_CHECK(counters.young_passes > 0u);
+        EMB_CHECK(counters.filter_remakes > 0u);
+    }
+}
+
+/* The contents of a template in a detached tree are part of that tree: a change in them is reported through the
+ * template's tree (the contents' own root is not clean), and the young node that goes in keeps its expando. */
+static const char gen_tcontents_src[] =
+    GEN_AGE_SRC "var keep = [];"
+    "function add(k, r) { k.firstChild.content.firstChild.appendChild(document.createElement('em')).y = 'em' + r; }"
+    "for (var r = 0; r < R; r++) {"
+    "  var d = document.createElement('div'); d.innerHTML = '<template><p></p></template>'; d.x = 'd' + r;"
+    "  d.firstChild.content.firstChild.y = 'p' + r; keep.push(d); d = null; age(); age();"
+    "  add(keep[r], r); age(); }"
+    "var sig = []; for (var k of keep) { var p = k.firstChild.content.firstChild; sig.push(k.x + ':' + p.y + ':' + p.firstChild.y); }"
+    "sig.join(',')";
+
+EMB_TEST(bind_minor_collections_see_changes_in_the_template_contents_of_a_clean_detached_tree)
+{
+    static const char *const need[] = {"d0:p0:em0,", "d%d:p%d:em%d"};
+    gen_check_modes(gen_tcontents_src, need, sizeof need / sizeof need[0]);
+}
+
+/* A copy of a clean tree (cloneNode, importNode) is a new tree, which the copy builds without reporting it; the source
+ * stays clean, and is reported again when it changes. A clean tree adopted into another document goes on being
+ * reported there. */
+static const char gen_copy_src[] =
+    GEN_AGE_SRC "var keep = [];"
+    "function copies(k, r) { var c = k.h.cloneNode(true); c.firstChild.y = 'c' + r;"
+    "  c.firstChild.appendChild(document.createElement('em')).y = 'ce' + r; k.c = c;"
+    "  var im = k.x.importNode(k.h, true); im.firstChild.y = 'm' + r; k.m = im;"
+    "  k.h.firstChild.appendChild(document.createElement('em')).y = 'he' + r; }"
+    "function adopts(k, r) { document.adoptNode(k.a); k.a.firstChild.appendChild(document.createElement('em')).y = 'ae' + r;"
+    "  k.x.adoptNode(k.h); k.h.firstChild.appendChild(k.x.createElement('u')).y = 'hu' + r; }"
+    "for (var r = 0; r < R; r++) {"
+    "  var x = document.implementation.createHTMLDocument('');"
+    "  var a = x.createElement('div'); a.innerHTML = '<b></b><template><s></s></template>'; a.x = 'a' + r; a.firstChild.y = 'ab' + r;"
+    "  a.lastChild.content.firstChild.y = 'as' + r;"
+    "  var h = document.createElement('div'); h.innerHTML = '<i></i>'; h.x = 'h' + r; h.firstChild.y = 'hi' + r;"
+    "  keep.push({a: a, h: h, x: x}); a = h = x = null; age(); age();"
+    "  copies(keep[r], r); age(); adopts(keep[r], r); age(); }"
+    "function kids(n) { var o = []; for (var c = n.firstChild; c; c = c.nextSibling) o.push(c.y); return o.join(' '); }"
+    "var sig = []; for (var k of keep) {"
+    "  sig.push([k.a.x, kids(k.a.firstChild), k.a.lastChild.content.firstChild.y, k.a.ownerDocument === document,"
+    "    k.h.x, kids(k.h.firstChild), k.h.ownerDocument === k.x, k.h.firstChild.y,"
+    "    k.c.x === undefined, k.c.firstChild.y, kids(k.c.firstChild), k.m.firstChild.y, k.m.ownerDocument === k.x].join(',')); }"
+    "sig.join('|')";
+
+EMB_TEST(bind_minor_collections_see_copies_and_adoptions_of_clean_trees)
+{
+    static const char *const need[] = {"|a%d,ae%d,as%d,true,h%d,he%d hu%d,true,hi%d,", ",hi%d,true,c%d,ce%d,m%d,true"};
+    gen_check_modes(gen_copy_src, need, sizeof need / sizeof need[0]);
+}
+
+/* The contents of a connected template are a tree of their own, which goes clean like a detached one: its root's
+ * document (the template owner) reads the context's filter, whether the owner was made after the context was attached
+ * (a template made by script) or before (a template of the parsed page). A change in the contents takes the root out of
+ * cset again, and the young node keeps its expando. */
+static void check_contents_go_clean(env *e)
+{
+    EMB_CHECK(gen_true(e, "var J = 500;" GEN_AGE_SRC "var t = document.querySelector('template');"
+                          "t.content.appendChild(document.createElement('p')).y = 'p'; true"));
+    embi_document *owner = e->doc->template_owner;
+    EMB_REQUIRE(owner != nullptr);
+    EMB_CHECK(owner->bind_ctx == e->c && owner->touch_filter == &e->c->touch_filter);
+    embi_node *contents = node_of(e, "t.content");
+    EMB_REQUIRE(contents != nullptr);
+    EMB_CHECK(age_until_clean(e, contents));
+    EMB_CHECK(gen_true(e, "t.content.firstChild.appendChild(document.createElement('em')).y = 'em'; true"));
+    EMB_CHECK(!cset_has(e->c, contents));
+    EMB_CHECK(gen_true(e, "age(); age(); var p = t.content.firstChild; p.y === 'p' && p.firstChild.y === 'em'"));
+}
+
+EMB_TEST(bind_template_contents_go_clean_whenever_their_owner_was_made)
+{
+    env e;
+    env_init(&e, false);
+    EMB_CHECK(e.doc->template_owner == nullptr);
+    EMB_CHECK(gen_true(&e, "document.body.appendChild(document.createElement('template')); true"));
+    check_contents_go_clean(&e);
+    env_done(&e);
+
+    /* the template, and so the owner, made before the context */
+    memset(&e, 0, sizeof e);
+    e.rt = embi_js_runtime_new();
+    e.doc = embi_document_new(true);
+    embi_element *html = nullptr, *body = nullptr, *tpl = nullptr;
+    (void)embi_dom_create_element(e.doc, EMBI_STR("html"), &html);
+    (void)embi_append_child(&e.doc->base, &html->base);
+    (void)embi_dom_create_element(e.doc, EMBI_STR("body"), &body);
+    (void)embi_append_child(&html->base, &body->base);
+    (void)embi_dom_create_element(e.doc, EMBI_STR("template"), &tpl);
+    (void)embi_append_child(&body->base, &tpl->base);
+    (void)embi_template_contents(tpl);
+    EMB_REQUIRE(e.doc->template_owner != nullptr && e.doc->template_owner->bind_ctx == nullptr);
+    e.c = embi_bind_new(e.rt, e.doc);
+    check_contents_go_clean(&e);
+    env_done(&e);
+}
+
+/* A context attached to another document lets the first one go: the first document (and its template owner) no longer
+ * point to it, and a tree of the first document stops being clean and cannot go clean again, since its changes are not
+ * reported. A clean tree of the new document adopted into the first one is reported before it moves (the adoption
+ * touches it), and keeps the young node it gets there. */
+EMB_TEST(bind_a_context_attached_to_another_document_lets_the_first_go)
+{
+    const int modes[] = {0, 3, 5};
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        env e;
+        env_init(&e, false);
+        gen_set_mode(&e, modes[i]);
+        EMB_CHECK(gen_true(&e, "var J = 500;" GEN_AGE_SRC "var first = document;"
+                               "document.body.appendChild(document.createElement('template')).content;"
+                               "var o = document.createElement('div'); o.innerHTML = '<b></b>'; o.firstChild.y = 'ob'; true"));
+        EMB_REQUIRE(e.doc->template_owner != nullptr);
+        embi_node *o = node_of(&e, "o");
+        EMB_REQUIRE(o != nullptr);
+        EMB_CHECK(age_until_clean(&e, o));
+        embi_document *two = embi_document_new(true);
+        embi_element *html = nullptr;
+        (void)embi_dom_create_element(two, EMBI_STR("html"), &html);
+        (void)embi_append_child(&two->base, &html->base);
+        embi_bind_attach_doc(e.c, two);
+        EMB_CHECK(e.doc->bind_ctx == nullptr && e.doc->touch_filter == nullptr);
+        EMB_CHECK(e.doc->template_owner->bind_ctx == nullptr && e.doc->template_owner->touch_filter == nullptr);
+        EMB_CHECK(two->bind_ctx == e.c && two->touch_filter == &e.c->touch_filter);
+        /* the clean tree of the first document is clean no more, and does not go clean again */
+        EMB_CHECK(!cset_has(e.c, o));
+        EMB_CHECK(gen_true(&e, "o.firstChild.appendChild(document.createElement('em')).y = 'oe'; age(); age(); age(); true"));
+        EMB_CHECK(!cset_has(e.c, o));
+        EMB_CHECK(gen_true(&e, "o.firstChild.y === 'ob' && o.firstChild.lastChild.y === 'oe'"));
+        EMB_CHECK(gen_true(&e, "var r = document.createElement('div'); r.innerHTML = '<b></b>'; r.firstChild.y = 'b';"
+                               "r.ownerDocument === document && document !== first"));
+        embi_node *r = node_of(&e, "r");
+        EMB_REQUIRE(r != nullptr);
+        EMB_CHECK(age_until_clean(&e, r));
+        EMB_CHECK(gen_true(&e, "first.adoptNode(r); r.ownerDocument === first"));
+        EMB_CHECK(!cset_has(e.c, r));
+        EMB_CHECK(gen_true(&e, "r.firstChild.appendChild(document.createElement('em')).y = 'em'; age(); age(); age(); true"));
+        EMB_CHECK(!cset_has(e.c, r));
+        EMB_CHECK(gen_true(&e, "r.firstChild.y === 'b' && r.firstChild.lastChild.y === 'em'"));
+        embi_js_gc_set_stress(e.rt, 0);
+        embi_bind_attach_doc(e.c, e.doc);
+        EMB_CHECK(two->bind_ctx == nullptr && two->touch_filter == nullptr && e.doc->bind_ctx == e.c);
+        embi_document_unobserve(two, e.c);
+        /* the context still lists wrappers of nodes of the second document: it is freed first */
+        env_done(&e);
+        embi_document_free(two);
+    }
+}
+
+/* The tree builder moves a node that an inline script wrapped while it was open (the adoption agency algorithm: the
+ * script removed itself from the paragraph, which leaves the paragraph a leaf, and the end tag of the formatting element
+ * around it moves it): the young wrapper must be listed again as the wrapper of a connected node, and keep its expando
+ * through the minor collections of the next scripts. */
+typedef struct parse_gen {
+    env *e;
+    bool in_template; /* the moves happen in the contents of a template (see parse_run_template) */
+    int calls;
+    bool threw;
+} parse_gen;
+
+static embi_html_script_result parse_gen_script(void *ctx, embi_element *script)
+{
+    (void)script;
+    parse_gen *g = ctx;
+    const int r = g->in_template ? g->calls / 2 : g->calls;
+    char src[512];
+    if (!g->in_template) {
+        (void)SDL_snprintf(src, sizeof src,
+                           "junk(J); document.getElementById('s%d').remove(); document.getElementById('p%d').y = 'p%d'; true",
+                           r, r, r);
+    } else if (g->calls % 2 == 0) {
+        /* the first script of a template: the contents get an old wrapper, and go clean */
+        (void)SDL_snprintf(src, sizeof src,
+                           "var c = document.getElementById('t%d').content; c.lastChild.remove(); c.firstChild.y = 'i%d';"
+                           "age(); age(); true",
+                           r, r);
+    } else {
+        (void)SDL_snprintf(src, sizeof src,
+                           "junk(J); var p = document.getElementById('t%d').content.lastChild.firstChild.firstChild;"
+                           "p.firstChild.remove(); p.y = 'p%d'; p = null; true",
+                           r, r);
+    }
+    if (!gen_true(g->e, src)) {
+        embi_js_exception_clear(g->e->rt);
+        g->threw = true;
+    }
+    g->calls++;
+    return EMBI_HTML_SCRIPT_CONTINUE;
+}
+
+static void parse_run_kind(bool in_template, int rounds, int junk, int mode, char *res, size_t cap,
+                           embi_bind_ctx *counters)
+{
+    env e;
+    memset(&e, 0, sizeof e);
+    e.rt = embi_js_runtime_new();
+    e.doc = embi_document_new(true);
+    e.c = embi_bind_new(e.rt, e.doc);
+    char head[256];
+    (void)SDL_snprintf(head, sizeof head, "var J = %d;" GEN_AGE_SRC "true", junk);
+    EMB_CHECK(gen_true(&e, head));
+    gen_set_mode(&e, mode);
+    parse_gen g = {.e = &e, .in_template = in_template};
+    embi_html_parser_config cfg = {.scripting = true, .on_script = parse_gen_script, .script_ctx = &g};
+    embi_html_parser *p = embi_html_parser_new(e.doc, &cfg);
+    static const char start[] = "<!DOCTYPE html><body>";
+    (void)embi_html_parser_write(p, start, sizeof start - 1);
+    for (int r = 0; r < rounds; r++) {
+        char part[160];
+        const int n = in_template ? SDL_snprintf(part, sizeof part,
+                                                 "<template id=t%d><i></i><script></script><div><b><p><script></script></b>"
+                                                 "</div></template>",
+                                                 r)
+                                  : SDL_snprintf(part, sizeof part,
+                                                 "<div><b><p id=p%d><script id=s%d></script></b></div>", r, r);
+        (void)embi_html_parser_write(p, part, (size_t)n);
+    }
+    embi_html_parser_end(p);
+    embi_html_parser_destroy(p);
+    EMB_CHECK(!g.threw && g.calls == (in_template ? 2 : 1) * rounds);
+    static const char tail[] =
+        "age(); var sig = []; for (var p = document.body.firstChild; p; p = p.nextSibling) {"
+        "  var c = p.content, d = c ? c.lastChild : p, q = d.firstChild.nextSibling;"
+        "  sig.push((c ? c.firstChild.y + ':' : '') + d.firstChild.localName + q.localName + ':' + q.y + q.firstChild.localName); }"
+        "sig.join(',')";
+    embi_js_value v = embi_js_eval(embi_bind_realm(e.c), tail, sizeof tail - 1, "tail.js", 0);
+    gen_finish(&e, v, res, cap, counters);
+    env_done(&e);
+}
+
+static void parse_run(const char *src, int rounds, int junk, int mode, char *res, size_t cap, embi_bind_ctx *counters)
+{
+    (void)src;
+    parse_run_kind(false, rounds, junk, mode, res, cap, counters);
+}
+
+/* The same in the contents of a template (a tree that is not connected, and that went clean before the second script
+ * wraps the paragraph): the paragraph's young wrapper is found by the walk of the contents, which the move reports. */
+static void parse_run_template(const char *src, int rounds, int junk, int mode, char *res, size_t cap,
+                               embi_bind_ctx *counters)
+{
+    (void)src;
+    parse_run_kind(true, rounds, junk, mode, res, cap, counters);
+}
+
+EMB_TEST(bind_a_wrapped_node_the_parser_moves_keeps_its_expando)
+{
+    static const char *const need[] = {"bp:p0b,", "bp:p%db"};
+    gen_check_modes_with(parse_run, "", need, sizeof need / sizeof need[0]);
+    static const char *const need_t[] = {"i0:bp:p0b,", "i%d:bp:p%db"};
+    gen_check_modes_with(parse_run_template, "", need_t, sizeof need_t / sizeof need_t[0]);
+}
+
+/* Adopting a template adopts its contents into the template owner of the new document: the same nodes (the wrappers
+ * script holds stay those of the contents, with their expandos), nested templates included. */
+EMB_TEST(bind_adopted_templates_keep_their_contents)
+{
+    env e;
+    env_init(&e, false);
+    EMB_CHECK(gen_true(&e, "var x = document.implementation.createHTMLDocument('');"
+                           "var d = x.createElement('div'); d.innerHTML = '<template><template><s></s></template></template>';"
+                           "var outer = d.firstChild, oc = outer.content, inner = oc.firstChild, ic = inner.content, s = ic.firstChild;"
+                           "s.y = 's'; oc.y = 'oc'; var xowner = oc.ownerDocument; document.adoptNode(d);"
+                           "var owner = document.createElement('template').content.ownerDocument;"
+                           "outer.content === oc && oc.y === 'oc' && oc.firstChild === inner && inner.content === ic &&"
+                           " ic.firstChild === s && s.y === 's' && d.ownerDocument === document && oc.ownerDocument === owner &&"
+                           " inner.ownerDocument === owner && ic.ownerDocument === owner && s.ownerDocument === owner &&"
+                           " owner !== document && xowner !== owner"));
+    EMB_CHECK(gen_true(&e, "var J = 3000;" GEN_AGE_SRC "d = null; age(); age(); s.y === 's' && outer.content.firstChild.content.firstChild === s"));
+    env_done(&e);
 }
 
 /* A wrapper that a collection found dead is not handed out again while it waits for the lazy sweep (minor collections
@@ -686,21 +1431,33 @@ EMB_TEST(bind_dead_unswept_wrapper_is_replaced)
     env_done(&e);
 }
 
-/* The grouping tables of the root pass grow with the detached wrappers. Minor collections keep them for the next one; a
- * major collection does not keep large ones. */
-EMB_TEST(bind_grouping_tables_are_released_by_a_major_collection)
+/* The tables of the root pass grow with the detached wrappers: the sets of the trees of old detached wrappers that
+ * minor collections read (ctx->wset) and of those found clean (ctx->cset), and the grouping of a major collection's
+ * wrappers by tree. Minor collections keep theirs for the next one; a major collection does not keep large ones. */
+EMB_TEST(bind_root_pass_tables_are_released_by_a_major_collection)
 {
     env e;
     env_init(&e, false);
     embi_js_gc_set_incremental(e.rt, 0, 1.0);
     EMB_CHECK(js_true(&e, "var keep = []; for (var i = 0; i < 3000; i++) keep.push(document.createElement('p'));"
                           "true"));
+    /* the second minor makes the wrappers old (aging keeps them young at the first); the third walks their trees,
+     * which hold no young wrapper: they are clean */
+    for (int i = 0; i < 3; i++) {
+        one_minor(&e);
+    }
+    EMB_CHECK(e.c->sclean.len >= 3000u && e.c->clen >= 3000u);
+    EMB_CHECK(e.c->wcap * sizeof *e.c->wset > 16u * 1024u);
+    EMB_CHECK(e.c->ccap * sizeof *e.c->cset > 16u * 1024u);
+    const uint32_t wcap = e.c->wcap;
     one_minor(&e);
-    EMB_CHECK(e.c->cap_groups > 1024u);
-    EMB_CHECK(e.c->group_scratch_bytes > 16u * 1024u);
+    EMB_CHECK(e.c->wcap == wcap && e.c->sclean.len >= 3000u);
     embi_js_gc(e.rt);
+    EMB_CHECK(e.c->wcap * sizeof *e.c->wset <= 16u * 1024u);
+    EMB_CHECK(e.c->ccap * sizeof *e.c->cset <= 16u * 1024u);
     EMB_CHECK(e.c->cap_groups <= 1024u);
     EMB_CHECK(e.c->group_scratch_bytes <= 16u * 1024u);
+    EMB_CHECK(e.c->sdet.len >= 3000u && e.c->sclean.len == 0u);
     EMB_CHECK(js_true(&e, "keep.length === 3000 && keep[2999].localName === 'p'"));
     env_done(&e);
 }
