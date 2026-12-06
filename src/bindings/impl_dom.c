@@ -398,7 +398,7 @@ static embi_dom_err nodes_to_node(embi_document *doc, int n, const embi_bind_uni
     embi_node *frag = embi_new_fragment(doc);
     for (int i = 0; i < n; i++) {
         embi_node *item = a[i].kind == 1 ? a[i].u.node : &embi_new_text(doc, a[i].u.str)->base;
-        embi_dom_err e = embi_append_child(frag, item);
+        embi_dom_err e = embi_fragment_append_new(frag, item); /* frag is new and stays out of reach of script */
         if (e != EMBI_DOM_OK) {
             if (a[i].kind != 1) {
                 embi_destroy_detached(item);

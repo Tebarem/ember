@@ -189,7 +189,9 @@ typedef struct embi_doctype {
 typedef struct embi_observer {
     void *ctx;
     /* A single tree mutation. parent is the node whose children changed. The added and removed
-     * ranges are contiguous runs of siblings, or nullptr when empty. A replace produces two calls. */
+     * ranges are contiguous runs of siblings, or nullptr when empty. A replace produces two calls. A fragment that
+     * nothing refers to (no wrapper, not held, no template) gives its children away unreported when it is inserted:
+     * only the insertion is reported (embi_dom_unreported_fragment_moves counts those on this thread, for tests). */
     void (*children_changed)(void *ctx, embi_node *parent, embi_node *first_added,
                              embi_node *last_added, embi_node *first_removed,
                              embi_node *last_removed);
@@ -200,7 +202,9 @@ typedef struct embi_observer {
     void (*attribute_changed)(void *ctx, embi_element *el, uint8_t ns, embi_atom ns_uri,
                               embi_atom local_name, embi_dstr old_value, bool had_old);
     void (*character_data_changed)(void *ctx, embi_node *node);
-    /* Called for each root of an inserted run, after it is linked. */
+    /* Called for each root of an inserted run, after it is linked, when it is in a document (connected). An insertion
+     * into a tree that is not in one is not reported: what it inserted is reported, as part of a root, when the tree
+     * goes into a document. embi_dom_unreported_inserts counts the insertions left out on this thread (tests). */
     void (*node_inserted)(void *ctx, embi_node *node);
     /* Called for each detached root, after it is unlinked. */
     void (*node_removed)(void *ctx, embi_node *node);
@@ -208,6 +212,9 @@ typedef struct embi_observer {
      * of NodeIterator). Optional. */
     void (*pre_remove)(void *ctx, embi_node *node);
 } embi_observer;
+
+uint64_t embi_dom_unreported_inserts(void);
+uint64_t embi_dom_unreported_fragment_moves(void);
 
 /* The content type of a document (Document.contentType). */
 typedef enum embi_ctype {
@@ -373,6 +380,12 @@ embi_dom_err embi_dom_create_doctype(embi_document *doc, embi_str name, embi_str
 /* Pre-insert: validity checks, then insert node before child (nullptr appends). */
 embi_dom_err embi_pre_insert(embi_node *parent, embi_node *node, embi_node *child);
 embi_dom_err embi_append_child(embi_node *parent, embi_node *node);
+/* embi_append_child for frag, a fragment the caller has just made that nothing else refers to (no script holds it, so
+ * no observer watches it): a node of frag's document that has no parent and may be a fragment's child is linked with
+ * no notification and no record, since no one could see them (the touch hook still runs: its tree changes). Any other
+ * node goes through embi_append_child. embi_dom_quiet_appends counts the quiet ones on this thread (tests). */
+embi_dom_err embi_fragment_append_new(embi_node *frag, embi_node *node);
+uint64_t embi_dom_quiet_appends(void);
 embi_dom_err embi_replace_child(embi_node *parent, embi_node *node, embi_node *child);
 embi_dom_err embi_remove_child(embi_node *parent, embi_node *child);
 /* Detaches node from its parent. No-op when it has none. */
@@ -470,6 +483,11 @@ uint8_t embi_dom_ns_from_uri(embi_str uri);
 /* Element attribute access. Names are UTF-8. Qualified-name lookups compare prefix:local.
  * setAttribute and getAttribute lowercase the name for HTML elements in HTML documents. */
 embi_dom_err embi_el_set_attribute(embi_element *el, embi_str qname, embi_dstr value);
+/* embi_el_set_attribute for the names the bindings write (style, class, reflected attributes): a name made of an ASCII
+ * lowercase letter, then lowercase letters, digits and '-', needs no validation, folding or prefix split, so only its
+ * atom is looked up; any other name takes embi_el_set_attribute. The result is the same. */
+void embi_el_set_attribute_plain(embi_element *el, embi_str name, embi_dstr value);
+uint64_t embi_dom_plain_attr_sets(void); /* the sets that took the short way, on this thread (tests) */
 embi_dom_err embi_el_set_attribute_ns(embi_element *el, bool has_ns, embi_str ns_uri,
                                       embi_str qname, embi_dstr value);
 /* Parser fast path: an attribute with a UTF-8 value, for embi_new_element_attrs. */

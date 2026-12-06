@@ -460,6 +460,35 @@ embi_dom_err embi_el_set_attribute(embi_element *el, embi_str qname, embi_dstr v
     return EMBI_DOM_OK;
 }
 
+static thread_local uint64_t g_plain_sets;
+
+uint64_t embi_dom_plain_attr_sets(void)
+{
+    return g_plain_sets;
+}
+
+void embi_el_set_attribute_plain(embi_element *el, embi_str name, embi_dstr value)
+{
+    bool plain = name.len != 0 && name.ptr[0] >= 'a' && name.ptr[0] <= 'z';
+    for (uint32_t i = 1; plain && i < name.len; i++) {
+        const char ch = name.ptr[i];
+        plain = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-';
+    }
+    if (!plain) {
+        (void)embi_el_set_attribute(el, name, value);
+        return;
+    }
+    /* What embi_el_set_attribute does with such a name: it is valid, folds to itself and has no colon. */
+    g_plain_sets++;
+    embi_atom whole = embi_dom_atom_intern(name.ptr, name.len);
+    int idx = find_unprefixed(el, whole);
+    if (idx >= 0) {
+        set_at(el, idx, value);
+    } else {
+        add_at(el, EMBI_NS_NULL, 0, 0, whole, value);
+    }
+}
+
 embi_dom_err embi_el_set_attribute_ns(embi_element *el, bool has_ns, embi_str ns_uri,
                                       embi_str qname, embi_dstr value)
 {

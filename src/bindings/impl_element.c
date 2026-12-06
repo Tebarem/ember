@@ -463,25 +463,31 @@ static bool may_match(const sel_slot *z, const embi_sel_compound *cp, embi_eleme
  * its descendants is the kept root, or could match the subject compound of an item of the list. */
 static void drop_for_subtree(sel_cache *k, embi_node *top, uint32_t min_res)
 {
-    for (embi_node *n = top; n && k->nkept != 0; n = embi_next_in_tree(top, n)) {
+    /* The slots that can be dropped, listed once: the walk then looks at those only, and ends when none is left. */
+    sel_slot *live[SEL_SLOTS];
+    uint32_t nlive = 0;
+    for (uint32_t i = 0; i < SEL_SLOTS; i++) {
+        sel_slot *z = &k->slot[i];
+        if (z->root != nullptr && z->nres >= min_res) {
+            live[nlive++] = z;
+        }
+    }
+    for (embi_node *n = top; n && nlive != 0; n = embi_next_in_tree(top, n)) {
         if (n->type != EMBI_NODE_ELEMENT) {
             continue;
         }
-        for (uint32_t i = 0; i < SEL_SLOTS; i++) {
-            sel_slot *z = &k->slot[i];
-            if (z->root == nullptr || z->nres < min_res) {
-                continue;
-            }
-            if (z->root == n) {
-                slot_drop(k, z);
-                continue;
-            }
-            for (uint32_t j = 0; j < z->list->n; j++) {
+        for (uint32_t i = 0; i < nlive;) {
+            sel_slot *z = live[i];
+            bool drop = z->root == n;
+            for (uint32_t j = 0; !drop && j < z->list->n; j++) {
                 const embi_sel_complex *x = &z->list->items[j];
-                if (may_match(z, &x->comp[x->nc - 1u], (embi_element *)n)) {
-                    slot_drop(k, z);
-                    break;
-                }
+                drop = may_match(z, &x->comp[x->nc - 1u], (embi_element *)n);
+            }
+            if (drop) {
+                slot_drop(k, z);
+                live[i] = live[--nlive];
+            } else {
+                i++;
             }
         }
     }

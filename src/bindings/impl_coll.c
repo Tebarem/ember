@@ -484,7 +484,7 @@ static void tl_write(embi_bind_ctx *c, embi_bind_obj *self, const tokens *t)
     if (sb.len) {
         d = embi_bind_tmp_utf8(c, (embi_str){sb.data, sb.len});
     }
-    (void)embi_el_set_attribute(el, name, d);
+    embi_el_set_attribute_plain(el, name, d);
     embi_sb_free(&sb);
 }
 
@@ -576,9 +576,55 @@ embi_dom_err embi_impl_DOMTokenList_remove(embi_bind_ctx *c, embi_bind_obj *self
     return EMBI_DOM_OK;
 }
 
+/* Whether the attribute value holds the token, read in place: 1 or 0, or -1 when this cannot tell and the token list
+ * must be parsed (a token that is empty, holds whitespace or is wide, or a wide value). Narrow strings are Latin-1, one
+ * unit per byte, so their tokens compare byte for byte; the whitespace is ASCII. */
+static int tl_holds(const embi_attr *a, embi_dstr tok)
+{
+    if (tok.wide || tok.len == 0) {
+        return -1;
+    }
+    const char *t = tok.ptr;
+    for (uint32_t i = 0; i < tok.len; i++) {
+        if (is_ascii_ws(t[i])) {
+            return -1;
+        }
+    }
+    if (a == nullptr || a->value.len == 0) {
+        return 0;
+    }
+    if (a->value.wide) {
+        return -1;
+    }
+    const char *v = a->value.ptr;
+    for (uint32_t i = 0; i < a->value.len;) {
+        while (i < a->value.len && is_ascii_ws(v[i])) {
+            i++;
+        }
+        uint32_t s = i;
+        while (i < a->value.len && !is_ascii_ws(v[i])) {
+            i++;
+        }
+        if (i - s == tok.len && SDL_memcmp(v + s, t, tok.len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static embi_dom_err tl_toggle(embi_bind_ctx *c, embi_bind_obj *self, embi_dstr tokd, bool has_force,
                               bool force, bool *out)
 {
+    embi_element *el = tl_element(self);
+    if (has_force && el != nullptr) {
+        /* toggle(token, force) with the token already as forced changes nothing: no parse, no write */
+        int held = tl_holds(embi_el_get_attribute(el, tl_attr(self)), tokd);
+        if (held >= 0 && (held == 1) == force) {
+            c->toggle_quick++;
+            *out = force;
+            return EMBI_DOM_OK;
+        }
+    }
     embi_str tok = embi_bind_utf8(c, tokd);
     embi_dom_err e = tl_check(c, tok);
     if (e != EMBI_DOM_OK) {

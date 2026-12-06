@@ -83,11 +83,15 @@ EMB_TEST(hooks_report_insert_and_remove)
     EMB_CHECK(embi_append_child(frag, &b->base) == EMBI_DOM_OK);
     EMB_CHECK(embi_append_child(frag, &c->base) == EMBI_DOM_OK);
     int before_children = h.children;
+    uint64_t moves = embi_dom_unreported_fragment_moves();
     EMB_CHECK(embi_append_child(&body->base, frag) == EMBI_DOM_OK);
-    /* One record for the fragment's children, plus one for the fragment being emptied. */
-    EMB_CHECK_EQ_INT(h.children - before_children, 2);
-    /* a (1), then b and c into the fragment (2), then the fragment children into body (2). */
-    EMB_CHECK_EQ_INT(h.inserted, 5);
+    /* One record for the fragment's children. The fragment being emptied is not reported: nothing refers to it (no
+     * wrapper, not held, not a template's contents). */
+    EMB_CHECK_EQ_INT(h.children - before_children, 1);
+    EMB_CHECK_EQ_INT((int)(embi_dom_unreported_fragment_moves() - moves), 1);
+    /* a (1), then the fragment children into body (2); b and c going into the fragment, which is not in the document,
+     * are not reported. */
+    EMB_CHECK_EQ_INT(h.inserted, 3);
 
     int before_removed = h.removed;
     EMB_CHECK(embi_remove_child(&body->base, &a->base) == EMBI_DOM_OK);

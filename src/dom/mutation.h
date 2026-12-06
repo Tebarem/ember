@@ -89,6 +89,8 @@ embi_mut *embi_mut_get(embi_document *doc);
 embi_mut *embi_mut_peek(const embi_document *doc);
 /* True when some MutationObserver observes the document (the DOM skips all record work otherwise). */
 bool embi_mut_watched(const embi_node *node);
+/* How many changes on this thread skipped the registrations because no node at or above them is held (tests). */
+uint64_t embi_mut_unheld_skips(void);
 /* The signal: called once when the first record of a batch is queued. The binding enqueues the microtask that calls
  * embi_mut_take_active. The signal runs inside a DOM change, so it must only queue work. */
 void embi_mut_set_signal(embi_document *doc, void (*fn)(void *user), void *user);

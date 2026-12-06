@@ -1192,10 +1192,14 @@ embi_dom_err embi_impl_create_event(embi_bind_ctx *c, embi_dstr name, embi_js_va
 /* ------------------------------------------------------------------ listeners */
 
 /* The listener list of a record, created on demand. */
+enum { LISTENER_INLINE = 4 };
+
 static embi_js_value listeners_of(embi_bind_ctx *c, embi_bind_obj *bo, bool create)
 {
     if (embi_js_is_empty(bo->listeners) && create) {
-        embi_bind_set_listeners(bo, embi_bind_array_new(c, 0));
+        /* Room for one registration (4 values) in the array's own cell: most targets get one listener, which then
+         * costs no element block (nor its free when the target dies). */
+        embi_bind_set_listeners(bo, embi_js_from_object(embi_js_array_create_default_cap(c->rt, 0, LISTENER_INLINE)));
     }
     return bo->listeners;
 }

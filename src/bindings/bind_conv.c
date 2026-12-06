@@ -1072,7 +1072,7 @@ void embi_bind_reflect_set_double(embi_element *el, embi_str name, double v)
 void embi_bind_reflect_set_str(embi_bind_ctx *c, embi_element *el, embi_str name, embi_dstr v)
 {
     (void)c;
-    (void)embi_el_set_attribute(el, name, v);
+    embi_el_set_attribute_plain(el, name, v);
 }
 
 /* The natives of reflected attributes. Each is the getter or setter of a row whose attr is the
