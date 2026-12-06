@@ -13,6 +13,7 @@
 #include "style/inval.h"
 #include "style/style.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct fx {
@@ -1021,6 +1022,32 @@ EMB_TEST(non_inherited_registered_properties_give_what_a_full_restyle_gives)
     embi_incr_set_verify(0);
 }
 
+/* More non-inherited registered properties than an element declares or inherits: each is reset to its initial value on
+ * every element, so the map being built holds all of them. */
+EMB_TEST(many_non_inherited_registered_properties_fit_the_map_being_built)
+{
+    enum { nregs = 250 };
+    const size_t cap = nregs * 80 + 64;
+    char *css = malloc(cap);
+    EMB_REQUIRE(css != nullptr);
+    size_t k = 0;
+    for (int i = 0; i < nregs; i++) {
+        k += (size_t)SDL_snprintf(css + k, cap - k, "@property --r%d{syntax:'<length>';inherits:false;initial-value:%dpx}", i, i);
+    }
+    (void)SDL_snprintf(css + k, cap - k, ".top{--r7:70px}");
+    fx f = make(k_rpage, css);
+    embi_style_resolve_document(f.eng, f.doc);
+    char v[64];
+    ctext(&f, "a", "--r249", v, sizeof v);
+    EMB_CHECK(strcmp(v, "249px") == 0);
+    ctext(&f, "top", "--r7", v, sizeof v);
+    EMB_CHECK(strcmp(v, "70px") == 0);
+    ctext(&f, "a", "--r7", v, sizeof v);
+    EMB_CHECK(strcmp(v, "7px") == 0); /* the initial value: it does not inherit */
+    destroy(&f);
+    free(css);
+}
+
 /* A class change that makes an element read the changed name, and one that makes another stop reading it, in the same
  * frame as the change of the name. */
 EMB_TEST(reader_that_comes_or_goes_with_a_class_change_in_the_same_frame)
@@ -1241,7 +1268,9 @@ EMB_TEST(animation_layer_gets_styles_with_their_custom_properties)
 {
     fx f = make("<html><body><div id=top><div id=mid><p id=tr class=tr>t</p><p id=busy>b</p><p id=plain>p</p></div></div>"
                 "</body></html>",
-                "#top{--w:3px} .tr{transition:color 1s}");
+                /* (an animation: an element that declares transitions alone and has no animation state follows a change
+                 * of custom properties it does not read without asking the layer, see below) */
+                "#top{--w:3px} .tr{transition:color 1s;animation:k 1s} @keyframes k{from{color:red}}");
     memset(&g_probe, 0, sizeof g_probe);
     embi_style_anim_hooks h = {.user = nullptr, .apply = probe_apply, .idle = probe_idle};
     embi_style_set_anim_hooks(f.eng, &h);
@@ -1932,6 +1961,435 @@ EMB_TEST(the_grave_takes_the_pseudo_element_styles_of_rows_taken_out_once)
     destroy(&f);
     embi_sb_free(&css);
     SDL_free(page);
+}
+
+/* ------------------------------------------------------------------ the shortcuts of a custom property drag */
+
+/* A splitter drag: the element whose style attribute sets --left and --right (custom properties and nothing else) takes its
+ * old values with the new map (no cascade of its values: last_own_custom), the elements whose values read --left are
+ * restyled, and the others keep their styles; every step equals a full restyle, and the styles are the very objects a full
+ * restyle interns (the same values, map and vrefs). */
+static const char *k_dpage =
+    "<html><body><main id=w class=ws style='--left:260px;--right:300px'>"
+    "<div id=row class=row><section id=dh class=dock><p id=p1>a</p><input id=r1 type=range style='--pct:10%'>"
+    "<input id=r2 type=range style='--pct:20%'></section><div id=sp>s</div><i id=gc class=gi>g</i>"
+    "<section id=ds class=dock><span id=tr class=tr>t</span></section></div>"
+    "<div id=via class=via><b id=vb>v</b></div><div id=sh class=sh>h</div><div id=ps class=ps>p</div>"
+    "<div id=calc class=calc>c</div><div id=own class=own><b id=ob class=uses>o</b></div>"
+    "<div id=deep><div><div><span id=leaf>x</span></div></div></div></main></body></html>";
+static const char *k_dcss =
+    ".ws{display:grid;grid-template-columns:minmax(0,1fr) 4px var(--right,320px)}"
+    ".row{display:grid;grid-template-columns:var(--left,260px) 4px minmax(0,1fr)}"
+    ".gi{display:grid;grid-template-columns:inherit} .tr{transition:color 1s}"
+    ".via{--half:calc(var(--left) / 2)} .via b{width:var(--half)} .sh{margin:0 var(--left)}"
+    ".ps::before{content:'';width:var(--left)} .dock::after{content:'d'} .calc{padding-left:calc(var(--left) + 1px)}"
+    ".own{--left:5px} .uses{width:var(--left)} input{width:var(--pct)} .reads{padding-left:var(--left)}";
+
+static const char *const k_dnames[] = {"--left", "--half", "--pct", "--right"};
+static const embi_prop_id k_dprops[] = {EMBI_PROP_width, EMBI_PROP_margin_left, EMBI_PROP_padding_left,
+                                        EMBI_PROP_grid_template_columns};
+
+static void dstep(fx *f, const char *style)
+{
+    set_attr(f, by_id(f, "w"), "style", style);
+    embi_style_resolve_document(f->eng, f->doc);
+}
+
+/* The styles of the element ids, then a full restyle: each element has the same style object again. */
+static bool same_objects_as_full(fx *f, const char *const *ids, uint32_t n)
+{
+    const void *was[16];
+    for (uint32_t i = 0; i < n; i++) {
+        was[i] = by_id(f, ids[i])->style;
+    }
+    embi_style_mark_dirty(f->eng, f->doc);
+    embi_style_resolve_document(f->eng, f->doc);
+    bool same = true;
+    for (uint32_t i = 0; i < n; i++) {
+        same = same && by_id(f, ids[i])->style == was[i];
+    }
+    return same;
+}
+
+EMB_TEST(own_custom_change_takes_the_old_values_with_the_new_map)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    fx f = make(k_dpage, k_dcss);
+    embi_style_track(f.eng, f.doc, true);
+    (void)drag_resolve(&f);
+    static const char *const kept[] = {"dh", "sp", "ds", "tr", "p1", "ob", "leaf", "own", "deep"};
+    char v[96], want[96];
+    for (int i = 1; i <= 6; i++) {
+        const void *before[9];
+        for (uint32_t k = 0; k < 9; k++) {
+            before[k] = by_id(&f, kept[k])->style;
+        }
+        char st[64];
+        SDL_snprintf(st, sizeof st, "--left:%dpx;--right:300px", 260 + 2 * i);
+        set_attr(&f, by_id(&f, "w"), "style", st);
+        (void)drag_resolve(&f);
+        embi_style_restyle_stats rs = rstats(&f);
+        EMB_CHECK_EQ_INT(rs.last_own_custom, 1);
+        EMB_CHECK(rs.last_custom_widened >= 1u); /* the row: its grid columns changed, its children follow */
+        /* restyled: #w (map), #row, #gc (inherit), #vb (via --half), #via (its map), #sh, #ps (its ::before), #calc, the
+         * inputs (their maps) */
+        EMB_CHECK(rs.last_restyled <= 11u);
+        for (uint32_t k = 0; k < 9; k++) {
+            EMB_CHECK(by_id(&f, kept[k])->style == before[k]); /* their values and maps stay (they follow) */
+        }
+        vtext(&f, "row", EMBI_PROP_grid_template_columns, v, sizeof v);
+        SDL_snprintf(want, sizeof want, "%dpx 4px minmax(0px, 1fr)", 260 + 2 * i);
+        EMB_CHECK_EQ_STR(v, want);
+        vtext(&f, "gc", EMBI_PROP_grid_template_columns, v, sizeof v);
+        EMB_CHECK_EQ_STR(v, want);
+        vtext(&f, "vb", EMBI_PROP_width, v, sizeof v);
+        SDL_snprintf(want, sizeof want, "%dpx", 130 + i);
+        EMB_CHECK_EQ_STR(v, want);
+        vtext(&f, "sh", EMBI_PROP_margin_left, v, sizeof v);
+        SDL_snprintf(want, sizeof want, "%dpx", 260 + 2 * i);
+        EMB_CHECK_EQ_STR(v, want);
+        ctext(&f, "leaf", "--left", v, sizeof v); /* getComputedStyle(leaf).getPropertyValue('--left') */
+        EMB_CHECK_EQ_STR(v, want);
+        ctext(&f, "r2", "--left", v, sizeof v);
+        EMB_CHECK_EQ_STR(v, want);
+        ctext(&f, "r2", "--pct", v, sizeof v);
+        EMB_CHECK_EQ_STR(v, "20%");
+        vtext(&f, "calc", EMBI_PROP_padding_left, v, sizeof v);
+        SDL_snprintf(want, sizeof want, "%dpx", 261 + 2 * i);
+        EMB_CHECK_EQ_STR(v, want);
+        vtext(&f, "ob", EMBI_PROP_width, v, sizeof v); /* its parent's own value */
+        EMB_CHECK_EQ_STR(v, "5px");
+        const embi_style *pb = embi_style_generated(f.eng, by_id(&f, "ps"), EMBI_PE_BEFORE);
+        EMB_REQUIRE(pb != nullptr);
+        embi_sb sb = {0};
+        EMB_CHECK(embi_style_value_text(pb, EMBI_PROP_width, &sb));
+        SDL_snprintf(want, sizeof want, "%dpx", 260 + 2 * i);
+        EMB_CHECK(sb.len == strlen(want) && memcmp(sb.data, want, sb.len) == 0);
+        embi_sb_free(&sb);
+    }
+    static const char *const ids[] = {"w", "row", "r1", "r2", "via", "vb", "leaf", "ps"};
+    EMB_CHECK(same_objects_as_full(&f, ids, 8));
+    EMB_CHECK(equals_full(&f, k_dnames, 4, k_dprops, 4));
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    embi_incr_set_verify(0);
+}
+
+/* Where the own-custom restyle must not be taken: a declaration other than a custom property's in the old or the new style
+ * attribute, a value of the element that reads a changed name, a selector that reads the style attribute, another change of
+ * the element in the same frame, and a registered property that does not inherit. Each step equals a full restyle. */
+EMB_TEST(own_custom_change_is_not_taken_where_the_values_could_change)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    fx f = make(k_dpage, k_dcss);
+    embi_style_resolve_document(f.eng, f.doc);
+    char v[96];
+    dstep(&f, "--left:270px;--right:300px");
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 1);
+    dstep(&f, "--left:271px;--right:300px;padding-left:3px"); /* a declaration of another property comes */
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 0);
+    vtext(&f, "w", EMBI_PROP_padding_left, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "3px");
+    dstep(&f, "--left:272px;--right:300px"); /* and goes */
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 0);
+    vtext(&f, "w", EMBI_PROP_padding_left, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "0px");
+    dstep(&f, "--left:273px;--right:300px");
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 1);
+    /* the element's own value reads --left (a class change in the same frame, then a change of --left alone) */
+    set_attr(&f, by_id(&f, "w"), "class", "ws reads");
+    dstep(&f, "--left:274px;--right:300px");
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 0);
+    vtext(&f, "w", EMBI_PROP_padding_left, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "274px");
+    dstep(&f, "--left:275px;--right:300px");
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 0);
+    vtext(&f, "w", EMBI_PROP_padding_left, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "275px");
+    /* a value of its own reads --right, which does not change: the restyle is taken; then --right changes */
+    set_attr(&f, by_id(&f, "w"), "class", "ws");
+    dstep(&f, "--left:276px;--right:300px");
+    dstep(&f, "--left:277px;--right:300px");
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 1);
+    dstep(&f, "--left:277px;--right:310px");
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 0);
+    vtext(&f, "w", EMBI_PROP_grid_template_columns, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "minmax(0px, 1fr) 4px 310px");
+    /* a custom property name comes and one goes */
+    dstep(&f, "--left:278px;--right:310px;--extra:1");
+    EMB_CHECK(equals_full(&f, k_dnames, 4, k_dprops, 4));
+    dstep(&f, "--left:279px");
+    vtext(&f, "w", EMBI_PROP_grid_template_columns, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "minmax(0px, 1fr) 4px 320px");
+    EMB_CHECK(equals_full(&f, k_dnames, 4, k_dprops, 4));
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+
+    /* a selector that reads the style attribute */
+    f = make(k_dpage, "main[style*='--left:9']{padding-left:7px} .row{grid-template-columns:var(--left) 1fr}");
+    embi_style_resolve_document(f.eng, f.doc);
+    dstep(&f, "--left:9px");
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 0);
+    vtext(&f, "w", EMBI_PROP_padding_left, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "7px");
+    dstep(&f, "--left:10px");
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 0);
+    vtext(&f, "w", EMBI_PROP_padding_left, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "0px");
+    destroy(&f);
+
+    /* a registered property that does not inherit: the descendants see its initial value */
+    f = make(k_dpage, "@property --left{syntax:'<length>';inherits:false;initial-value:1px}"
+                      ".row{display:grid;grid-template-columns:var(--left) 1fr} .uses{width:var(--left)}");
+    embi_style_resolve_document(f.eng, f.doc);
+    dstep(&f, "--left:30px");
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 0);
+    vtext(&f, "row", EMBI_PROP_grid_template_columns, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "1px 1fr");
+    ctext(&f, "w", "--left", v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "30px");
+    EMB_CHECK(equals_full(&f, k_dnames, 4, k_dprops, 4));
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    embi_incr_set_verify(0);
+}
+
+/* The children of an element whose non-inherited values changed with a custom property (the grid columns of the row)
+ * follow the change of the custom property alone, but those that take a value of it with inherit, and every child when
+ * the display changes (the children's display depends on it). */
+EMB_TEST(children_of_a_restyled_reader_follow_but_those_that_inherit_its_values)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    fx f = make("<html><body><div id=top style='--c:10px;--d:grid'><div id=row class=row><span id=a>a</span>"
+                "<i id=b class=gi>b</i><p id=c>c</p></div></div></body></html>",
+                ".row{display:var(--d);grid-template-columns:var(--c) 1fr} .gi{grid-template-columns:inherit}");
+    embi_style_resolve_document(f.eng, f.doc);
+    char v[64];
+    const void *sa = by_id(&f, "a")->style, *sc = by_id(&f, "c")->style;
+    set_attr(&f, by_id(&f, "top"), "style", "--c:12px;--d:grid");
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK(rstats(&f).last_custom_widened >= 1u);
+    EMB_CHECK(by_id(&f, "a")->style == sa);
+    EMB_CHECK(by_id(&f, "c")->style == sc);
+    vtext(&f, "b", EMBI_PROP_grid_template_columns, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "12px 1fr");
+    vtext(&f, "a", EMBI_PROP_display, v, sizeof v); /* a grid item: blockified */
+    EMB_CHECK_EQ_STR(v, "block");
+    set_attr(&f, by_id(&f, "top"), "style", "--c:13px;--d:block"); /* the display changes: the children are restyled */
+    embi_style_resolve_document(f.eng, f.doc);
+    vtext(&f, "a", EMBI_PROP_display, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "inline");
+    static const char *const names[] = {"--c", "--d"};
+    static const embi_prop_id props[] = {EMBI_PROP_display, EMBI_PROP_grid_template_columns};
+    EMB_CHECK(equals_full(&f, names, 2, props, 2));
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    embi_incr_set_verify(0);
+}
+
+/* An element with generated pseudo-elements whose values read no changed name follows a change of custom properties
+ * alone (no restyle); one whose pseudo-element reads the changed name is restyled, and its pseudo-element too. */
+EMB_TEST(elements_with_pseudo_elements_that_read_nothing_follow_a_custom_change)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    fx f = make("<html><body><div id=top style='--w:4px'><p id=a class=g>a</p><p id=b class=r>b</p>"
+                "<div id=sc class=sc>s</div></div></body></html>",
+                ".g::after{content:'x';color:red} .r::before{content:'';width:var(--w)} .sc{overflow:auto;height:10px}");
+    embi_style_resolve_document(f.eng, f.doc);
+    const void *sa = by_id(&f, "a")->style, *ssc = by_id(&f, "sc")->style, *sb = by_id(&f, "b")->style;
+    const embi_style *pa = embi_style_generated(f.eng, by_id(&f, "a"), EMBI_PE_AFTER);
+    set_attr(&f, by_id(&f, "top"), "style", "--w:6px");
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK(by_id(&f, "a")->style == sa);
+    EMB_CHECK(by_id(&f, "sc")->style == ssc); /* a scroll container: its scrollbar parts pass the map on */
+    EMB_CHECK(by_id(&f, "b")->style == sb);   /* its own values read nothing, its ::before does: computed again */
+    EMB_CHECK(embi_style_generated(f.eng, by_id(&f, "a"), EMBI_PE_AFTER) == pa);
+    const embi_style *pb = embi_style_generated(f.eng, by_id(&f, "b"), EMBI_PE_BEFORE);
+    EMB_REQUIRE(pb != nullptr);
+    embi_sb s = {0};
+    EMB_CHECK(embi_style_value_text(pb, EMBI_PROP_width, &s));
+    EMB_CHECK(s.len == 3 && memcmp(s.data, "6px", 3) == 0);
+    embi_sb_free(&s);
+    char v[32];
+    ctext(&f, "a", "--w", v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "6px");
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    embi_incr_set_verify(0);
+}
+
+/* An element that declares transitions (and no animation) and has no animation state follows a change of custom properties
+ * it does not read: the animation layer is not asked. One that declares an animation, or has animation state, is restyled
+ * and the layer gets its new base style. */
+EMB_TEST(idle_transition_elements_follow_a_custom_change_and_animated_ones_do_not)
+{
+    fx f = make("<html><body><div id=top style='--w:3px'><p id=tr class=tr>t</p><p id=an class=an>a</p>"
+                "<p id=busy class=tr>b</p></div></body></html>",
+                ".tr{transition:color 1s} .an{animation:k 1s} @keyframes k{from{color:red}}");
+    memset(&g_probe, 0, sizeof g_probe);
+    embi_style_anim_hooks h = {.user = nullptr, .apply = probe_apply, .idle = probe_idle};
+    embi_style_set_anim_hooks(f.eng, &h);
+    embi_style_resolve_document(f.eng, f.doc);
+    const void *str = by_id(&f, "tr")->style, *sbusy = by_id(&f, "busy")->style;
+    g_probe.watch = by_id(&f, "an");
+    g_probe.calls = g_probe.watch_calls = 0;
+    set_attr(&f, by_id(&f, "top"), "style", "--w:9px");
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK(by_id(&f, "tr")->style == str); /* followed: the layer is not asked */
+    EMB_CHECK(by_id(&f, "busy")->style == sbusy);
+    EMB_CHECK_EQ_INT(g_probe.watch_calls, 1); /* #an: an animation is declared */
+    EMB_CHECK(strcmp(g_probe.base, "9px") == 0);
+    EMB_CHECK_EQ_INT(g_probe.calls, 1);
+    /* #busy gets animation state (the layer restyles an element whose state comes): from now on it is restyled too */
+    g_probe.watch = nullptr;
+    g_probe.busy = by_id(&f, "busy");
+    set_attr(&f, by_id(&f, "busy"), "style", "color:red");
+    embi_style_resolve_document(f.eng, f.doc);
+    g_probe.calls = g_probe.watch_calls = 0;
+    set_attr(&f, by_id(&f, "top"), "style", "--w:10px");
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK(by_id(&f, "tr")->style == str);
+    EMB_CHECK_EQ_INT(g_probe.watch_calls, 1);
+    EMB_CHECK(strcmp(g_probe.base, "10px") == 0);
+    EMB_CHECK_EQ_INT(g_probe.calls, 2); /* #busy and #an */
+    char v[32];
+    ctext(&f, "tr", "--w", v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "10px");
+    embi_style_set_anim_hooks(f.eng, nullptr);
+    destroy(&f);
+    memset(&g_probe, 0, sizeof g_probe);
+}
+
+/* The marks below a change of custom properties come from the last pass's while nothing they depend on changed (a reader
+ * that comes or goes makes them again), and the readers see the new values either way. */
+EMB_TEST(custom_change_cover_is_kept_between_passes_until_a_reader_comes_or_goes)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    char *page = deep_page();
+    fx f = make(page, "#top{--w:5px} .r{width:var(--w)} b{padding-left:1px}");
+    embi_style_resolve_document(f.eng, f.doc);
+    char v[32], want[32];
+    set_attr(&f, by_id(&f, "top"), "style", "--w:6px");
+    embi_style_resolve_document(f.eng, f.doc);
+    for (int i = 0; i < 3; i++) {
+        SDL_snprintf(want, sizeof want, "%dpx", 7 + i);
+        char st[32];
+        SDL_snprintf(st, sizeof st, "--w:%s", want);
+        set_attr(&f, by_id(&f, "top"), "style", st);
+        embi_style_resolve_document(f.eng, f.doc);
+        embi_style_restyle_stats rs = rstats(&f);
+        EMB_CHECK_EQ_INT(rs.last_cover_hits, 1);
+        EMB_CHECK_EQ_INT(rs.last_cover_builds, 0);
+        vtext(&f, "r3", EMBI_PROP_width, v, sizeof v);
+        EMB_CHECK_EQ_STR(v, want);
+    }
+    /* a reader comes deep in the first section */
+    embi_element *ne = nullptr;
+    EMB_REQUIRE(embi_dom_create_element(f.doc, S("div"), &ne) == EMBI_DOM_OK);
+    set_attr(&f, ne, "class", "r");
+    set_attr(&f, ne, "id", "new");
+    EMB_REQUIRE(embi_append_child(&by_id(&f, "d0_9")->base, &ne->base) == EMBI_DOM_OK);
+    embi_style_resolve_document(f.eng, f.doc);
+    set_attr(&f, by_id(&f, "top"), "style", "--w:20px");
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(rstats(&f).last_cover_builds, 1);
+    vtext(&f, "new", EMBI_PROP_width, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "20px");
+    set_attr(&f, by_id(&f, "top"), "style", "--w:21px");
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(rstats(&f).last_cover_hits, 1);
+    vtext(&f, "new", EMBI_PROP_width, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "21px");
+    /* a reader goes */
+    embi_element *r2 = by_id(&f, "r2");
+    EMB_REQUIRE(embi_remove_child(r2->base.parent, &r2->base) == EMBI_DOM_OK);
+    embi_style_resolve_document(f.eng, f.doc);
+    set_attr(&f, by_id(&f, "top"), "style", "--w:22px");
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(rstats(&f).last_cover_builds, 1);
+    vtext(&f, "r3", EMBI_PROP_width, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "22px");
+    static const char *const names[] = {"--w"};
+    static const embi_prop_id props[] = {EMBI_PROP_width};
+    EMB_CHECK(equals_full(&f, names, 1, props, 1));
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    embi_destroy_detached(&r2->base);
+    destroy(&f);
+    SDL_free(page);
+    embi_incr_set_verify(0);
+}
+
+/* The marks of a style attribute change: one that declares custom properties alone before and after marks the element for
+ * the own-custom restyle only (EMBI_IVD_CUST), any other declaration marks it for a restyle. The own-custom restyle keeps
+ * the names its values read of its parent's map in its vrefs (a later change of one of them restyles it), and is not taken
+ * when the parent's style changed in the same frame (an inherited value may have changed). */
+EMB_TEST(own_custom_restyle_keeps_what_the_values_read_and_waits_for_the_parent)
+{
+    /* (no verifying pass: it restyles every element in full after each pass, so the styles the shortcut leaves for the next
+     * pass would not be the ones the next pass starts from) */
+    /* the parent's name: one whose bit (embi_style_vbit) is not that of --left, so that the vrefs tell them apart */
+    char pn[8] = "--p0", css[240];
+    const uint64_t lbit = embi_style_vbit(embi_atom_intern("--left", 6));
+    while (pn[3] < '9' && embi_style_vbit(embi_atom_intern(pn, 4)) == lbit) {
+        pn[3]++;
+    }
+    EMB_REQUIRE(embi_style_vbit(embi_atom_intern(pn, 4)) != lbit);
+    const char *const names[] = {pn, "--left"};
+    static const embi_prop_id props[] = {EMBI_PROP_padding_left, EMBI_PROP_color, EMBI_PROP_grid_template_columns};
+    SDL_snprintf(css, sizeof css,
+                 ".ws{padding-left:var(%s)} .row{display:grid;grid-template-columns:var(--left) 1fr}"
+                 ".red{color:rgb(255, 0, 0)} .p5{%s:5px} .p7{%s:7px}",
+                 pn, pn, pn);
+    fx f = make("<html><body><div id=top class=p5><main id=w class=ws style='--left:260px'>"
+                "<div id=row class=row>a</div></main></div></body></html>",
+                css);
+    embi_style_resolve_document(f.eng, f.doc);
+    char v[96];
+    /* the marks */
+    set_attr(&f, by_id(&f, "w"), "style", "--left:261px");
+    const embi_docstate *ds = embi_style_ds_find(f.eng, f.doc);
+    EMB_REQUIRE(ds != nullptr);
+    EMB_CHECK_EQ_INT(embi_inval_get(ds, by_id(&f, "w")) & (EMBI_IVD_CUST | EMBI_IVD_SELF), EMBI_IVD_CUST);
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 1);
+    set_attr(&f, by_id(&f, "w"), "style", "--left:262px;color:rgb(0, 0, 255)");
+    EMB_CHECK_EQ_INT(embi_inval_get(ds, by_id(&f, "w")) & (EMBI_IVD_CUST | EMBI_IVD_SELF), EMBI_IVD_SELF);
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 0);
+    set_attr(&f, by_id(&f, "w"), "style", "--left:263px");
+    embi_style_resolve_document(f.eng, f.doc);
+    set_attr(&f, by_id(&f, "w"), "style", "--left:264px");
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 1);
+    static const char *const ids[] = {"w", "row"};
+    EMB_CHECK(same_objects_as_full(&f, ids, 2)); /* (the vrefs too) */
+    /* the parent's name that a value of #w reads changes (a class of the parent sets it; the parent's other values stay):
+     * #w is restyled in full (its padding follows) */
+    set_attr(&f, by_id(&f, "w"), "style", "--left:265px");
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 1);
+    set_attr(&f, by_id(&f, "top"), "class", "p7");
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(rstats(&f).last_custom_only, 0); /* #w is not given its old values with the new map */
+    vtext(&f, "w", EMBI_PROP_padding_left, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "7px");
+    EMB_CHECK(equals_full(&f, names, 2, props, 3));
+    /* the parent's color and #w's --left change in one frame: #w takes the new color */
+    set_attr(&f, by_id(&f, "top"), "class", "p7 red");
+    set_attr(&f, by_id(&f, "w"), "style", "--left:266px");
+    embi_style_resolve_document(f.eng, f.doc);
+    EMB_CHECK_EQ_INT(rstats(&f).last_own_custom, 0);
+    vtext(&f, "w", EMBI_PROP_color, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "rgb(255, 0, 0)");
+    vtext(&f, "row", EMBI_PROP_grid_template_columns, v, sizeof v);
+    EMB_CHECK_EQ_STR(v, "266px 1fr");
+    EMB_CHECK(equals_full(&f, names, 2, props, 3));
+    destroy(&f);
 }
 
 EMB_TEST_MAIN()

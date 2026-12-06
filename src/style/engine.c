@@ -468,6 +468,12 @@ void embi_style_forget_document(embi_style_engine *e, embi_document *doc)
     embi_hashmap_free(&ds->pmatch);
     embi_hashmap_free(&ds->pmask);
     embi_hashmap_free(&ds->csens);
+    embi_style_ownc_free(ds);
+    for (uint32_t i = 0; i < 2; i++) {
+        if (ds->cover_memo[i].nodes != nullptr) {
+            embi_free(ds->cover_memo[i].nodes, sizeof(embi_node *) * ds->cover_memo[i].cap);
+        }
+    }
     embi_inval_ds_free(e, ds);
     embi_free(ds, sizeof *ds);
 }

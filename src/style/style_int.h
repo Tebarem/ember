@@ -141,8 +141,21 @@ typedef struct embi_cust_entry {
 /* Computed custom properties, sorted by name. Allocated in the engine arena. */
 typedef struct embi_custom_map {
     uint32_t n;
+    uint64_t sum; /* the sum of the entries' parts (embi_style_cust_part): the key of its interning */
     embi_cust_entry e[];
 } embi_custom_map;
+
+/* One entry's part of the key of a map (the parts are summed: a map that differs from another in a few entries has the
+ * other's sum with their parts taken out and the new ones put in). The tokens of an interned map are canonical, so equal
+ * entries are equal fields. */
+static inline uint64_t embi_style_cust_part(const embi_cust_entry *c)
+{
+    uint64_t x = ((uint64_t)c->name * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)c->val.n << 40) ^ (uint64_t)(uintptr_t)c->val.p;
+    x ^= x >> 31;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 29;
+    return x;
+}
 
 typedef struct embi_style_group embi_style_group;
 struct embi_style_group {
@@ -250,6 +263,8 @@ typedef struct embi_sctx {
     uint32_t sflags;                /* EMBI_STYLEF_* of the style being built */
     bool inh_reset;                 /* the cascade took a non-inherited property from the parent (EMBI_STYLEF_INHERIT_RESET) */
     uint64_t vrefs;                 /* the custom properties var() looked up for it (embi_style_vbit) */
+    uint64_t vval;                  /* ... by the values of its properties (not those of its custom properties) */
+    bool attr_custom;               /* its style attribute declares custom properties, and nothing else */
     uint64_t pread;                 /* the groups of the parent whose values the cascade read (embi_style_parent_value) */
     double root_px;                 /* computed font size of the root element */
     bool is_root;
@@ -373,6 +388,26 @@ typedef struct embi_docstate {
      * (EMBI_NF_CUSTOM_SENS). The partial restyle of a change of custom properties alone looks at these elements and their
      * ancestors only. */
     embi_hashmap csens;
+    /* Moves on whenever an entry of csens whose bloom meets cover_masks comes, goes or changes (the cover memo below). */
+    uint64_t csens_epoch;
+    uint64_t cover_masks; /* the masks of the cover memos that are set */
+    /* The elements the partial walk marked last below an element whose children see a change of the custom properties in a
+     * bloom (mask) alone (inval_walk.c, cover_build): they follow from the entries of csens that meet the mask and from the
+     * tree, and a removal from the tree releases the styles of the elements below it (their entries go), so they hold while
+     * csens_epoch does. */
+    struct embi_cover_memo {
+        const embi_element *el;
+        uint64_t mask;
+        uint64_t epoch;
+        embi_node **nodes;
+        uint32_t n, cap;
+        bool ok;  /* the cover could be made (else the walk looks at every child) */
+        bool set;
+    } cover_memo[2];
+    uint32_t cover_next;  /* the memo the next miss replaces */
+    /* element -> its embi_style_ownc (an embi_alloc'd record), for the elements whose style attribute declares custom
+     * properties and nothing else, as of their last cascade (embi_style_enter_own_custom). */
+    embi_hashmap ownc;  /* (freed with embi_style_ownc_free) */
     /* ---- W6b (inval.c, inval_walk.c): incremental restyle and change tracking ---- */
     bool full;                  /* the next resolve restyles every element */
     bool track;                 /* a layout engine consumes the change set (embi_style_track) */
@@ -407,6 +442,9 @@ typedef struct embi_docstate {
     uint32_t restyled_custom;   /* ... of which by embi_style_enter_custom_only (their values kept) */
     uint32_t custom_followed;   /* (embi_style_restyle_stats.last_custom_followed) */
     uint32_t custom_skipped;    /* (embi_style_restyle_stats.last_custom_skipped) */
+    uint32_t custom_widened;    /* (embi_style_restyle_stats.last_custom_widened) */
+    uint32_t cover_hits, cover_builds; /* (embi_style_restyle_stats.last_cover_hits, last_cover_builds) */
+    uint32_t restyled_own;      /* (embi_style_restyle_stats.last_own_custom) */
     uint32_t lit;               /* identities the last partial pass hashed (embi_style_restyle_stats.last_lit) */
     uint32_t swaps, swap_hits;  /* (embi_style_restyle_stats.last_swaps) */
     uint64_t total_restyled, partial_passes, full_passes, skipped_resolves;
@@ -568,9 +606,12 @@ struct embi_style_engine {
     bool state_out_parent;
     bool state_out_el;
     uint32_t debug_poison_reads;  /* WPTASAN test hook (embi_style_debug_poison_reads) */
-    /* The frame stack of the partial walk (inval_walk.c), kept from pass to pass (nullptr while a pass holds it) */
+    /* The frame stack of the partial walk (inval_walk.c), kept from pass to pass (nullptr while a pass holds it), and its
+     * lists of marked nodes (kept with it) */
     void *pw_st;
     uint32_t pw_cap;
+    void *pw_marked, *pw_under;
+    uint32_t pw_capmarked, pw_capunder;
 };
 
 /* ------------------------------------------------------------------ intern.c */
@@ -588,11 +629,22 @@ const embi_style_group *embi_style_group_intern(embi_style_engine *e, uint32_t g
  * tokens, else a new one in the engine arena. Equal maps are one object, so a restyle that computes the same custom
  * properties again gives the same style (and the descendants that inherit them are not restyled). */
 const embi_custom_map *embi_style_custom_intern(embi_style_engine *e, const embi_cust_entry *ents, uint32_t n);
+/* The same, for entries of which those with the name and the tokens of an entry of ref (an interned map, sorted by name) are
+ * canonical already: they are not looked up again (a map built over its parent's takes most of its entries from it). */
+const embi_custom_map *embi_style_custom_intern_ref(embi_style_engine *e, const embi_cust_entry *ents, uint32_t n,
+                                                    const embi_custom_map *ref);
+/* The same, for entries that all come from interned maps (their tokens are canonical) and whose parts sum to sum (a merge
+ * of maps, which has the sum from theirs). */
+const embi_custom_map *embi_style_custom_intern_sum(embi_style_engine *e, const embi_cust_entry *ents, uint32_t n,
+                                                    uint64_t sum);
 embi_style *embi_style_intern_flags(embi_style_engine *e, const embi_style_group *const *groups,
                                     const embi_custom_map *custom, uint32_t flags, uint64_t vrefs);
 /* The style with old's groups, flags and vrefs and the custom map custom, owned by the caller: the interned one when it exists,
  * else a new one that refers to old's groups through old (or the style old refers to them through). */
 const embi_style *embi_style_intern_swap(embi_style_engine *e, const embi_style *old, const embi_custom_map *custom);
+/* The same with the vrefs vrefs. */
+const embi_style *embi_style_intern_swap_v(embi_style_engine *e, const embi_style *old, const embi_custom_map *custom,
+                                           uint64_t vrefs);
 embi_style *embi_style_intern(embi_style_engine *e, const embi_style_group *const *groups,
                               const embi_custom_map *custom);
 void embi_style_ref(const embi_style *s);
@@ -646,8 +698,15 @@ void embi_style_cands_sort(embi_sctx *sc);
 void embi_style_gather_attr(embi_style_engine *e, embi_sctx *sc, embi_element *el);
 /* Copies an attribute value out as UTF-8 (free the buffer with embi_free). */
 embi_str embi_style_attr_utf8(const embi_dstr *d, size_t *cap_out, char **buf_out);
+/* Frees ds->ownc and its records (resolve.c). */
+void embi_style_ownc_free(embi_docstate *ds);
+/* Whether a style attribute value declares custom properties and nothing else (and at least one). */
+bool embi_style_attr_custom_only(embi_style_engine *e, const embi_dstr *value);
 /* Computes the element's values from the gathered candidates and returns its style (owned). */
 embi_style *embi_style_cascade_finish(embi_style_engine *e, embi_sctx *sc);
+/* The first steps of embi_style_cascade_finish alone: the custom properties of the gathered candidates (sc->ccustom,
+ * sc->cw, sc->custom_decl, sc->custom_passthrough; sc->vrefs the names their var()s looked up). */
+void embi_style_cascade_custom(embi_style_engine *e, embi_sctx *sc);
 /* Builds a style from the computed values (dirty groups interned, clean groups shared). */
 embi_style *embi_style_finish_groups(embi_style_engine *e, embi_sctx *sc);
 

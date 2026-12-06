@@ -323,6 +323,13 @@ typedef struct embi_style_restyle_stats {
     uint32_t last_lit;             /* elements whose identity the last partial pass hashed for the sharing key and the bloom */
     uint32_t last_swaps, last_swap_hits; /* styles the last resolve gave elements and pseudo-elements without a cascade (custom
                                           * properties alone changed), and how many of them it had already made in the pass */
+    uint32_t last_custom_widened;  /* restyles whose change reaches the children as a change of custom properties alone, though
+                                    * properties of the element's own changed: no child reads them (they are neither inherited
+                                    * nor read through the display), but a child that takes one with inherit */
+    uint32_t last_cover_hits, last_cover_builds; /* the marks of the elements below a custom property change that do not follow
+                                                  * it, taken from the last pass's (nothing they depend on changed) or made */
+    uint32_t last_own_custom;      /* restyles of an element whose style attribute changed only in its custom properties that
+                                    * took the old values with the new map (embi_style_enter_own_custom) */
 } embi_style_restyle_stats;
 void embi_style_restyle_stats_get(const embi_style_engine *e, const embi_document *doc, embi_style_restyle_stats *out);
 
