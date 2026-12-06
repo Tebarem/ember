@@ -96,6 +96,7 @@
 #include "layout_int.h"
 
 #include <SDL3/SDL_stdinc.h>
+#include <math.h>
 #include <string.h>
 
 /* The force bits of a key. */
@@ -204,6 +205,12 @@ typedef struct embi_lc_ent {
     uint32_t chead;  /* ... those of them that are clean (chained by cnext, cprev) */
     uint32_t dhead;  /* its own dirty references: index + 1 in lcref of the newest (chained by dnext) */
     uint32_t depth;  /* 1 + the depth of the deepest entry it references */
+    /* An elastic entry (see elastic_get): its layout holds at other widths of its box (embi_lay_el); ekh is a digest of its
+     * key without the widths (0: not elastic), el_x1 the right edge of its children's overflow. */
+    uint32_t ekh;
+    uint8_t el_mode; /* EMBI_EL_* */
+    bool el_rtl;
+    float el_lo, el_imn, el_eh, el_ml, el_mr, el_br, el_ox, el_pr, el_x1;
 } embi_lc_ent;
 
 /* What a lookup reads of an entry (ld->lck, at the entry's index in lcv): copies of its fields, kept with them (lead_sync). */
@@ -212,13 +219,14 @@ typedef struct embi_lc_lead {
     uint32_t next;   /* .next */
     uint32_t serial; /* .serial */
     uint32_t used;   /* .used */
+    uint32_t ekh;    /* .ekh */
 } embi_lc_lead;
 
 /* Copies to lck what a lookup reads of entry ei (index + 1). Called after each change of those fields. */
 static void lead_sync(embi_lay_doc *ld, uint32_t ei)
 {
     const embi_lc_ent *e = &ld->lcv.data[ei - 1];
-    ld->lck.data[ei - 1] = (embi_lc_lead){e->kh, e->next, e->serial, e->used};
+    ld->lck.data[ei - 1] = (embi_lc_lead){e->kh, e->next, e->serial, e->used, e->ekh};
 }
 
 /* The tree of an entry that ended: its fragments go back to the free lists when the next run starts (lc_reclaim). */
@@ -260,6 +268,13 @@ static bool g_cbh_free = true;
 void embi_lay_lc_set_cbh_free(bool on)
 {
     g_cbh_free = on;
+}
+
+static bool g_elastic = true;
+
+void embi_lay_lc_set_elastic(bool on)
+{
+    g_elastic = on;
 }
 
 bool embi_lay_cache_enabled(void)
@@ -766,6 +781,8 @@ void embi_lay_lc_begin(embi_lay_doc *ld, bool on)
     ld->lc_xhits = 0;
     ld->lc_rput = 0;
     ld->lc_rvisit = 0;
+    ld->lc_elastic = 0;
+    ld->lc_fit_free = 0;
     ld->lc_run++;
     ld->lc_age[ld->lc_run % LC_AGE_RUNS] = ld->lc_serial; /* the entries this run uses get later serials */
     ld->lc_keep = ld->lc_on; /* what this run caches may serve the next one (embi_lay_lc_end) */
@@ -949,7 +966,8 @@ bool embi_lay_lc_consistent(const embi_lay_doc *ld)
     for (uint32_t ei = 1; ei <= ld->lcv.len; ei++) {
         const embi_lc_ent *e = &ld->lcv.data[ei - 1];
         const embi_lc_lead *ln = &ld->lck.data[ei - 1];
-        if (ln->next != e->next || ln->serial != e->serial || (e->serial != 0 && (ln->kh != e->kh || ln->used != e->used))) {
+        if (ln->next != e->next || ln->serial != e->serial ||
+            (e->serial != 0 && (ln->kh != e->kh || ln->used != e->used || ln->ekh != e->ekh))) {
             return false; /* (the copies a lookup reads are the entry's) */
         }
         if (e->serial == 0) {
@@ -1135,16 +1153,15 @@ static bool gutter_box(const embi_lctx *c, const embi_box *x)
 }
 
 /* Marks the boxes of the tree that are gutter boxes or hold one below them (EMBI_TF_LCGUT), once per run: the tree does
- * not change within a run. */
+ * not change within a run. One walk in pre-order: a box's marks are cleared before any box below it is met, so the marks
+ * a gutter box sets on the boxes above it stay. */
 static void mark_tree(const embi_lctx *c, embi_lay_doc *ld)
 {
     ld->lc_marked = true;
     embi_box *top = ld->root_box;
     for (embi_box *x = top; x != nullptr; x = walk_next(top, x)) {
         x->tflags &= (uint8_t)~(EMBI_TF_LCGUT | EMBI_TF_LCSKIP);
-    }
-    for (embi_box *x = top; x != nullptr; x = walk_next(top, x)) {
-        if (!embi_box_is_text(x) && gutter_box(c, x)) {
+        if ((x->flags & EMBI_BF_SCROLL) != 0 && !embi_box_is_text(x) && gutter_box(c, x)) {
             for (embi_box *p = x; p != nullptr && (p->tflags & EMBI_TF_LCGUT) == 0; p = p->parent) {
                 p->tflags |= EMBI_TF_LCGUT;
             }
@@ -1475,6 +1492,201 @@ static bool lead_miss_holds(embi_lay_doc *ld, uint32_t head, const embi_lc_ent *
     return true;
 }
 
+/* Whether entry e can be given back now: -1 when the out-of-flow records it made are no longer kept (the lookup stops), 0
+ * when the scroll containers below do not start from the gutters its layout started from, else 1, with *seg the earlier
+ * run that keeps its records when it needs them. */
+static int ent_ready(embi_lay_doc *ld, const embi_lc_ent *e, struct embi_lc_seg **seg)
+{
+    *seg = nullptr;
+    if (e->run != ld->lc_run && e->pos1 > e->pos0) {
+        *seg = seg_of(ld, e->run);
+        if (*seg == nullptr || (*seg)->n < e->pos1) {
+            return -1; /* the records it made are no longer kept */
+        }
+    }
+    /* the gutters the scroll containers below start from must be the ones the cached layout started from */
+    const embi_lc_gs *g = e->gn > 0 ? &ld->lcg.data[e->goff] : nullptr; /* (none kept: the store may be empty) */
+    for (uint32_t i = 0; i < e->gn; i++) {
+        if ((g[i].box->flags2 & LC_GUT) != g[i].g0) {
+            return 0; /* (another entry of the key may have started from these gutters: slot_for) */
+        }
+    }
+    return 1;
+}
+
+/* A hit of entry ei (ent_ready gave seg): the tree, the box states, the gutters and the out-of-flow records of its layout. */
+static void ent_give(embi_lctx *c, embi_box *b, uint32_t ei, struct embi_lc_seg *seg, embi_lres *out, bool clear)
+{
+    embi_lay_doc *ld = c->ld;
+    embi_lc_ent *e = &ld->lcv.data[ei - 1];
+    if (clear && e->oof) {
+        embi_lay_clear_frags(c, b); /* the boxes states_put gives no fragment to (the rest it overwrites) */
+    }
+    refs_put(ld, ei); /* (the entries it references hold their serials: ent_stop) */
+    if (embi_incr_verify_mode() != 0 && !tree_holds(ld, ei)) {
+        embi_incr_verify_fail("layout cache: a fragment tree given back does not hold the records of its layout");
+    }
+    states_put(ld, ei);
+    e = &ld->lcv.data[ei - 1];
+    const embi_lc_gs *g = e->gn > 0 ? &ld->lcg.data[e->goff] : nullptr;
+    for (uint32_t i = 0; i < e->gn; i++) {
+        g[i].box->flags2 = (uint16_t)((g[i].box->flags2 & ~LC_GUT) | g[i].g1);
+    }
+    *out = e->r;
+    const bool xr = e->run != ld->lc_run;
+    if (!xr && e->pos1 > e->pos0) {
+        embi_lay_pos_replay(c, e->pos0, e->pos1);
+    } else if (e->pos1 == e->pos0) {
+        e->run = ld->lc_run;
+    } else {
+        /* The records come into this run's: the entry indexes them there from now on, so it needs no older run's
+         * records any more (a long drag keeps the last runs' records only, embi_lay_lc_keep_pos). */
+        const uint32_t at = embi_lay_pos_count(c), nrec = e->pos1 - e->pos0;
+        embi_lay_pos_push_saved(c, seg, e->pos0, e->pos1);
+        if (embi_lay_pos_count(c) == at + nrec) {
+            e->pos0 = at;
+            e->pos1 = at + nrec;
+            e->run = ld->lc_run;
+        }
+    }
+    c->ih_need += e->ih_need;
+    e->used = ++ld->lc_serial;
+    ld->lck.data[ei - 1].used = e->used;
+    ld->lc_hits++;
+    ld->lc_xhits += xr ? 1u : 0u;
+}
+
+/* The elastic entries. A flex container whose content is a single row of inflexible items packed at its start, none of
+ * which reads the container's size, and that the row does not shrink, places its items alike at every content width above
+ * the outer size of the items, lo (flex.c el_content; the cross sizes do not read the width either). Its own layout reads
+ * its constraint space's widths only for its width when that is the fill width of an auto width with no limits, or its
+ * set width (block.c block_pass: no percentages, calc() or container units in its sizes and edges, no aspect ratio,
+ * scrollbars, multicol, containment of its size or line clamp, and no out-of-flow box below, whose containing block it
+ * could be). So when the lookup of such a box misses, an entry whose key differs only in the available width, the
+ * containing block's width and the set width is given back when the new content width is above its lo: its tree as its
+ * layout left it, with the box's own width and the right edge of its overflow made again for the new width as block_pass
+ * makes them (the items, their fragments and the box's height are the same). The fill width gives the same margins too,
+ * or the entry is not used. The change record (lchange.c) takes the box as laid out, which is what it is in effect: a
+ * fragment with the layout of the box at the new width, the fragments below it given back as they were. */
+static uint32_t key_ekh(const embi_lc_ent *k)
+{
+    const float fv[6] = {k->cs.cb_h, k->cs.bfc_x, k->cs.bfc_y, k->cs.ml_ovr, k->cs.mr_ovr, k->fh};
+    uint32_t h = 2166136261u ^ ((uint32_t)k->cs.fit | (uint32_t)k->has_excl << 8 | (uint32_t)k->cs.mg_ovr << 9 |
+                                (uint32_t)k->force << 10 | k->nrects << 18);
+    for (int i = 0; i < 6; i++) {
+        uint32_t u;
+        memcpy(&u, &fv[i], sizeof u);
+        h = (h ^ u) * 16777619u;
+        h ^= h >> 15;
+    }
+    return h | 1u; /* (0: not elastic) */
+}
+
+/* key_same, less the widths an elastic entry does not read (avail_w, cb_w, fw). */
+static bool key_same_el(const embi_lay_doc *ld, const embi_lc_ent *e, const embi_lc_ent *k, const embi_cs *cs)
+{
+    const embi_cs *a = &e->cs, *b = &k->cs;
+    if (e->has_excl != k->has_excl || e->nrects != k->nrects || e->force != k->force || !same_bits(e->fh, k->fh) ||
+        !same_bits(a->cb_h, b->cb_h) || a->fit != b->fit || a->mg_ovr != b->mg_ovr || !same_bits(a->ml_ovr, b->ml_ovr) ||
+        !same_bits(a->mr_ovr, b->mr_ovr) || !same_bits(a->bfc_x, b->bfc_x) || !same_bits(a->bfc_y, b->bfc_y)) {
+        return false;
+    }
+    return k->nrects == 0 || embi_excl_rects_same(&ld->lcr.data[e->roff], cs->excl->rects.data, k->nrects);
+}
+
+bool embi_lay_lc_el_item(const embi_lctx *c, const embi_box *k)
+{
+    if ((k->kind != EMBI_BK_BLOCK && k->kind != EMBI_BK_FLEX && k->kind != EMBI_BK_GRID) || (k->flags & EMBI_BF_REPLACED) != 0 ||
+        k->tr != EMBI_TR_NONE || embi_lay_is_table(k)) {
+        return false;
+    }
+    const embi_lay_ssum *sm = embi_lay_ssum_of(c, (k->flags & EMBI_BF_ANON) != 0 || k->style == nullptr ? c->initial : k->style);
+    return !sm->edges_vary && !sm->h_vary && !sm->calc_size && !sm->w_vary && !sm->fb_vary && !sm->incr_dep;
+}
+
+/* The right edge of the overflow the children of f give it (embi_lay_ov_add_child), -infinity for none. */
+static float el_children_x1(const embi_frag *f)
+{
+    float x1 = -INFINITY;
+    for (const embi_frag *k = embi_frag_first(f); k != nullptr; k = k->next) {
+        float v = k->x + k->w;
+        if (k->kind != EMBI_FK_TEXT && (k->flags & (EMBI_FF_SCROLL | EMBI_FF_CLIP)) == 0) {
+            float co[4];
+            embi_frag_ov(k, co);
+            v = fmaxf(v, k->x + co[2]);
+        }
+        x1 = fmaxf(x1, v);
+    }
+    return x1;
+}
+
+/* After an exact miss of b with key k: an elastic entry of b for the new width, given back (true) or none. */
+static bool elastic_get(embi_lctx *c, embi_box *b, const embi_cs *cs, uint32_t head, const embi_lc_ent *k, embi_lres *out,
+                        bool clear)
+{
+    embi_lay_doc *ld = c->ld;
+    const uint32_t ekh = key_ekh(k);
+    for (uint32_t ei = head; ei != 0; ei = ld->lck.data[ei - 1].next) {
+        const embi_lc_lead *ln = &ld->lck.data[ei - 1];
+        if (ln->serial == 0 || ln->ekh != ekh) {
+            continue;
+        }
+        const embi_lc_ent *e = &ld->lcv.data[ei - 1];
+        if ((e->run != ld->lc_run && !e->xrun) || !key_same_el(ld, e, k, cs)) {
+            continue;
+        }
+        if (e->el_mode != EMBI_EL_FIT && (e->oof || e->pos1 != e->pos0)) {
+            continue; /* (an out-of-flow box below whose containing block may be the box: its width changes) */
+        }
+        float cw, ml = e->el_ml, mr = e->el_mr;
+        if (e->el_mode == EMBI_EL_FIT) {
+            /* the max-content width still fits (block_width): the same layout */
+            float fit = cs->avail_w - e->el_eh - ml - mr;
+            fit = fit < e->el_imn ? e->el_imn : fit;
+            struct embi_lc_seg *seg = nullptr;
+            if (fit < e->el_lo || ent_ready(ld, e, &seg) != 1) {
+                continue;
+            }
+            ent_give(c, b, ei, seg, out, clear);
+            ld->lc_fit_free++;
+            return true;
+        }
+        if (e->el_mode == EMBI_EL_FILL) {
+            cw = cs->avail_w - e->el_eh - ml - mr; /* (block_width) */
+            cw = cw > 0 ? cw : 0;
+            embi_lay_hmargins(cs->avail_w, cw + e->el_eh, &ml, &mr, e->el_rtl);
+            if (!same_bits(ml, e->r.ml) || !same_bits(mr, e->r.mr)) {
+                continue;
+            }
+        } else {
+            cw = c->force_w - e->el_eh;
+            cw = cw > 0 ? cw : 0;
+        }
+        if (!(e->el_lo < cw) || !isfinite(cw)) {
+            continue;
+        }
+        struct embi_lc_seg *seg = nullptr;
+        if (ent_ready(ld, e, &seg) != 1) {
+            continue;
+        }
+        ent_give(c, b, ei, seg, out, clear);
+        e = &ld->lcv.data[ei - 1];
+        /* the box's width and the right edge of its overflow, as block_pass makes them (the rest is the layout's) */
+        embi_frag *f = e->r.frag;
+        f->w = cw + e->el_eh;
+        float x1 = f->w - e->el_br;
+        x1 = e->el_x1 > x1 ? e->el_x1 : x1;
+        const float pe = e->el_ox + cw + e->el_pr;
+        f->ov[2] = pe > x1 ? pe : x1;
+        /* The box has the layout a layout at the new width makes: it is recorded as laid out (lchange.c), as it would have
+         * been, its children being what the cache gives back. */
+        embi_lay_chg_laid(ld, b);
+        ld->lc_elastic++;
+        return true;
+    }
+    return false;
+}
+
 bool embi_lay_lc_get(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *out, embi_lc_mark *m, bool clear)
 {
     embi_lay_doc *ld = c->ld;
@@ -1496,64 +1708,27 @@ bool embi_lay_lc_get(embi_lctx *c, embi_box *b, const embi_cs *cs, embi_lres *ou
                 continue; /* (equal keys have equal digests) */
             }
             ld->lc_lead_full++;
-            embi_lc_ent *e = &ld->lcv.data[ei - 1];
+            const embi_lc_ent *e = &ld->lcv.data[ei - 1];
             if ((e->run != ld->lc_run && !e->xrun) || !key_same(ld, e, &k, cs)) {
                 continue;
             }
             struct embi_lc_seg *seg = nullptr;
-            if (e->run != ld->lc_run && e->pos1 > e->pos0) {
-                seg = seg_of(ld, e->run);
-                if (seg == nullptr || seg->n < e->pos1) {
-                    break; /* the records it made are no longer kept */
-                }
+            const int ready = ent_ready(ld, e, &seg);
+            if (ready < 0) {
+                break;
             }
-            /* the gutters the scroll containers below start from must be the ones the cached layout started from */
-            const embi_lc_gs *g = e->gn > 0 ? &ld->lcg.data[e->goff] : nullptr; /* (none kept: the store may be empty) */
-            bool same = true;
-            for (uint32_t i = 0; i < e->gn && same; i++) {
-                same = (g[i].box->flags2 & LC_GUT) == g[i].g0;
+            if (ready == 0) {
+                continue;
             }
-            if (!same) {
-                continue; /* (another entry of the key may have started from these gutters: slot_for) */
-            }
-            if (clear && e->oof) {
-                embi_lay_clear_frags(c, b); /* the boxes states_put gives no fragment to (the rest it overwrites) */
-            }
-            refs_put(ld, ei); /* (the entries it references hold their serials: ent_stop) */
-            if (embi_incr_verify_mode() != 0 && !tree_holds(ld, ei)) {
-                embi_incr_verify_fail("layout cache: a fragment tree given back does not hold the records of its layout");
-            }
-            states_put(ld, ei);
-            e = &ld->lcv.data[ei - 1];
-            for (uint32_t i = 0; i < e->gn; i++) {
-                g[i].box->flags2 = (uint16_t)((g[i].box->flags2 & ~LC_GUT) | g[i].g1);
-            }
-            *out = e->r;
-            const bool xr = e->run != ld->lc_run;
-            if (!xr && e->pos1 > e->pos0) {
-                embi_lay_pos_replay(c, e->pos0, e->pos1);
-            } else if (e->pos1 == e->pos0) {
-                e->run = ld->lc_run;
-            } else {
-                /* The records come into this run's: the entry indexes them there from now on, so it needs no older run's
-                 * records any more (a long drag keeps the last runs' records only, embi_lay_lc_keep_pos). */
-                const uint32_t at = embi_lay_pos_count(c), nrec = e->pos1 - e->pos0;
-                embi_lay_pos_push_saved(c, seg, e->pos0, e->pos1);
-                if (embi_lay_pos_count(c) == at + nrec) {
-                    e->pos0 = at;
-                    e->pos1 = at + nrec;
-                    e->run = ld->lc_run;
-                }
-            }
-            c->ih_need += e->ih_need;
-            e->used = ++ld->lc_serial;
-            ld->lck.data[ei - 1].used = e->used;
-            ld->lc_hits++;
-            ld->lc_xhits += xr ? 1u : 0u;
+            ent_give(c, b, ei, seg, out, clear);
             return true;
         }
         if (embi_incr_verify_mode() != 0 && !lead_miss_holds(ld, (uint32_t)v, &k, cs)) {
             embi_incr_verify_fail("layout cache: a lookup by the entries' digests missed an entry whose key is the box's");
+        }
+        if (g_elastic && (b->kind == EMBI_BK_FLEX || b->kind == EMBI_BK_BLOCK || b->kind == EMBI_BK_GRID) && !ld->has_sticky &&
+            elastic_get(c, b, cs, (uint32_t)v, &k, out, clear)) {
+            return true;
         }
     }
     /* a miss: the box is laid out, and an entry is written when that ends */
@@ -1626,7 +1801,7 @@ static uint32_t slot_for(embi_lay_doc *ld, const embi_box *b, const embi_lc_ent 
     memset(&z, 0, sizeof z);
     z.box = b;
     embi_vec_push(&ld->lcv, z);
-    const embi_lc_lead zl = {0, 0, 0, 0};
+    const embi_lc_lead zl = {0, 0, 0, 0, 0};
     embi_vec_push(&ld->lck, zl);
     uint32_t ni = ld->lcv.len;
     if (last != 0) {
@@ -1704,6 +1879,22 @@ void embi_lay_lc_put(embi_lctx *c, embi_box *b, const embi_cs *cs, const embi_lr
     e->fw = k.fw;
     e->fh = k.fh;
     e->kh = k.kh;
+    e->ekh = 0;
+    if (c->el.box == b && g_elastic) {
+        /* an elastic entry (elastic_get) */
+        e->ekh = key_ekh(&k);
+        e->el_mode = c->el.mode;
+        e->el_rtl = c->el.cb_rtl;
+        e->el_lo = c->el.lo;
+        e->el_imn = c->el.imn;
+        e->el_eh = c->el.eh;
+        e->el_ml = c->el.ml;
+        e->el_mr = c->el.mr;
+        e->el_br = c->el.br;
+        e->el_ox = c->el.ox;
+        e->el_pr = c->el.pr;
+        e->el_x1 = el_children_x1(f);
+    }
     if (e->nrects != 0) {
         e->roff = ld->lcr.len;
         for (uint32_t i = 0; i < e->nrects; i++) {

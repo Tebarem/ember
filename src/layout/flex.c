@@ -80,6 +80,9 @@ typedef struct fitem {
     float min_main, max_main;       /* border-box limits along the main axis */
     float min_cross, max_cross;     /* border-box limits along the cross axis */
     bool auto_min;                  /* min-main is auto (the automatic minimum applies) */
+    bool min_lazy;                  /* min_main is an upper bound of the automatic minimum, made exact when the line shrinks
+                                     * (min_exact): a column item whose content height is not measured unless needed */
+    float maxm;                     /* with min_lazy: the max-main size before the minimum applied */
     float basis;                    /* flex base size, border-box */
     float hyp;                      /* hypothetical main size, border-box, clamped */
     float nat;                      /* natural height of a column item at its natural width, or NaN */
@@ -531,6 +534,48 @@ static float definite_content_width(fctx *x, fitem *it)
     return right + embi_frag_bdr(r.frag, 2) + embi_frag_pad(r.frag, 2);
 }
 
+/* The automatic minimum of a column item (section 4.5) needs its content height, a layout of the item (natural_height).
+ * When the item has a specified height, that caps the content size suggestion, so the minimum is at most
+ * U = max(edges, min(specified height, max-main)); with a base size of at least U, the hypothetical size and the max-main
+ * size are the same whatever the minimum below U is, and so are the sizes of a line that grows (its items' targets never
+ * go below their base sizes). Only a line that shrinks reads the minimum: it is measured then (min_exact). Not for an item
+ * whose layout that measure would change: one with a scroll container below (its gutters start from the measure's), an
+ * aspect ratio (its minimum is clamped through it), a table, or calc-size() on its min-height. */
+static bool g_min_lazy = true;
+
+void embi_lay_flex_set_min_lazy(bool on)
+{
+    g_min_lazy = on;
+}
+
+static bool min_can_wait(fctx *x, const fitem *it, float basis, float maxm, bool has_trans, bool col_table)
+{
+    if (!g_min_lazy || isnan(it->spec_main) || isnan(basis) || has_trans || col_table || it->ratio > 0 || it->ratio_box ||
+        embi_lay_is_table(it->box) || embi_lay_size_expr(x->c, it->box, EMBI_PROP_min_height) != nullptr ||
+        embi_lay_gutter_below(x->c, it->box)) {
+        return false;
+    }
+    float u = it->spec_main < maxm ? it->spec_main : maxm;
+    u = clamp0(u);
+    u = u < it->bdr_main ? it->bdr_main : u;
+    return basis >= u;
+}
+
+/* The automatic minimum of an item whose measure waited (min_lazy): as item_prepare makes it. */
+static void min_exact(fctx *x, fitem *it)
+{
+    float cont = natural_height(x, it);
+    if (!isnan(it->spec_main) && it->spec_main < cont) {
+        cont = it->spec_main;
+    }
+    if (cont > it->maxm) {
+        cont = it->maxm;
+    }
+    it->min_main = clamp0(cont) < it->bdr_main ? it->bdr_main : clamp0(cont);
+    it->min_lazy = false;
+    x->c->ld->flex_min_exact++;
+}
+
 /* Sets the sizes, margins, basis and limits of an item (CSS Flexbox 1 section 9.2 step 3 and section
  * 4.5). */
 static void item_prepare(fctx *x, fitem *it)
@@ -736,9 +781,17 @@ static void item_prepare(fctx *x, fitem *it)
     /* The minimum, with the automatic one: the content size suggestion, capped by the specified size
      * suggestion and by the max-main size (section 4.5). */
     float minv_used = minm < edge_main ? edge_main : minm;
+    it->min_lazy = false;
     if (it->auto_min) {
         float cont;
-        if (x->row) {
+        if (!x->row && min_can_wait(x, it, basis, maxm, has_trans, col_table)) {
+            /* The content size suggestion is not measured now: the specified one caps it, so the minimum is at most what
+             * the specified one gives, which the base size reaches (min_can_wait). */
+            cont = it->spec_main;
+            it->min_lazy = true;
+            it->maxm = maxm;
+            x->c->ld->flex_min_lazy++;
+        } else if (x->row) {
             /* The min-content size, capped by the natural width (a replaced box's limits transfer
              * into its size, as they do in the natural layout). */
             float mn = 0, mx = 0;
@@ -772,7 +825,7 @@ static void item_prepare(fctx *x, fitem *it)
                     cont = nw;
                 }
             }
-        } else {
+        } else if (!it->min_lazy) {
             cont = natural_height(x, it);
         }
         if (it->ratio_box && !has_trans && it->ratio > 0) {
@@ -884,13 +937,20 @@ static uint32_t line_gaps(const fitem *its, uint32_t cnt)
 /* Resolves the flexible lengths of one line (CSS Flexbox 1 section 9.7). Sets each item's target. */
 static void resolve_line(fctx *x, fitem *its, uint32_t cnt, float M, float gap)
 {
-    (void)x;
     float gapsum = gap * (float)line_gaps(its, cnt);
     float outer = gapsum;
     for (uint32_t i = 0; i < cnt; i++) {
         outer += its[i].hyp + its[i].mms + its[i].mme;
     }
     bool grow = outer < M;
+    if (!grow) {
+        /* a line that shrinks reads its items' minimums */
+        for (uint32_t i = 0; i < cnt; i++) {
+            if (its[i].min_lazy) {
+                min_exact(x, &its[i]);
+            }
+        }
+    }
 
     /* Inflexible items are frozen at their hypothetical size (step 3). */
     for (uint32_t i = 0; i < cnt; i++) {
@@ -1542,6 +1602,51 @@ static void strut_sizes(fctx *x, fitem *items, uint32_t n, align_v ac)
     embi_free(lc, (n + 1) * sizeof *lc);
 }
 
+/* Whether the layout of the content reads the content width x->cw only through lo < cw (embi_flex_out.el, lcache.c): a
+ * single row, neither reversed nor rtl, packed at its start, whose items neither grow nor have auto margins along it, which
+ * the row does not shrink (the outer size of the items, lo, is below the width), and whose own layouts read nothing of the
+ * container's size (embi_lay_lc_el_item: their hypothetical sizes come from their content and their own lengths, and they
+ * are laid out at those). The items are then sized and placed alike at every width above lo, and the cross size does not
+ * read the width. Out-of-flow children (their static positions read the content box), collapsed items, a gap that is not
+ * a plain length and an aspect ratio are left out. lo is the outer size resolve_line compares with the width. */
+static bool el_content(const fctx *x, const fitem *items, uint32_t n, uint32_t nl, float M, float gap, align_v jc,
+                       float ratio_h, float *lo)
+{
+    if (!x->row || x->wrapping || x->flip_main || x->rtl || nl > 1 || !isnan(ratio_h)) {
+        return false;
+    }
+    if (!(jc.pos == 0 || jc.pos == EMBI_KW_normal || jc.pos == EMBI_KW_flex_start || jc.pos == EMBI_KW_start ||
+          jc.pos == EMBI_KW_left || jc.pos == EMBI_KW_stretch)) {
+        return false;
+    }
+    const embi_value *gv = embi_lay_prop(x->c, x->b, EMBI_PROP_column_gap);
+    if (gv != nullptr && gv->kind != EMBI_V_KEYWORD &&
+        !(gv->kind == EMBI_V_LENGTH && !(gv->unit >= EMBI_U_CQW && gv->unit <= EMBI_U_CQMAX))) {
+        return false;
+    }
+    uint32_t kids = 0;
+    for (const embi_box *k = x->b->first; k != nullptr; k = k->next) {
+        kids++;
+    }
+    if (kids != n) {
+        return false; /* an out-of-flow child */
+    }
+    float outer = gap * (float)line_gaps(items, n); /* (as resolve_line) */
+    for (uint32_t i = 0; i < n; i++) {
+        const fitem *it = &items[i];
+        if (it->collapsed || it->grow != 0 || it->mas || it->mae || it->ratio > 0 || it->ratio_box ||
+            !embi_lay_lc_el_item(x->c, it->box)) {
+            return false;
+        }
+        outer += it->hyp + it->mms + it->mme;
+    }
+    if (!(outer < M)) {
+        return false; /* the items shrink */
+    }
+    *lo = outer;
+    return true;
+}
+
 void embi_flex_content(embi_lctx *c, embi_box *b, embi_frag *f, const embi_flex_in *in,
                        embi_flex_out *out)
 {
@@ -1549,6 +1654,8 @@ void embi_flex_content(embi_lctx *c, embi_box *b, embi_frag *f, const embi_flex_
     out->bl1 = NAN;
     out->bl2 = NAN;
     out->main_calc = false;
+    out->el = false;
+    out->el_lo = 0;
 
     fctx x;
     memset(&x, 0, sizeof x);
@@ -1947,6 +2054,7 @@ void embi_flex_content(embi_lctx *c, embi_box *b, embi_frag *f, const embi_flex_
     }
     out->ch = x.row ? X : M;
     out->main_calc = main_calc && !x.row;
+    out->el = el_content(&x, items, n, nl, M, gap, jc, ratio_h, &out->el_lo);
 
     /* Out-of-flow children: as the sole flex item of the container (section 4.1), at the justify-content
      * fraction along the main axis and the child's align-self fraction along the cross axis, in the

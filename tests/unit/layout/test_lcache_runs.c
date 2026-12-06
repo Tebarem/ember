@@ -1193,7 +1193,9 @@ static const char *k_free =
 
 EMB_TEST(items_of_an_unchanged_width_in_a_container_that_changed_are_given_back)
 {
-    /* the same drag of two copies of the page, the second with keys that hold every size of the constraint space */
+    /* the same drag of two copies of the page, the second with keys that hold every size of the constraint space (the
+     * elastic entries, which give some of the same layouts back at other widths, are off in both: test_lcache_elastic.c) */
+    embi_lay_lc_set_elastic(false);
     lh h = make(k_free, 0.0f);
     lh g = make(k_free, 0.0f);
     static const int widths[] = {400, 520, 300, 460, 380, 600, 330, 350};
@@ -1215,6 +1217,7 @@ EMB_TEST(items_of_an_unchanged_width_in_a_container_that_changed_are_given_back)
     printf("  a width change misses at least %u boxes fewer than with keys holding every size\n", fewer);
     /* the four icons and the two items of a set width at least */
     EMB_CHECK(fewer != UINT32_MAX && fewer >= 6u);
+    embi_lay_lc_set_elastic(true);
     done(&g);
     done(&h);
 }

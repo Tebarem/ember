@@ -407,6 +407,19 @@ static void ssum_compute(embi_lay_ssum *o, const embi_style *s) {
             o->h_vary = v != nullptr && v->kind != EMBI_V_LENGTH &&
                         !(v->kind == EMBI_V_KEYWORD && (v->kw == EMBI_KW_auto || v->kw == EMBI_KW_none));
         }
+        const embi_prop_id wp[4] = {EMBI_PROP_width, EMBI_PROP_min_width, EMBI_PROP_max_width, EMBI_PROP_flex_basis};
+        for (int i = 0; i < 4; i++) {
+            const embi_value *v = embi_style_value(s, wp[i]);
+            const bool vary = v != nullptr &&
+                              !(v->kind == EMBI_V_LENGTH && !(v->unit >= EMBI_U_CQW && v->unit <= EMBI_U_CQMAX)) &&
+                              !(v->kind == EMBI_V_KEYWORD &&
+                                (v->kw == EMBI_KW_auto || v->kw == EMBI_KW_none || (i == 3 && v->kw == EMBI_KW_content)));
+            if (i < 3) {
+                o->w_vary = o->w_vary || vary;
+            } else {
+                o->fb_vary = vary;
+            }
+        }
     }
 }
 
