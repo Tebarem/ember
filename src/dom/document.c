@@ -132,8 +132,19 @@ void embi_notify_char_data(embi_node *node)
     }
 }
 
+static thread_local uint64_t g_unreported_inserts;
+
+uint64_t embi_dom_unreported_inserts(void)
+{
+    return g_unreported_inserts;
+}
+
 void embi_notify_inserted(embi_node *node)
 {
+    if ((node->flags & EMBI_NF_CONNECTED) == 0) {
+        g_unreported_inserts++; /* reported when its tree goes into a document (see embi_observer) */
+        return;
+    }
     embi_document *doc = node->doc;
     for (uint32_t i = 0; i < doc->observers.len; i++) {
         embi_observer *o = &doc->observers.data[i];

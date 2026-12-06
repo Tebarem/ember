@@ -371,6 +371,13 @@ static void adopt_subtree(embi_document *doc, embi_node *root)
 
 static bool detach_ex(embi_node *node, bool record, bool notify);
 
+static thread_local uint64_t g_unreported_fragment_moves;
+
+uint64_t embi_dom_unreported_fragment_moves(void)
+{
+    return g_unreported_fragment_moves;
+}
+
 static bool detach_impl(embi_node *node, bool record)
 {
     return detach_ex(node, record, true);
@@ -407,7 +414,11 @@ static void insert_node(embi_node *parent, embi_node *node, embi_node *child, bo
                 break;
             }
         }
-        embi_notify_children(node, nullptr, nullptr, first, last);
+        if (node->wrapper != nullptr || (node->flags & EMBI_NF_HELD) != 0 || ((embi_fragment *)node)->host != nullptr) {
+            embi_notify_children(node, nullptr, nullptr, first, last);
+        } else {
+            g_unreported_fragment_moves++; /* no one can see the fragment (see embi_observer) */
+        }
     } else {
         if (node->parent) {
             /* Adopting the node removes it from its old parent: that removal is recorded (DOM Standard, adopt). */
@@ -513,6 +524,25 @@ embi_dom_err embi_pre_insert(embi_node *parent, embi_node *node, embi_node *chil
 embi_dom_err embi_append_child(embi_node *parent, embi_node *node)
 {
     return embi_pre_insert(parent, node, nullptr);
+}
+
+static thread_local uint64_t g_quiet_appends;
+
+uint64_t embi_dom_quiet_appends(void)
+{
+    return g_quiet_appends;
+}
+
+embi_dom_err embi_fragment_append_new(embi_node *frag, embi_node *node)
+{
+    const bool kind_ok = node->type == EMBI_NODE_ELEMENT || node->type == EMBI_NODE_TEXT ||
+                         node->type == EMBI_NODE_COMMENT || node->type == EMBI_NODE_PI;
+    if (!kind_ok || node->parent != nullptr || node->doc != frag->doc || frag->type != EMBI_NODE_FRAGMENT) {
+        return embi_append_child(frag, node);
+    }
+    g_quiet_appends++;
+    embi_tree_link_chain(frag, node, node, nullptr);
+    return EMBI_DOM_OK;
 }
 
 embi_dom_err embi_replace_child(embi_node *parent, embi_node *node, embi_node *child)

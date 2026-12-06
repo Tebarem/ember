@@ -325,7 +325,8 @@ struct embi_bind_ctx {
     embi_js_value iter_proto;  /* the shared prototype of generated iterators, rooted */
     embi_js_value mqls;      /* JS array of the MediaQueryLists with change listeners, rooted */
     embi_js_value win_name;  /* window.name (a JS string), rooted */
-    void *style_cache;       /* parsed style attribute of the last CSSStyleDeclaration access (impl_cssom.c) */
+    void *style_cache[2];    /* parsed style attribute of the last CSSStyleDeclaration access (impl_cssom.c) */
+    uint32_t style_cache_hits; /* reads of a style attribute that found it parsed (impl_cssom.c) */
     void *frag_cache;        /* the fragments of the markup innerHTML was set to lately (impl_element.c), nullptr: none */
     uint32_t frag_hits, frag_misses; /* innerHTML settings that cloned a kept fragment, and those that parsed one it may keep */
     uint32_t query_scoped;   /* querySelector(All) calls that looked at the subtree of an element with a unique id only */
@@ -333,6 +334,7 @@ struct embi_bind_ctx {
     uint32_t sel_hits;       /* selector texts found there */
     uint32_t query_kept;     /* querySelector(All) calls answered from a kept result (impl_element.c) */
     uint32_t dataset_sets;   /* assignments to a DOMStringMap that went straight to its named setter (impl_coll.c) */
+    uint32_t toggle_quick;   /* DOMTokenList.toggle calls with force that found the token as forced without parsing */
     uint32_t group_depth;    /* console.group nesting */
     embi_node *active;       /* document.activeElement (focus()), cleared when it leaves the tree */
     bool moving;             /* a node is being moved (insert of a node already in the tree): no focus fixup */

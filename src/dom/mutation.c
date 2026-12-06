@@ -298,11 +298,38 @@ static void hit_add(hit *h, uint32_t *n, embi_mo *mo, bool old)
 
 enum { HITS_LOCAL = 16 };
 
+/* Whether x or one of its ancestors is held. Every node that a registration names, an observer's or a transient one, is
+ * held (embi_mo_observe and add_trans hold it, and embi_mut_release keeps those holds), so a change under no held node
+ * matches no registration: the walk over the registrations is skipped. A held node that only a record refers to costs
+ * that walk, with the same result. */
+static bool chain_held(const embi_node *x)
+{
+    for (; x != nullptr; x = x->parent) {
+        if (x->flags & EMBI_NF_HELD) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static thread_local uint64_t g_unheld_skips;
+
+uint64_t embi_mut_unheld_skips(void)
+{
+    return g_unheld_skips;
+}
+
 /* The observers that match a change of kind at target, each once. *out is buf (room for HITS_LOCAL) when that is enough,
  * else a heap array the caller frees with hits_free(*out, buf, *cap). */
 static uint32_t gather(embi_mut *m, embi_node *target, int kind, uint8_t ns, embi_atom local, hit *buf, hit **out,
                        uint32_t *cap)
 {
+    if (!chain_held(target)) {
+        g_unheld_skips++;
+        *cap = 0;
+        *out = buf;
+        return 0;
+    }
     *cap = m->nmos + m->ntrans;
     hit *h = *cap <= HITS_LOCAL ? buf : embi_alloc((size_t)*cap * sizeof *h);
     uint32_t n = 0;
@@ -634,7 +661,8 @@ uint32_t embi_mut_take_active(embi_document *doc, embi_mo ***out)
 
 static void add_trans(embi_mut *m, embi_mo *mo, embi_node *node, embi_node *src, const embi_mo_opts *opts)
 {
-    for (uint32_t i = 0; i < m->ntrans; i++) {
+    /* A transient registration holds its node: a node that is not held has none to repeat. */
+    for (uint32_t i = 0; (node->flags & EMBI_NF_HELD) != 0 && i < m->ntrans; i++) {
         if (m->trans[i].mo == mo && m->trans[i].reg.node == node && m->trans[i].src == src) {
             return;
         }
@@ -653,6 +681,10 @@ void embi_mut_removed(embi_node *parent, embi_node *const *nodes, uint32_t n)
     embi_mut *m = embi_mut_peek(parent->doc);
     if (!m || m->nmos == 0) {
         return;
+    }
+    if (!chain_held(parent)) {
+        g_unheld_skips++;
+        return; /* no registration on parent or above it */
     }
     for (uint32_t k = 0; k < n; k++) {
         embi_node *node = nodes[k];

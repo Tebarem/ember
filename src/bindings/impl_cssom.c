@@ -210,7 +210,11 @@ static decls parse_decls(embi_bind_ctx *c, embi_str src)
  * key skips the tokenizer, and a write primes the cache with what it wrote, so a series of
  * property writes parses the attribute once. Two blocks take turns: the new contents go to the one
  * not in use (what they are made from may point into the other), which is kept for the next turn
- * while it is large enough. */
+ * while it is large enough.
+ *
+ * There are two such caches, one for elements in a document and one for the others: a script that builds rows styles
+ * each new element while it is out of the document, and those writes do not push out the style of the connected element
+ * it writes again on the next event (a dragged panel's position). A read looks in both. */
 typedef struct style_cache {
     size_t size;
     uint32_t n;
@@ -222,24 +226,32 @@ typedef struct style_cache {
 
 void embi_impl_style_cache_free(embi_bind_ctx *c)
 {
-    style_cache *sc = c->style_cache;
-    if (sc) {
-        if (sc->spare) {
-            embi_free(sc->spare, sc->spare->size);
+    for (uint32_t i = 0; i < 2; i++) {
+        style_cache *sc = c->style_cache[i];
+        if (sc) {
+            if (sc->spare) {
+                embi_free(sc->spare, sc->spare->size);
+            }
+            embi_free(sc, sc->size);
+            c->style_cache[i] = nullptr;
         }
-        embi_free(sc, sc->size);
-        c->style_cache = nullptr;
     }
 }
 
-static void cache_fill(embi_bind_ctx *c, embi_str key, const decls *d)
+/* The cache of el's kind: 0 for an element in a document, 1 for the others. */
+static uint32_t cache_of(const embi_element *el)
+{
+    return (el->base.flags & EMBI_NF_CONNECTED) != 0 ? 0u : 1u;
+}
+
+static void cache_fill(embi_bind_ctx *c, uint32_t which, embi_str key, const decls *d)
 {
     size_t total = sizeof(style_cache) + (size_t)(d->n + 1) * sizeof(decl) + key.len + 1;
     for (uint32_t i = 0; i < d->n; i++) {
         total += (size_t)d->items[i].name.len + d->items[i].value.len;
     }
     total = (total + 7) & ~(size_t)7;
-    style_cache *old = c->style_cache;
+    style_cache *old = c->style_cache[which];
     style_cache *sc = old ? old->spare : nullptr;
     if (sc && sc->size < total) {
         embi_free(sc, sc->size);
@@ -279,7 +291,7 @@ static void cache_fill(embi_bind_ctx *c, embi_str key, const decls *d)
         old->spare = nullptr;
         sc->spare = old;
     }
-    c->style_cache = sc;
+    c->style_cache[which] = sc;
 }
 
 static decls inline_decls(embi_bind_ctx *c, embi_bind_obj *self)
@@ -293,17 +305,20 @@ static decls inline_decls(embi_bind_ctx *c, embi_bind_obj *self)
         return (decls){nullptr, 0};
     }
     embi_str text = embi_bind_utf8(c, a->value);
-    const style_cache *sc = c->style_cache;
-    if (sc && sc->key_len == text.len && (text.len == 0 || SDL_memcmp(sc->key, text.ptr, text.len) == 0)) {
-        /* a copy of the item array: callers edit it in place */
-        decl *items = (decl *)embi_bind_alloc(c, (size_t)(sc->n + 1) * sizeof(decl));
-        if (sc->n) {
-            SDL_memcpy(items, sc->items, (size_t)sc->n * sizeof(decl));
+    for (uint32_t i = 0; i < 2; i++) {
+        const style_cache *sc = c->style_cache[i];
+        if (sc && sc->key_len == text.len && (text.len == 0 || SDL_memcmp(sc->key, text.ptr, text.len) == 0)) {
+            c->style_cache_hits++;
+            /* a copy of the item array: callers edit it in place */
+            decl *items = (decl *)embi_bind_alloc(c, (size_t)(sc->n + 1) * sizeof(decl));
+            if (sc->n) {
+                SDL_memcpy(items, sc->items, (size_t)sc->n * sizeof(decl));
+            }
+            return (decls){items, sc->n};
         }
-        return (decls){items, sc->n};
     }
     decls d = parse_decls(c, text);
-    cache_fill(c, text, &d);
+    cache_fill(c, cache_of(el), text, &d);
     return d;
 }
 
@@ -343,10 +358,10 @@ static void write_decls(embi_bind_ctx *c, embi_bind_obj *self, const decls *d)
     }
     embi_str s = {text, (uint32_t)w};
     embi_dstr v = w ? embi_bind_tmp_utf8(c, s) : embi_dstr_empty();
-    (void)embi_el_set_attribute(el, STYLE_ATTR, v);
+    embi_el_set_attribute_plain(el, STYLE_ATTR, v);
     if (w) {
         /* prime the cache with what was written (re-reading the text gives the same declarations) */
-        cache_fill(c, s, d);
+        cache_fill(c, cache_of(el), s, d);
     }
 }
 
@@ -538,9 +553,13 @@ static bool decl_valid(embi_bind_ctx *c, embi_str name, embi_str value, bool imp
     return ok;
 }
 
-static void set_property(embi_bind_ctx *c, embi_bind_obj *self, embi_str name, embi_str value, bool important)
+/* canonical: name is a property name as the table spells it (lowercase), so canon_name would copy it unchanged. */
+static void set_property(embi_bind_ctx *c, embi_bind_obj *self, embi_str name, embi_str value, bool important,
+                         bool canonical)
 {
-    name = canon_name(c, name);
+    if (!canonical) {
+        name = canon_name(c, name);
+    }
     if (name.len == 0) {
         return;
     }
@@ -587,7 +606,7 @@ void embi_impl_CSSStyleDeclaration_setProperty(embi_bind_ctx *c, embi_bind_obj *
         }
         important = true;
     }
-    set_property(c, self, embi_bind_utf8(c, a0), embi_bind_utf8(c, a1), important);
+    set_property(c, self, embi_bind_utf8(c, a0), embi_bind_utf8(c, a1), important, false);
 }
 
 embi_dstr embi_impl_CSSStyleDeclaration_removeProperty(embi_bind_ctx *c, embi_bind_obj *self, embi_dstr a0)
@@ -627,5 +646,5 @@ void embi_impl_CSSStyleDeclaration_cssprop_set(embi_bind_ctx *c, embi_bind_obj *
         return;
     }
     embi_str name = {embi_css_prop_names[idx], (uint32_t)SDL_strlen(embi_css_prop_names[idx])};
-    set_property(c, self, name, embi_bind_utf8(c, v), false);
+    set_property(c, self, name, embi_bind_utf8(c, v), false, true);
 }
