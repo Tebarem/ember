@@ -1,7 +1,8 @@
 /*
  * MutationObserver core (W6d, src/dom/mutation.c), part 2: transient registered observers, the attribute filter with a
  * namespaced attribute, normalize() record order, replaceChild's reference child, insertion without a removal record,
- * the bounded memory of held nodes across repeated delivery, and a held CDATASection across a release.
+ * the bounded memory of held nodes across repeated delivery, a held CDATASection across a release, and the record and
+ * transient registrations of a fragment emptied by an insertion.
  */
 #include "emb_test.h"
 
@@ -478,6 +479,82 @@ EMB_TEST(mut_release_keeps_the_cdata_flag_and_frees_an_unreferenced_cdata_node)
         EMB_CHECK_EQ_INT(deliver(d, &mo), 2);
     }
     EMB_CHECK_EQ_INT((long long)embi_slab_live_blocks(d->slab), (long long)base);
+    (void)embi_mo_disconnect(&mo);
+    embi_mut_release(d, nullptr, nullptr);
+    embi_document_free(d);
+}
+
+/* Inserting a DocumentFragment empties it: the fragment gets a childList record that removes its children (DOM Standard,
+ * insert step 4), before the parent's record that adds them, also when the insertion suppresses observers (replace all). */
+EMB_TEST(mut_inserting_a_fragment_queues_the_removal_of_its_children_on_the_fragment)
+{
+    embi_document *d = embi_document_new(true);
+    embi_element *root = page(d);
+    embi_node *frag = embi_new_fragment(d);
+    embi_element *a = mk(d, "a");
+    embi_element *b = mk(d, "b");
+    (void)embi_append_child(frag, &a->base);
+    (void)embi_append_child(frag, &b->base);
+    embi_mo mo = {0};
+    embi_mo_opts o = child_opts();
+    (void)embi_mo_observe(&mo, d, frag, &o);
+    (void)embi_mo_observe(&mo, d, &root->base, &o);
+    (void)embi_append_child(&root->base, frag);
+    embi_mrec *recs = nullptr;
+    uint32_t n = embi_mo_take_records(&mo, &recs);
+    EMB_CHECK_EQ_INT(n, 2);
+    if (n == 2) {
+        EMB_CHECK(recs[0].type == EMBI_MR_CHILD_LIST && recs[0].target == frag);
+        EMB_CHECK_EQ_INT(recs[0].nadded, 0);
+        EMB_CHECK_EQ_INT(recs[0].nremoved, 2);
+        EMB_CHECK(recs[0].nremoved == 2 && recs[0].removed[0] == &a->base && recs[0].removed[1] == &b->base);
+        EMB_CHECK(recs[0].prev == nullptr && recs[0].next == nullptr);
+        EMB_CHECK(recs[1].target == &root->base && recs[1].nadded == 2 && recs[1].nremoved == 0);
+    }
+    embi_mrec_free_all(recs, n);
+    /* replaceChildren: the parent's record is one for the whole change, and the fragment still gets its own. */
+    embi_node *frag2 = embi_new_fragment(d);
+    embi_element *c = mk(d, "c");
+    (void)embi_append_child(frag2, &c->base);
+    (void)embi_mo_observe(&mo, d, frag2, &o);
+    (void)embi_replace_all(&root->base, frag2);
+    n = embi_mo_take_records(&mo, &recs);
+    EMB_CHECK_EQ_INT(n, 2);
+    if (n == 2) {
+        EMB_CHECK(recs[0].target == frag2 && recs[0].nremoved == 1 && recs[0].removed[0] == &c->base);
+        EMB_CHECK(recs[1].target == &root->base && recs[1].nadded == 1 && recs[1].nremoved == 2);
+    }
+    embi_mrec_free_all(recs, n);
+    /* An empty fragment inserts nothing and queues nothing. */
+    (void)embi_append_child(&root->base, frag2);
+    EMB_CHECK_EQ_INT(embi_mo_take_records(&mo, &recs), 0);
+    (void)embi_mo_disconnect(&mo);
+    embi_mut_release(d, nullptr, nullptr);
+    embi_document_free(d);
+}
+
+/* A subtree observer of a fragment gets transient registrations on the children an insertion takes out of it (DOM
+ * Standard remove, step 18, which the suppress observers flag does not skip): it sees their changes until it is
+ * notified. */
+EMB_TEST(mut_inserting_a_fragment_makes_transient_registrations_for_its_observer)
+{
+    embi_document *d = embi_document_new(true);
+    embi_element *root = page(d);
+    embi_node *frag = embi_new_fragment(d);
+    embi_element *a = mk(d, "a");
+    (void)embi_append_child(frag, &a->base);
+    embi_mo mo = {0};
+    embi_mo_opts o = {0};
+    o.attributes = true;
+    o.subtree = true;
+    (void)embi_mo_observe(&mo, d, frag, &o);
+    (void)embi_append_child(&root->base, frag);
+    (void)embi_el_set_attribute(a, S("k"), embi_dstr_from_utf8(d->slab, S("1")));
+    embi_mrec *recs = nullptr;
+    uint32_t n = embi_mo_take_records(&mo, &recs);
+    EMB_CHECK_EQ_INT(n, 1);
+    EMB_CHECK(n == 1 && recs[0].type == EMBI_MR_ATTRIBUTES && recs[0].target == &a->base);
+    embi_mrec_free_all(recs, n);
     (void)embi_mo_disconnect(&mo);
     embi_mut_release(d, nullptr, nullptr);
     embi_document_free(d);

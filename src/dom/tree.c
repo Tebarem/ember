@@ -383,6 +383,26 @@ static bool detach_impl(embi_node *node, bool record)
     return detach_ex(node, record, true);
 }
 
+/* The children of fragment, first and its next siblings, were just taken out of it by an insertion: their transient
+ * registrations, then the fragment's childList record that removes them. The DOM Standard (insert, step 4) queues that
+ * record whether or not the insertion suppresses observers. Called before the children are adopted, so the record
+ * belongs to the fragment's document. */
+static void fragment_removed(embi_node *fragment, embi_node *first)
+{
+    uint32_t n = 0;
+    for (embi_node *c = first; c; c = c->next) {
+        n++;
+    }
+    embi_node **kids = embi_alloc((size_t)n * sizeof *kids);
+    uint32_t k = 0;
+    for (embi_node *c = first; c; c = c->next) {
+        kids[k++] = c;
+    }
+    embi_mut_removed(fragment, kids, n);
+    embi_mut_childlist(fragment, nullptr, nullptr, kids, n, nullptr, nullptr);
+    embi_free(kids, (size_t)n * sizeof *kids);
+}
+
 /* Inserts node (a single node, or the children of a fragment) before child, without validity
  * checks. The caller has already validated the insertion. record: queue the childList record of the insertion.
  * replaced (when not nullptr) is the node that the insertion replaces (already detached): the same record reports it
@@ -416,6 +436,9 @@ static void insert_node(embi_node *parent, embi_node *node, embi_node *child, bo
         }
         if (node->wrapper != nullptr || (node->flags & EMBI_NF_HELD) != 0 || ((embi_fragment *)node)->host != nullptr) {
             embi_notify_children(node, nullptr, nullptr, first, last);
+            if (embi_mut_watched(node)) {
+                fragment_removed(node, first); /* (an observer can only watch a fragment that is seen) */
+            }
         } else {
             g_unreported_fragment_moves++; /* no one can see the fragment (see embi_observer) */
         }
