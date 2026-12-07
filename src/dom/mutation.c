@@ -535,11 +535,20 @@ void embi_mut_touch(embi_document *doc)
     m->touched = true;
 }
 
+/* The nodes embi_mut_release marked, so that it clears every mark it set: a held node that moved to another document is
+ * marked here but is in that document's held list, and a mark left on it would read as EMBI_NF_STYLE_UNDER. */
+typedef struct marks {
+    embi_node **v;
+    uint32_t n, cap;
+} marks;
+
 /* Marks a held node that a live reference reaches (embi_mut_release). */
 static void mark_node(void *mctx, embi_node *n)
 {
-    (void)mctx;
-    if (n && (n->flags & EMBI_NF_HELD)) {
+    if (n && (n->flags & EMBI_NF_HELD) && (n->flags & NF_MARK) == 0) {
+        marks *mk = mctx;
+        mk->v = grow(mk->v, &mk->cap, mk->n + 1u, sizeof *mk->v);
+        mk->v[mk->n++] = n;
         n->flags |= NF_MARK;
     }
 }
@@ -554,29 +563,30 @@ void embi_mut_release(embi_document *doc, embi_mut_refs_fn extra, void *ctx)
     if (m->nheld == 0) {
         return;
     }
+    marks mk = {nullptr, 0, 0};
     for (uint32_t i = 0; i < m->nmos; i++) {
         embi_mo *mo = m->mos[i];
         for (uint32_t j = 0; j < mo->nregs; j++) {
-            mark_node(nullptr, mo->regs[j].node);
+            mark_node(&mk, mo->regs[j].node);
         }
         for (uint32_t j = 0; j < mo->nrecs; j++) {
             const embi_mrec *r = &mo->recs[j];
-            mark_node(nullptr, r->target);
-            mark_node(nullptr, r->prev);
-            mark_node(nullptr, r->next);
+            mark_node(&mk, r->target);
+            mark_node(&mk, r->prev);
+            mark_node(&mk, r->next);
             for (uint32_t k = 0; k < r->nadded; k++) {
-                mark_node(nullptr, r->added[k]);
+                mark_node(&mk, r->added[k]);
             }
             for (uint32_t k = 0; k < r->nremoved; k++) {
-                mark_node(nullptr, r->removed[k]);
+                mark_node(&mk, r->removed[k]);
             }
         }
     }
     for (uint32_t i = 0; i < m->ntrans; i++) {
-        mark_node(nullptr, m->trans[i].reg.node);
+        mark_node(&mk, m->trans[i].reg.node);
     }
     if (extra) {
-        extra(ctx, mark_node, nullptr);
+        extra(ctx, mark_node, &mk);
     }
     /* Split the held list: the marked nodes stay, the others are released. */
     uint32_t total = m->nheld;
@@ -594,6 +604,10 @@ void embi_mut_release(embi_document *doc, embi_mut_refs_fn extra, void *ctx)
         }
     }
     m->nheld = w;
+    for (uint32_t i = 0; i < mk.n; i++) {
+        mk.v[i]->flags &= (uint8_t)~NF_MARK; /* (the marked nodes of other documents' lists) */
+    }
+    free_arr(mk.v, mk.cap, sizeof *mk.v);
     /* The detached top of each released node, each once, found before anything is freed. A top that is attached, a
      * document or a fragment (its owner frees it) is left alone. */
     embi_node **roots = embi_alloc((size_t)total * sizeof *roots);

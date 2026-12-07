@@ -484,6 +484,43 @@ EMB_TEST(mut_release_keeps_the_cdata_flag_and_frees_an_unreferenced_cdata_node)
     embi_document_free(d);
 }
 
+/* A release clears every mark it sets, also on a held node that another document's held list has (it was held there, then
+ * adopted): the mark shares its bit with EMBI_NF_STYLE_UNDER, which the style pass reads. */
+EMB_TEST(mut_release_leaves_no_mark_on_a_node_held_by_another_document)
+{
+    embi_document *db = embi_document_new(true);
+    embi_document *da = embi_document_new(true);
+    embi_element *rb = page(db);
+    embi_element *ra = page(da);
+    embi_mo mb = {0};
+    embi_mo ma = {0};
+    embi_mo_opts o = child_opts();
+    (void)embi_mo_observe(&mb, db, &rb->base, &o);
+    (void)embi_mo_observe(&ma, da, &ra->base, &o);
+    embi_element *x = mk(db, "x");
+    (void)embi_append_child(&rb->base, &x->base);
+    (void)embi_remove_child(&rb->base, &x->base); /* held in db's list: B's removal record refers to it */
+    EMB_CHECK((x->base.flags & EMBI_NF_HELD) != 0);
+    (void)embi_append_child(&ra->base, &x->base); /* adopted into da: A's record refers to it too */
+    EMB_CHECK(x->base.doc == da);
+    embi_mut_touch(da);
+    embi_mut_release(da, nullptr, nullptr);
+    EMB_CHECK((x->base.flags & EMBI_NF_MUT_MARK) == 0);
+    EMB_CHECK((x->base.flags & EMBI_NF_HELD) != 0);
+    EMB_CHECK_EQ_INT(deliver(da, &ma), 1);
+    EMB_CHECK_EQ_INT(deliver(db, &mb), 2);
+    EMB_CHECK((x->base.flags & EMBI_NF_MUT_MARK) == 0);
+    EMB_CHECK(x->base.parent == &ra->base);
+    (void)embi_mo_disconnect(&ma);
+    (void)embi_mo_disconnect(&mb);
+    embi_mut_touch(db);
+    embi_mut_release(db, nullptr, nullptr);
+    embi_mut_touch(da);
+    embi_mut_release(da, nullptr, nullptr);
+    embi_document_free(db);
+    embi_document_free(da);
+}
+
 /* Inserting a DocumentFragment empties it: the fragment gets a childList record that removes its children (DOM Standard,
  * insert step 4), before the parent's record that adds them, also when the insertion suppresses observers (replace all). */
 EMB_TEST(mut_inserting_a_fragment_queues_the_removal_of_its_children_on_the_fragment)
