@@ -497,10 +497,13 @@ void embi_style_match_cache_clear(embi_style_engine *e)
         const uint32_t i = e->mcache_filled[k];
         if (e->mcache[i].s != nullptr) {
             const embi_style *s = e->mcache[i].s, *par = e->mcache[i].parent;
+            const embi_custom_map *pm = e->mcache[i].pcustom;
             e->mcache[i].s = nullptr;
             e->mcache[i].parent = nullptr;
+            e->mcache[i].pcustom = nullptr;
             embi_style_unref(e, s);
             embi_style_unref(e, par);
+            embi_style_custom_unref(e, pm);
         }
     }
     e->nmcache_filled = 0;
@@ -585,6 +588,7 @@ void embi_style_engine_destroy(embi_style_engine *e)
     embi_style_vblocks_free(e);
     embi_hashmap_free(&e->gtab);
     embi_hashmap_free(&e->stab);
+    embi_style_custom_free_all(e);
     embi_hashmap_free(&e->ctab);
     embi_hashmap_free(&e->cvtab);
     embi_hashmap_free(&e->cvown);

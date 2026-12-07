@@ -307,9 +307,11 @@ static void mcache_put(embi_style_engine *e, const embi_sctx *sc, const embi_ele
                        const embi_style *s)
 {
     embi_mcache_slot *m = &e->mcache[slot];
+    embi_style_custom_ref(sc->pcustom); /* (the key holds its map: a freed one's address may be another map's) */
     if (m->s != nullptr) {
         embi_style_unref(e, m->s);
         embi_style_unref(e, m->parent);
+        embi_style_custom_unref(e, m->pcustom);
     } else {
         e->mcache_filled[e->nmcache_filled++] = (uint8_t)slot;
     }
@@ -465,10 +467,12 @@ void embi_style_cswap_clear(embi_style_engine *e)
     for (uint32_t i = 0; i < e->ncswap; i++) {
         embi_cswap_slot *z = &e->cswap[e->cswap_used[i]];
         const embi_style *a = z->old, *b = z->nw;
+        const embi_custom_map *pm = z->pcustom;
         z->old = z->nw = nullptr;
         z->pcustom = nullptr;
         embi_style_unref(e, a);
         embi_style_unref(e, b);
+        embi_style_custom_unref(e, pm);
     }
     e->ncswap = 0;
 }
@@ -494,9 +498,11 @@ static const embi_style *swap_memo(embi_style_engine *e, embi_docstate *ds, cons
     }
     const embi_custom_map *nc = make != nullptr ? make(e, s, map, changed) : map;
     const embi_style *style = embi_style_intern_swap(e, s, nc);
+    embi_style_custom_ref(map); /* (the key holds its map: a freed one's address may be another map's) */
     if (z->old != nullptr) {
         embi_style_unref(e, z->old);
         embi_style_unref(e, z->nw);
+        embi_style_custom_unref(e, z->pcustom);
     } else {
         e->cswap_used[e->ncswap++] = (uint16_t)slot;
     }
@@ -1086,6 +1092,7 @@ static void share_slot_drop(embi_style_engine *e, embi_share_slot *z)
         embi_style_unref(e, z->s);
         embi_style_unref(e, z->parent);
     }
+    embi_style_custom_unref(e, z->pcustom);
     share_pseudos_drop(e, z);
     memset(z, 0, sizeof *z);
 }
@@ -1203,6 +1210,7 @@ const embi_style *embi_style_enter_element(embi_style_engine *e, embi_docstate *
             if (z->s == nullptr && z->pfinal == nullptr) {
                 e->share_filled[e->nshare_filled++] = (uint16_t)slot; /* (a slot is listed once: it is never emptied but by a clear) */
             }
+            embi_style_custom_ref(pmap); /* (the key holds its map: a freed one's address may be another map's) */
             share_slot_drop(e, z);
             e->share_used = true;
             embi_style_ref(owned);
@@ -1313,10 +1321,12 @@ const embi_style *embi_style_enter_own_custom(embi_style_engine *e, embi_docstat
     embi_style_gather_attr(e, sc, el);
     embi_style_cascade_custom(e, sc);
     if (!sc->attr_custom || !sc->custom_decl || sc->custom_passthrough || ownc_hash(sc) != r->chash) {
+        embi_style_custom_release(e, sc->ccustom); /* (no style took the map) */
         return nullptr; /* (the walk restyles el in full, which takes the cascade again) */
     }
     const uint64_t changed = map_diff(old->custom, sc->ccustom);
     if ((changed & r->vval) != 0) {
+        embi_style_custom_release(e, sc->ccustom);
         return nullptr; /* its values read a name whose entry changed */
     }
     /* The vrefs of the full cascade (style_vrefs): the names the custom properties and the values looked up, and those
@@ -1350,7 +1360,8 @@ static void clear_pseudos(embi_style_engine *e, embi_docstate *ds)
 typedef struct resolve_frame {
     embi_element *el;
     const embi_style *style;
-    const embi_custom_map *map, *omap; /* the element's custom map, and the one it had before the pass */
+    const embi_custom_map *map, *omap; /* the element's custom map, and the one it had before the pass (a reference: the
+                                        * element's old style, which may have held it, is released by its restyle) */
     uint64_t child_anc;   /* the ancestor chain of this element's children */
     embi_node *next;      /* the next child to visit */
 } resolve_frame;
@@ -1379,6 +1390,7 @@ static void resolve_subtree(embi_style_engine *e, embi_docstate *ds, embi_elemen
     uint64_t ident = embi_style_identities(ds, root, &rootanc);
     const embi_custom_map *imap = e->init != nullptr ? e->init->custom : nullptr;
     const embi_custom_map *romap = embi_style_map_of(root->style, imap);
+    embi_style_custom_ref(romap);
     const bool rhad = root->style != nullptr;
     const embi_style *rs = embi_style_enter_element(e, ds, root, e->init, imap, imap, true, 0, ident);
     embi_bloom_push(&e->bloom, root);
@@ -1398,6 +1410,7 @@ static void resolve_subtree(embi_style_engine *e, embi_docstate *ds, embi_elemen
         }
         if (c == nullptr) {
             embi_bloom_pop(&e->bloom, top->el);
+            embi_style_custom_unref(e, top->omap);
             n--;
             continue;
         }
@@ -1408,6 +1421,7 @@ static void resolve_subtree(embi_style_engine *e, embi_docstate *ds, embi_elemen
         uint64_t canc = 0;
         uint64_t cident = embi_style_identities(ds, ce, &canc);
         const embi_custom_map *pmap = top->map, *comap = embi_style_map_of(ce->style, top->omap);
+        embi_style_custom_ref(comap);
         const bool had = ce->style != nullptr;
         const embi_style *cs = embi_style_enter_element(e, ds, ce, parent, pmap, top->omap, false, anc, cident);
         if (n == cap) {

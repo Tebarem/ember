@@ -558,6 +558,53 @@ EMB_TEST(fuzz_custom_property_changes_equal_full)
     embi_incr_set_verify(0);
 }
 
+/* A drag over new values of a custom property (a splitter's --left, set on the shell on every move) makes a new custom
+ * property map for the shell and for each descendant that declares custom properties of its own. A map goes with the
+ * last style that holds it, so the live maps and the engine's memory stay bounded however many values the drag passes. */
+static const char *k_cmpage =
+    "<html><body><div id=ws class=ws><div class=row><div class=panel><p class=uses>a</p><p>b</p></div><div class=split>"
+    "</div><div class=panel><div class=derive><span class=usesx>c</span></div></div></div></div></body></html>";
+static const char *k_cmcss =
+    ":root{--c0:#100;--c1:#110;--c2:#120;--c3:#130;--c4:#140;--c5:#150;--c6:#160;--c7:#170;--c8:#180;--c9:#190;"
+    "--d0:1px;--d1:2px;--d2:3px;--d3:4px;--d4:5px;--d5:6px;--d6:7px;--d7:8px;--d8:9px;--d9:10px;"
+    "--f0:a;--f1:b;--f2:c;--f3:d;--f4:e;--f5:f;--f6:g;--f7:h;--f8:i;--f9:j} "
+    ".row{display:grid;grid-template-columns:var(--left, 260px) 4px minmax(0, 1fr)} .panel{color:var(--c3)} "
+    ".uses{width:var(--left)} .derive{--x:calc(var(--left) + 1px)} .usesx{margin-left:var(--x)} .split{width:4px}";
+
+EMB_TEST(custom_property_drag_frees_the_maps_it_leaves)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    fx f = make(k_cmpage, k_cmcss);
+    embi_style_track(f.eng, f.doc, true);
+    (void)drag_resolve(&f);
+    embi_element *ws = by_id(&f, "ws");
+    char st[64];
+    for (int i = 0; i < 8; i++) {
+        SDL_snprintf(st, sizeof st, "--left:%dpx", 200 + i);
+        set_attr(&f, ws, "style", st);
+        (void)drag_resolve(&f);
+    }
+    embi_style_stats a;
+    embi_style_engine_stats(f.eng, &a);
+    const int n = 400;
+    for (int i = 0; i < n; i++) {
+        SDL_snprintf(st, sizeof st, "--left:%dpx", 300 + i); /* a new value every move */
+        set_attr(&f, ws, "style", st);
+        (void)drag_resolve(&f);
+    }
+    embi_style_stats b;
+    embi_style_engine_stats(f.eng, &b);
+    SDL_Log("custom maps %u -> %u, map bytes %zu -> %zu, arena %zu -> %zu (%.0f bytes per value)", a.custom_maps,
+            b.custom_maps, a.bytes, b.bytes, a.arena_bytes, b.arena_bytes,
+            (double)(b.arena_bytes - a.arena_bytes) / n);
+    EMB_CHECK(b.custom_maps <= a.custom_maps);
+    EMB_CHECK(b.bytes <= a.bytes + 1024);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    embi_incr_set_verify(0);
+}
+
 /* A restyle that computes the same custom properties again gives the same custom property map, so a child that only
  * inherits keeps its style object. */
 EMB_TEST(equal_custom_properties_keep_the_style_objects)

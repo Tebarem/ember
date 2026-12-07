@@ -1,7 +1,7 @@
 /*
  * Interning of computed values, style groups and styles (W2d). Values are canonicalized by their
  * serialization, so equal computed values share one pointer, and groups and styles are interned by
- * the pointers they hold. Groups and styles are reference counted; the arena that holds the values
+ * the pointers they hold. Groups, styles and custom property maps are reference counted; the arena that holds the values
  * lives as long as the engine. Animated values live in value blocks (vblock.c), which the groups pointing into them pin.
  */
 #include "style_int.h"
@@ -151,14 +151,84 @@ const embi_value *embi_style_canon(embi_style_engine *e, const embi_value *v)
     return nv;
 }
 
-embi_custom_map *embi_style_custom_alloc(embi_style_engine *e, uint32_t n)
+static size_t custom_size(uint32_t n)
 {
-    size_t sz = sizeof(embi_custom_map) + (size_t)n * sizeof(embi_cust_entry);
-    embi_custom_map *m = embi_arena_alloc(&e->arena, sz, 8);
+    return sizeof(embi_custom_map) + (size_t)n * sizeof(embi_cust_entry);
+}
+
+/* The key in ctab of a map with n entries whose parts sum to sum. */
+static uint64_t custom_key(uint64_t sum, uint32_t n)
+{
+    return embi_hash64(sum ^ (0x63757374ull << 32) ^ n);
+}
+
+static embi_custom_map *custom_alloc(embi_style_engine *e, uint32_t n, uint64_t sum)
+{
+    embi_custom_map *m = embi_alloc(custom_size(n));
     m->n = n;
+    m->refs = 0;
+    m->sum = sum;
+    m->prev = nullptr;
+    m->next = e->custom_live;
+    if (m->next != nullptr) {
+        m->next->prev = m;
+    }
+    e->custom_live = m;
     e->ncustom++;
-    e->custom_bytes += sz;
+    e->custom_bytes += custom_size(n);
     return m;
+}
+
+static void custom_free(embi_style_engine *e, embi_custom_map *m)
+{
+    (void)embi_hashmap_remove_if(&e->ctab, custom_key(m->sum, m->n), (uint64_t)(uintptr_t)m);
+    if (e->mdiff_x == m || e->mdiff_y == m) {
+        e->mdiff_x = e->mdiff_y = nullptr; /* (the sharing cache's last compare: the address may be another map's next) */
+        e->mdiff = 0;
+    }
+    if (m->prev != nullptr) {
+        m->prev->next = m->next;
+    } else {
+        e->custom_live = m->next;
+    }
+    if (m->next != nullptr) {
+        m->next->prev = m->prev;
+    }
+    e->ncustom--;
+    e->custom_bytes -= custom_size(m->n);
+    embi_free(m, custom_size(m->n));
+}
+
+void embi_style_custom_ref(const embi_custom_map *map)
+{
+    if (map != nullptr) {
+        ((embi_custom_map *)map)->refs++;
+    }
+}
+
+void embi_style_custom_unref(embi_style_engine *e, const embi_custom_map *map)
+{
+    embi_custom_map *m = (embi_custom_map *)map;
+    if (m != nullptr) {
+        EMBI_ASSERT(m->refs > 0);
+        if (--m->refs == 0) {
+            custom_free(e, m);
+        }
+    }
+}
+
+void embi_style_custom_release(embi_style_engine *e, const embi_custom_map *map)
+{
+    if (map != nullptr && map->refs == 0) {
+        custom_free(e, (embi_custom_map *)map);
+    }
+}
+
+void embi_style_custom_free_all(embi_style_engine *e)
+{
+    while (e->custom_live != nullptr) {
+        custom_free(e, e->custom_live);
+    }
 }
 
 /* CF1: interning of custom property maps. Two token lists are equal when every field of every token is (the strings by
@@ -223,7 +293,6 @@ static embi_str str_own(embi_style_engine *e, embi_str s)
     }
     char *d = embi_arena_alloc(&e->arena, s.len, 1);
     memcpy(d, s.ptr, s.len);
-    e->custom_bytes += s.len;
     return (embi_str){d, s.len};
 }
 
@@ -233,7 +302,6 @@ static const embi_css_cv *cvs_own(embi_style_engine *e, const embi_css_cv *p, ui
         return nullptr;
     }
     embi_css_cv *d = embi_arena_alloc(&e->arena, sizeof(embi_css_cv) * n, 8);
-    e->custom_bytes += sizeof(embi_css_cv) * n;
     for (uint32_t i = 0; i < n; i++) {
         d[i] = p[i];
         d[i].tok.value = str_own(e, p[i].tok.value);
@@ -333,7 +401,7 @@ static const embi_custom_map *custom_intern(embi_style_engine *e, const embi_cus
         }
         c = buf;
     }
-    const uint64_t h = embi_hash64(acc ^ (0x63757374ull << 32) ^ n);
+    const uint64_t h = custom_key(acc, n);
     uint64_t found = 0;
     const embi_custom_map *res = nullptr;
     if (embi_hashmap_get(&e->ctab, h, &found)) {
@@ -347,8 +415,7 @@ static const embi_custom_map *custom_intern(embi_style_engine *e, const embi_cus
         }
     }
     if (res == nullptr) {
-        embi_custom_map *m = embi_style_custom_alloc(e, n);
-        m->sum = acc;
+        embi_custom_map *m = custom_alloc(e, n, acc);
         memcpy(m->e, c, sizeof(embi_cust_entry) * n);
         if (found == 0) {
             embi_hashmap_put(&e->ctab, h, (uint64_t)(uintptr_t)m);
@@ -555,6 +622,7 @@ embi_style *embi_style_intern_flags(embi_style_engine *e, const embi_style_group
     if (!taken) {
         embi_hashmap_insert_new(&e->stab, h, (uint64_t)(uintptr_t)s);
     }
+    embi_style_custom_ref(custom);
     e->nstyles++;
     e->style_bytes += sz;
     return s;
@@ -600,6 +668,7 @@ const embi_style *embi_style_intern_swap_v(embi_style_engine *e, const embi_styl
     if (!taken) {
         embi_hashmap_insert_new(&e->stab, h, (uint64_t)(uintptr_t)s);
     }
+    embi_style_custom_ref(custom);
     e->nstyles++;
     e->style_bytes += sz;
     return s;
@@ -634,6 +703,7 @@ void embi_style_unref(embi_style_engine *e, const embi_style *s)
             }
         }
     }
+    embi_style_custom_unref(e, s->custom);
     size_t sz = sizeof(embi_style) + (size_t)ng * sizeof(void *);
     e->nstyles--;
     e->style_bytes -= sz;

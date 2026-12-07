@@ -607,6 +607,7 @@ static void push_frame(pwalk *w, embi_element *el, const embi_style *style, cons
     f->kids_reset = kids_reset;
     f->map = map;
     f->omap = omap;
+    embi_style_custom_ref(omap); /* (its children compare their old maps with it after its old style is released) */
     f->cmode = false;
     f->sout = false;
     /* (a child that takes a changed property with inherit is restyled, and the marks do not name it: no skipping then) */
@@ -639,6 +640,7 @@ static void pop_frame(pwalk *w)
     if (w->nlit == w->n) {
         w->nlit--;
     }
+    embi_style_custom_unref(w->e, w->st[w->n - 1].omap);
     w->n--;
 }
 
@@ -722,6 +724,7 @@ static void walk_root(pwalk *w, embi_element *root)
     const embi_custom_map *romap = embi_style_map_of(rs, imap), *rmap = romap;
     bool changed = false, rcustom = false, rreset = false;
     uint64_t rmask = 0;
+    const embi_style *rold = nullptr;
     if (force) {
         const embi_style *old = rs;
         if (old != nullptr) {
@@ -734,12 +737,13 @@ static void walk_root(pwalk *w, embi_element *root)
         changed = rs != old || rmap != romap;
         rcustom = changed && custom_only(old, rs, romap, rmap, &rmask, &rreset);
         ds->custom_widened += rcustom && rreset ? 1u : 0u;
-        embi_style_unref(e, old);
+        rold = old; /* (released once the frame holds its map, romap) */
     }
     bool all = (fl & (EMBI_IVD_DESC | EMBI_IVD_KIDSDEEP)) != 0;
     bool kinval = all || (fl & (EMBI_IVD_KIDS | EMBI_IVD_KIDSDEEP)) != 0;
     bool kids = changed || kinval;
     if (!kids && (fl & EMBI_IVD_SUB) == 0) {
+        embi_style_unref(e, rold);
         return;
     }
     w->n = 0;
@@ -748,6 +752,7 @@ static void walk_root(pwalk *w, embi_element *root)
     w->ncover = 0;
     push_frame(w, root, rs, rmap, romap, true, embi_style_mix(0, rootanc), kids, all, kinval, rcustom,
                rmask, rreset);
+    embi_style_unref(e, rold);
     while (w->n > 0) {
         pframe *top = &w->st[w->n - 1];
         embi_node *c = top->next;
@@ -797,6 +802,7 @@ static void walk_root(pwalk *w, embi_element *root)
         const embi_custom_map *pmap = top->map, *comap = embi_style_map_of(cs, top->omap), *cmap = comap;
         bool cchanged = false, ccustom = false, csout = false, creset = false;
         uint64_t cmask = 0;
+        const embi_style *cold = nullptr;
         /* Only custom properties of the parent changed for el (properties it does not read changed too, unless it takes one
          * with inherit): its values stay when it reads none of the changed names. */
         const bool ckept = cforce && !cown && top->kids_custom && (cf & EMBI_IVD_ANIM) == 0 &&
@@ -850,18 +856,20 @@ static void walk_root(pwalk *w, embi_element *root)
                 ccustom = cchanged && custom_only(old, cs, comap, cmap, &cmask, &creset);
                 ds->custom_widened += ccustom && creset ? 1u : 0u;
             }
-            embi_style_unref(e, old);
+            cold = old; /* (released once the frame holds its map, comap) */
         } else {
             cmap = embi_style_map_of(cs, pmap); /* (the parent's map stayed: it is comap) */
         }
         bool ckinval = call || (cf & (EMBI_IVD_KIDS | EMBI_IVD_KIDSDEEP)) != 0;
         bool ckids = cchanged || ckinval;
         if (!ckids && (cf & EMBI_IVD_SUB) == 0) {
+            embi_style_unref(e, cold);
             continue; /* restyled, nothing changed for its children and nothing below is marked */
         }
         push_frame(w, ce, cs, cmap, comap, lit, lit ? embi_style_mix(anc, canc) : 0, ckids, call,
                    ckinval, ccustom, cmask, creset);
         w->st[w->n - 1].sout = csout;
+        embi_style_unref(e, cold);
     }
 }
 

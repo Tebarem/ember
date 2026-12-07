@@ -138,12 +138,17 @@ typedef struct embi_cust_entry {
     embi_css_slice val;
 } embi_cust_entry;
 
-/* Computed custom properties, sorted by name. Allocated in the engine arena. */
-typedef struct embi_custom_map {
+/* Computed custom properties, sorted by name. Interned (embi_style_custom_intern) and counted by the styles that hold it:
+ * freed with the last of them, so a value that changes on every restyle (a splitter's --left during a drag) does not
+ * grow the engine. The entries' token lists are canonical copies in the engine arena (cust_canon), which stay. */
+typedef struct embi_custom_map embi_custom_map;
+struct embi_custom_map {
     uint32_t n;
-    uint64_t sum; /* the sum of the entries' parts (embi_style_cust_part): the key of its interning */
+    uint32_t refs;                /* the styles that hold the map (embi_style_custom_ref) */
+    uint64_t sum;                 /* the sum of the entries' parts (embi_style_cust_part): the key of its interning */
+    embi_custom_map *prev, *next; /* the engine's live maps (freed with the engine if a style outlives it) */
     embi_cust_entry e[];
-} embi_custom_map;
+};
 
 /* One entry's part of the key of a map (the parts are summed: a map that differs from another in a few entries has the
  * other's sum with their parts taken out and the new ones put in). The tokens of an interned map are canonical, so equal
@@ -527,6 +532,7 @@ struct embi_style_engine {
     embi_hashmap gtab;           /* group hash -> group */
     embi_hashmap stab;           /* style hash -> style */
     embi_hashmap ctab;           /* CF1: content hash -> custom property map (embi_style_custom_intern) */
+    embi_custom_map *custom_live; /* every live custom map (embi_custom_map.prev/next) */
     embi_hashmap cvtab;          /* token list hash -> its canonical copy (embi_cust_canon), the value of map entries */
     embi_hashmap cvown;          /* the canonical copies' addresses -> their lengths */
     embi_hashmap hints;          /* declaration cache: hash -> embi_style_declrec */
@@ -625,9 +631,11 @@ const embi_style_group *embi_style_group_intern(embi_style_engine *e, uint32_t g
 /* A style over the groups and the custom map. Each group carries one reference for this call,
  * which the style takes over (or releases when an equal style already exists). The result is owned
  * by the caller. */
-/* CF1: the custom property map with these n entries (sorted by name): an earlier map with the same names and the same
- * tokens, else a new one in the engine arena. Equal maps are one object, so a restyle that computes the same custom
- * properties again gives the same style (and the descendants that inherit them are not restyled). */
+/* CF1: the custom property map with these n entries (sorted by name): an earlier live map with the same names and the
+ * same tokens, else a new one. Equal maps are one object, so a restyle that computes the same custom properties again
+ * gives the same style (and the descendants that inherit them are not restyled). The result belongs to no one until a
+ * style holds it: pass it to embi_style_intern_flags or embi_style_intern_swap (each style made takes a reference, and
+ * embi_style_unref drops it) before any style is released, or take a reference with embi_style_custom_ref. */
 const embi_custom_map *embi_style_custom_intern(embi_style_engine *e, const embi_cust_entry *ents, uint32_t n);
 /* The same, for entries of which those with the name and the tokens of an entry of ref (an interned map, sorted by name) are
  * canonical already: they are not looked up again (a map built over its parent's takes most of its entries from it). */
@@ -649,7 +657,13 @@ embi_style *embi_style_intern(embi_style_engine *e, const embi_style_group *cons
                               const embi_custom_map *custom);
 void embi_style_ref(const embi_style *s);
 void embi_style_unref(embi_style_engine *e, const embi_style *s);
-embi_custom_map *embi_style_custom_alloc(embi_style_engine *e, uint32_t n);
+/* A reference to a custom map held by something other than a style (nullptr: nothing); the last one frees it. */
+void embi_style_custom_ref(const embi_custom_map *map);
+void embi_style_custom_unref(embi_style_engine *e, const embi_custom_map *map);
+/* Frees an interned map no style took (nothing else may hold it: an interning's result that is not used). */
+void embi_style_custom_release(embi_style_engine *e, const embi_custom_map *map);
+/* Frees the custom maps that are left (a style that outlived its engine). Called by the engine's destroy. */
+void embi_style_custom_free_all(embi_style_engine *e);
 
 /* Contribution of one slot to a group hash. A group hash is the XOR over its slots, so a group that
  * differs from a base group in a few slots is hashed from the base hash in O(changed slots). */
