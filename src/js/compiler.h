@@ -85,6 +85,8 @@ struct cbind {
     bool prebox;          /* block let/const: the block entry stub made the box (stub_pc) */
     uint32_t stub_pc;     /* the SYM_INIT of that stub */
     bool tdz_ref;         /* lexical: a reference of the owner checks it for initialization (resolve pass) */
+    uint32_t head_pc;     /* a name of a for-in/of head pattern: the SYM_INIT before the loop, whose box (the TDZ of the
+                           * head expression) is not the one of an iteration; 0 when none */
     int32_t slot;         /* local slot, assigned by the resolve pass (-1 before, or global) */
     uint32_t init_pc;     /* lexical: pc of the initializing SYM_INIT (0 before it is emitted) */
     embi_js_value import_token; /* BK_IMPORT: the token [module holder, import index] (a constant) */

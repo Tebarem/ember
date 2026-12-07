@@ -130,7 +130,7 @@ static void local_op(const cfunc *f, const cbind *b, uint8_t kind, uint32_t at, 
         if (!b->captured) {
             *op = EMBI_JSOP_PUT_LOC;
         } else if (b->scope == f->root || b->scope == f->vroot ||
-                   (b->prebox && at != b->stub_pc)) {
+                   (b->prebox && at != b->stub_pc && at != b->head_pc)) {
             /* The init block (or the block's entry stub) made this box already, so the
              * declaration stores into it: closures created before it share the box. */
             *op = EMBI_JSOP_PUT_BOX;

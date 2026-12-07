@@ -176,6 +176,30 @@ EMB_TEST(destr_tdz)
     E6_THROWS(e, "let {tz3 = tz3} = {};", "ReferenceError");
     E6_NUM(e, "let [tzA, tzB = tzA] = [4]; tzB", 4);
     E6_NUM(e, "let {ta, tb = ta + 1} = {ta: 2}; tb", 3);
+    /* A for-in/of head binds its names afresh on every iteration: a default that reads a later name is in its TDZ each
+     * time, not only on the first iteration (the second one must not see the first one's value). */
+    E6_TEXT(e, "var tr1 = []; try { for (let [ta1 = tb1, tb1] of [[1, 2], [undefined, 3]]) tr1.push(ta1); }"
+               " catch (x) { tr1.push(x.constructor.name); } tr1.join()",
+            "1,ReferenceError");
+    E6_TEXT(e, "var tr2 = []; try { for (const [ta2 = tb2, tb2] of [[1, 2], [undefined, 3]]) tr2.push(ta2); }"
+               " catch (x) { tr2.push(x.constructor.name); } tr2.join()",
+            "1,ReferenceError");
+    E6_TEXT(e, "var tr3 = []; try { for (let {p: ta3 = tb3, q: tb3} of [{p: 1, q: 2}, {q: 3}]) tr3.push(ta3); }"
+               " catch (x) { tr3.push(x.constructor.name); } tr3.join()",
+            "1,ReferenceError");
+    E6_TEXT(e, "var tr4 = []; try { for (let [ta4 = tb4, tb4] in {ab: 1, '': 2}) tr4.push(ta4); }"
+               " catch (x) { tr4.push(x.constructor.name); } tr4.join()",
+            "a,ReferenceError");
+    /* A closure made by a default sees the name of its own iteration once the pattern binds it. */
+    E6_NUM(e, "var tf5 = []; for (let [tg5 = () => th5, th5] of [[undefined, 1], [undefined, 2]]) tf5.push(tg5);"
+              " tf5[0]() * 10 + tf5[1]()",
+           12);
+    /* Closures of the body keep their iteration's binding. */
+    E6_NUM(e, "var tf6 = []; for (const [tk6] of [[1], [2]]) tf6.push(() => tk6); tf6[0]() * 10 + tf6[1]()", 12);
+    /* The head expression sees the names in a TDZ of its own, which the iterations do not initialize. */
+    E6_TEXT(e, "var tr7, tc7; for (let [ti7] of (tc7 = () => ti7, [[1]])) { try { tc7(); } catch (x) { tr7 = x.constructor.name; } }"
+               " tr7",
+            "ReferenceError");
     es6_env_free(e);
     EMB_CHECK(embi_mem_live() == mem0);
 }

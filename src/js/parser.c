@@ -4092,6 +4092,7 @@ static bool pat_declare(cunit *p, const pat *c, embi_js_value nm)
         }
         if (c->head) {
             embi_jsc_emit_pre_init(p, nm, f->cur, b);
+            b->head_pc = f->syms.data[f->syms.len - 1u].pc;
         }
         return true;
     }
@@ -6484,6 +6485,19 @@ static bool forin_pattern(cunit *p, const pat *c, forin_target *ft)
     uint32_t target_pc = embi_jsc_here(p);
     int32_t saved = f->depth;
     f->depth = saved + 2; /* the iterator and the key */
+    if (c->bind && (c->kind == BK_LET || c->kind == BK_CONST)) {
+        /* Each iteration binds the names afresh (ForIn/OfBodyEvaluation: a new environment whose bindings start
+         * uninitialized), so a default that reads a later name of the pattern hits its TDZ on every iteration, not
+         * only on the first. A captured name gets its iteration's box here, which the pattern's store fills (prebox):
+         * a closure made by a default sees the value. */
+        for (cbind *x = c->scope->first; x; x = x->next_in_scope) {
+            if (x->kind == BK_LET || x->kind == BK_CONST) {
+                x->prebox = true;
+                embi_jsc_emit_pre_init(p, x->name, c->scope, x);
+                x->stub_pc = f->syms.data[f->syms.len - 1u].pc;
+            }
+        }
+    }
     if (!pat_consume(p, c)) {
         return false;
     }
