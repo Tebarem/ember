@@ -825,7 +825,7 @@ static void item_prepare(fctx *x, fitem *it)
                     cont = nw;
                 }
             }
-        } else if (!it->min_lazy) {
+        } else {
             cont = natural_height(x, it);
         }
         if (it->ratio_box && !has_trans && it->ratio > 0) {

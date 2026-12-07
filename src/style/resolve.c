@@ -454,6 +454,7 @@ static const embi_custom_map *custom_merge(embi_style_engine *e, const embi_cust
     uint32_t nx = old != nullptr ? old->n : 0, ny = pc != nullptr ? pc->n : 0, i = 0, j = 0, n = 0;
     uint32_t cap = nx + ny;
     embi_cust_entry stack[160];
+    stack[0] = (embi_cust_entry){}; /* (no entry is read when none is kept, but some compilers cannot tell) */
     embi_cust_entry *out = cap <= 160 ? stack : embi_alloc(sizeof(embi_cust_entry) * cap);
     uint64_t sum = old != nullptr ? old->sum : 0; /* (old's, with the parts of the entries that change) */
     while (i < nx || j < ny) {
