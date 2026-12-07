@@ -309,11 +309,14 @@ void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves
  * places); 0 when it is not kept (content 0, a transform that is not fit, keeping turned off). embi_frame_text_reuse records
  * the prims kept for key with the transform and clip given (true), or does nothing (false: the text is drawn). A drawing is
  * kept by drawing it between embi_frame_text_keep_begin and embi_frame_text_keep_end(key): it is kept when it recorded only
- * glyph cache prims (gray grid-fitted text), and at least one. While a keep is open nothing is culled to the damage of a region
- * frame; the glyphs the damage misses are dropped at its end, as the glyph path drops them. The kept prims are trimmed to what
- * the last frame drew when they pass EMBI_TKEEP_MAX_PRIMS. Two drawings are taken as the same by their 64-bit keys alone (the
- * content is not compared), so the content hash must cover everything the drawing reads. */
+ * glyph cache prims (gray grid-fitted text), and at least one, and at most EMBI_TKEEP_MAX_PRIMS / 4. While a keep is open
+ * nothing is culled to the damage of a region frame; the glyphs the damage misses are dropped at its end, as the glyph path
+ * drops them. The kept prims are trimmed to what the last frame drew when they pass their bound, which starts at
+ * EMBI_TKEEP_MAX_PRIMS and follows what the frames draw (twice that, up to EMBI_TKEEP_CEIL_PRIMS: a frame that draws more
+ * than half the ceiling keeps nothing). Two drawings are taken as the same by their 64-bit keys alone (the content is not
+ * compared), so the content hash must cover everything the drawing reads. */
 #define EMBI_TKEEP_MAX_PRIMS 16384u
+#define EMBI_TKEEP_CEIL_PRIMS (8u * EMBI_TKEEP_MAX_PRIMS) /* 8 MB of prims */
 [[nodiscard]] uint64_t embi_frame_text_key(const embi_frame *f, uint64_t content, uint32_t xform);
 [[nodiscard]] bool embi_frame_text_reuse(embi_frame *f, uint64_t key, uint32_t xform, uint32_t clip);
 void embi_frame_text_keep_begin(embi_frame *f);

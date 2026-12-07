@@ -243,6 +243,7 @@ struct embi_renderer {
     EMBI_VEC(embi_tkeep_ent) tk_ents;
     EMBI_VEC(embi_prim) tk_prims;
     uint64_t tk_frames; /* frames begun */
+    uint32_t tk_cap;    /* the bound of tk_prims past which a frame's begin trims them (embi_text_keep_trim) */
     bool tk_off;        /* embi_renderer_text_keep_set */
     embi_text_keep_stats tk_st;
 };
@@ -588,6 +589,7 @@ embi_renderer *embi_renderer_create(embi_gpu *g, SDL_GPUTextureFormat target_for
     r->target_format = target_format;
     r->frame.r = r;
     embi_hashmap_init(&r->tk_map);
+    r->tk_cap = EMBI_TKEEP_MAX_PRIMS;
     r->pipeline = embi_make_pipeline(g, target_format, &embi_shader_box, false);
     /* The replacing (region clear) pipeline is made by the warm-up or, failing that, by the first region frame: a
      * full frame never draws with it. */
@@ -978,13 +980,15 @@ static void embi_frame_reset(embi_frame *f)
     }
 }
 
-/* Keeps the kept text within EMBI_TKEEP_MAX_PRIMS prims: when it holds more, only what the last frame drew stays, and when
- * that is still more than half of it, nothing does. What stays is copied into a new array, in the order of the entries: an
- * entry stored again (embi_frame_text_keep_end) has its prims after those of the entries that follow it, so moving them down
- * in place could write over prims not yet moved. The new array is only as large as what stays. */
+/* Keeps the kept text within its bound (tk_cap prims): when it holds more, only what the last frame drew stays, and the bound
+ * becomes twice that, rounded up to a power of two, within EMBI_TKEEP_MAX_PRIMS and EMBI_TKEEP_CEIL_PRIMS, so a page that
+ * draws more text than the first bound keeps it all instead of storing every run again in every frame. When what the last
+ * frame drew is more than half the ceiling, nothing stays. What stays is copied into a new array, in the order of the entries:
+ * an entry stored again (embi_frame_text_keep_end) has its prims after those of the entries that follow it, so moving them
+ * down in place could write over prims not yet moved. The new array is only as large as what stays. */
 static void embi_text_keep_trim(embi_renderer *r)
 {
-    if (r->tk_prims.len <= EMBI_TKEEP_MAX_PRIMS) {
+    if (r->tk_prims.len <= r->tk_cap) {
         return;
     }
     embi_hashmap_clear(&r->tk_map);
@@ -997,10 +1001,15 @@ static void embi_text_keep_trim(embi_renderer *r)
             np += e.n;
         }
     }
-    if (np > EMBI_TKEEP_MAX_PRIMS / 2u) {
+    if (np > EMBI_TKEEP_CEIL_PRIMS / 2u) {
         ne = 0;
         np = 0;
     }
+    uint32_t cap = EMBI_TKEEP_MAX_PRIMS;
+    while (cap < 2u * np) {
+        cap *= 2u; /* (2 * np is at most the ceiling, a power of two times EMBI_TKEEP_MAX_PRIMS) */
+    }
+    r->tk_cap = cap;
     typeof(r->tk_prims) kept = {};
     embi_vec_reserve(&kept, np);
     for (uint32_t i = 0; i < ne; i++) {
@@ -2425,6 +2434,7 @@ void embi_renderer_text_keep_set(embi_renderer *r, bool on)
     embi_hashmap_clear(&r->tk_map);
     r->tk_ents.len = 0;
     r->tk_prims.len = 0;
+    r->tk_cap = EMBI_TKEEP_MAX_PRIMS;
 }
 
 void embi_renderer_text_keep_stats(const embi_renderer *r, embi_text_keep_stats *out)

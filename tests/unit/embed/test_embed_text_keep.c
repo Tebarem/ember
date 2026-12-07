@@ -511,6 +511,46 @@ EMB_TEST(kept_text_trimmed_past_its_bound_draws_the_same_pixels)
     pair_close(&p);
 }
 
+/* A view that draws more glyphs than half the first bound keeps them all: the bound follows what the frames draw, so the trim
+ * that the second frame makes keeps every run (a fixed bound kept none and stored every run again whenever it was drawn), and
+ * the runs drawn again later are taken from the renderer without a store or another trim. */
+EMB_TEST(a_view_with_more_text_than_the_first_bound_keeps_it_all)
+{
+    static const char page[] =
+        "<!doctype html><style>body{margin:0;background:#fff;font:2px monospace;line-height:2px;color:#222;overflow:hidden}"
+        "</style><div id=t></div>"
+        "<script>var s='',l='';for(var i=0;i<200;i++){l+=String.fromCharCode(97+i%26);}"
+        "for(var i=0;i<90;i++){s+='<div>'+l+'</div>';}document.getElementById('t').innerHTML=s;</script>";
+    pair p;
+    if (!pair_open(&p, page)) {
+        pair_close(&p);
+        return;
+    }
+    step(&p, "first");
+    run_js(&p, "document.body.style.background='#fffef4'");
+    step(&p, "the whole view again, which trims the store once");
+    embi_gfx_text_keep_info in;
+    embi_gfx_text_keep(p.a.v->gfx, &in);
+    SDL_Log("after the trim: %u entries, %u prims kept, %llu trims", in.entries, in.prims, (unsigned long long)in.trims);
+    EMB_CHECK(in.trims >= 1u); /* (the view drew more than the first bound, so the second frame trimmed) */
+    EMB_CHECK(in.prims > EMBI_TKEEP_MAX_PRIMS / 2u);
+    const uint64_t h0 = in.hits, s0 = in.stores, t0 = in.trims, r0 = in.prims_reused;
+    run_js(&p, "document.body.style.background='#fff'");
+    step(&p, "the whole view from what was kept");
+    run_js(&p, "document.body.style.background='#f4fff4'");
+    step(&p, "and again");
+    embi_gfx_text_keep(p.a.v->gfx, &in);
+    SDL_Log("two redraws: %llu hits, %llu stores, %llu trims, %llu prims reused", (unsigned long long)(in.hits - h0),
+            (unsigned long long)(in.stores - s0), (unsigned long long)(in.trims - t0),
+            (unsigned long long)(in.prims_reused - r0));
+    EMB_CHECK(in.hits > h0);
+    EMB_CHECK(in.prims_reused > r0);
+    EMB_CHECK_EQ_INT((int)(in.stores - s0), 0);
+    EMB_CHECK_EQ_INT((int)(in.trims - t0), 0);
+    EMB_CHECK_EQ_INT((int)in.entries, 90);
+    pair_close(&p);
+}
+
 int main(void)
 {
     (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "SDL_VIDEO_DRIVER", "offscreen", false);

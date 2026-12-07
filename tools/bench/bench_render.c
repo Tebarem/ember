@@ -15,9 +15,12 @@
  *     build/<dir>/tools/bench_render
  * ctest does not run it. Without a GPU device it prints a note and exits 0.
  *
- * The scene runs twice. "scene" re-records the whole scene every frame (a renderer that keeps nothing between frames).
- * "scene-retained" records it into chunks of the retained scene (gpu/scene.h, SCENE_CHUNK items each) once, and every
- * later frame draws the unchanged chunks again: it must record no prim.
+ * The scene runs three times. "scene" re-records the whole scene every frame (a renderer that keeps nothing between
+ * frames). "scene-kept" re-records it too, but draws each text run as the page painter does (src/embed/gfx.c): through the
+ * text kept across frames (embi_frame_text_key), so a run drawn as the frame before drew it takes its glyph prims from the
+ * renderer. It is the cost of a full redraw of a page whose text did not change. "scene-retained" records it into chunks of
+ * the retained scene (gpu/scene.h, SCENE_CHUNK items each) once, and every later frame draws the unchanged chunks again: it
+ * must record no prim.
  *
  *     bench_render [--budget MS] [--only KINDS] [--scale S]
  *
@@ -305,6 +308,7 @@ static bool scene_build(scene *s, SDL_GPUDevice *dev)
 static double g_budget_ms;           /* --budget: 0 is off */
 static uint32_t g_only = 0x3fu;      /* --only: a bit per ITEM_ kind recorded */
 static float g_scale = 1.0f;         /* --scale: the device scale of the scene */
+static bool g_kept;                  /* the scene-kept mode: text runs drawn through the text kept across frames */
 
 static void scene_record(embi_frame *f, const scene *s, uint32_t first, uint32_t end)
 {
@@ -318,10 +322,22 @@ static void scene_record(embi_frame *f, const scene *s, uint32_t first, uint32_t
         const float rect[4] = {it->x, it->y, it->w, it->h};
         const float radii[4] = {4.0f, 4.0f, 4.0f, 4.0f};
         switch (it->kind) {
-        case ITEM_TEXT:
+        case ITEM_TEXT: {
+            /* (the run, its origin and its color are all the draw reads, and the item index fixes them) */
+            const uint64_t key = g_kept ? embi_frame_text_key(f, embi_hash64(0x7E47B000ull + i), 0) : 0;
+            if (key != 0 && embi_frame_text_reuse(f, key, 0, 0)) {
+                break;
+            }
+            if (key != 0) {
+                embi_frame_text_keep_begin(f);
+            }
             embi_text_draw(s->text, f, &s->lay[it->idx], &s->vr[it->idx], it->x, it->y + 14.0f,
                            it->color, 0, 0);
+            if (key != 0) {
+                embi_frame_text_keep_end(f, key);
+            }
             break;
+        }
         case ITEM_PATH: {
             const float m[6] = {1.0f, 0.0f, 0.0f, 1.0f, it->x + 20.0f, it->y + 20.0f};
             const uint32_t xf = embi_frame_xform(f, m);
@@ -365,8 +381,10 @@ static void scene_record_retained(embi_frame *f, const scene *s)
     }
 }
 
-static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r, bool retained)
+static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r, bool retained, bool kept)
 {
+    const char *name = retained ? "scene-retained" : kept ? "scene-kept" : "scene";
+    g_kept = kept;
     scene *s = SDL_calloc(1, sizeof *s);
     if (s == nullptr || !scene_build(s, dev)) {
         SDL_Log("bench_render: scene setup failed: %s", SDL_GetError());
@@ -403,7 +421,7 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r, bool retained)
     int status = 0;
     uint64_t recorded = 0; /* prims recorded into the retained scene after the warm-up */
     bb_scn bs;
-    bb_init(&bs, retained ? "scene-retained" : "scene", !retained); /* the retained mode gates its CPU only */
+    bb_init(&bs, name, !retained); /* the retained mode gates its CPU only */
     double gpu_ms[BENCH_FRAMES]; /* the retained mode's GPU times, reported apart from its gate */
     uint32_t gpu_n = 0;
     embi_scene *sc = retained ? embi_renderer_scene(r) : nullptr;
@@ -472,14 +490,22 @@ static int bench_scene(SDL_GPUDevice *dev, embi_renderer *r, bool retained)
                 (unsigned)SCENE_GRADIENTS, (unsigned)s->glyphs);
         SDL_Log("bench_render: %s: %u draw calls per frame; %u measured frames: CPU mean %.3f "
                 "ms, worst %.3f ms; submit to idle mean %.3f ms, worst %.3f ms",
-                retained ? "scene-retained" : "scene", (unsigned)draws, (unsigned)BENCH_FRAMES,
+                name, (unsigned)draws, (unsigned)BENCH_FRAMES,
                 cpu_total / (double)BENCH_FRAMES, cpu_worst, gpu_total / (double)BENCH_FRAMES, gpu_worst);
         const embi_glyph_stats gs = embi_glyph_get_stats(embi_renderer_glyphs(r));
         SDL_Log("bench_render: %s: glyph cache: %u cells in a %u px atlas, %llu hits, %llu glyphs left to Slug "
                 "(%llu for a full atlas), %u resets for pressure, %u other drops",
-                retained ? "scene-retained" : "scene", (unsigned)gs.cells, (unsigned)gs.side,
+                name, (unsigned)gs.cells, (unsigned)gs.side,
                 (unsigned long long)gs.hits, (unsigned long long)gs.refused, (unsigned long long)gs.full,
                 (unsigned)gs.resets, (unsigned)gs.drops);
+    }
+    if (kept) {
+        embi_text_keep_stats ks;
+        embi_renderer_text_keep_stats(r, &ks);
+        SDL_Log("bench_render: scene-kept: kept text: %llu hits, %llu misses, %llu stores, %llu trims, %u runs and %u prims "
+                "kept",
+                (unsigned long long)ks.hits, (unsigned long long)ks.misses, (unsigned long long)ks.stores,
+                (unsigned long long)ks.trims, (unsigned)ks.entries, (unsigned)ks.prims);
     }
     if (retained) {
         SDL_Log("bench_render: scene-retained: %llu prims recorded after the warm-up (must be 0)",
@@ -614,8 +640,9 @@ int main(int argc, char **argv)
             (unsigned)BENCH_PRIMS, (unsigned)draws, (unsigned)BENCH_FRAMES,
             total_ms / (double)BENCH_FRAMES, worst_ms);
 
-    int status = bench_scene(dev, r, false);
-    status |= bench_scene(dev, r, true);
+    int status = bench_scene(dev, r, false, false);
+    status |= bench_scene(dev, r, false, true);
+    status |= bench_scene(dev, r, true, false);
 
     SDL_ReleaseGPUTexture(dev, tex);
     embi_renderer_destroy(r);
