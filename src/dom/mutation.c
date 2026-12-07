@@ -12,8 +12,11 @@ typedef struct mtrans {
     embi_mreg reg;
 } mtrans;
 
-/* Scratch flag of embi_mut_release (node flags: CONNECTED 0x01, INLINE_DATA 0x02, HELD 0x04). */
-#define NF_MARK 0x08u
+/* Scratch flag of embi_mut_release: never a flag that a node keeps (such as EMBI_NF_CDATA). */
+#define NF_MARK EMBI_NF_MUT_MARK
+static_assert((NF_MARK & (EMBI_NF_CONNECTED | EMBI_NF_INLINE_DATA | EMBI_NF_HELD | EMBI_NF_CDATA | EMBI_NF_PSEUDO_LIVE |
+                          EMBI_NF_CUSTOM_SENS | EMBI_NF_STYLE_PATH)) == 0,
+              "the mark of embi_mut_release is no flag that a node keeps outside a pass");
 
 struct embi_mut {
     embi_document *doc;

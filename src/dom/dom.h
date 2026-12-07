@@ -86,6 +86,9 @@ const char *embi_dom_err_name(embi_dom_err e);
 #define EMBI_NF_STYLE_PATH 0x40u
 /* (style/inval_walk.c, while it marks the elements below one: this one is below it) */
 #define EMBI_NF_STYLE_UNDER 0x80u
+/* Scratch of embi_mut_release (dom/mutation.c), set and cleared within the call. It shares the bit of EMBI_NF_STYLE_UNDER,
+ * the scratch of the style pass's cover_build, which never runs inside a release (nor a release inside it). */
+#define EMBI_NF_MUT_MARK EMBI_NF_STYLE_UNDER
 
 /* ------------------------------------------------------------------ nodes */
 

@@ -1,7 +1,7 @@
 /*
  * MutationObserver core (W6d, src/dom/mutation.c), part 2: transient registered observers, the attribute filter with a
- * namespaced attribute, normalize() record order, replaceChild's reference child, insertion without a removal record, and
- * the bounded memory of held nodes across repeated delivery.
+ * namespaced attribute, normalize() record order, replaceChild's reference child, insertion without a removal record,
+ * the bounded memory of held nodes across repeated delivery, and a held CDATASection across a release.
  */
 #include "emb_test.h"
 
@@ -447,6 +447,40 @@ EMB_TEST(mut_notification_ends_transient_registrations_of_observers_without_reco
     embi_mut_release(d, nullptr, nullptr);
     embi_document_free(d);
     EMB_CHECK(embi_mem_live() == mem0);
+}
+
+/* The release's scratch mark is a node flag of its own: a held CDATASection keeps its CDATA flag while a record refers to
+ * it, and is freed once nothing does (the mark once shared the CDATA bit, so the node read as marked and kept). */
+EMB_TEST(mut_release_keeps_the_cdata_flag_and_frees_an_unreferenced_cdata_node)
+{
+    embi_document *d = embi_document_new(true);
+    embi_element *root = page(d);
+    embi_mo mo = {0};
+    embi_mo_opts o = child_opts();
+    (void)embi_mo_observe(&mo, d, &root->base, &o);
+    embi_node *cd = &embi_new_text_utf8(d, S("x"))->base;
+    cd->flags |= EMBI_NF_CDATA;
+    (void)embi_append_child(&root->base, cd);
+    (void)embi_remove_child(&root->base, cd);
+    /* The pending removal record refers to the node: a release keeps it, with its flags. */
+    embi_mut_touch(d);
+    embi_mut_release(d, nullptr, nullptr);
+    EMB_CHECK((cd->flags & EMBI_NF_HELD) != 0);
+    EMB_CHECK((cd->flags & EMBI_NF_CDATA) != 0);
+    EMB_CHECK_EQ_INT(deliver(d, &mo), 2);
+    /* An unreferenced CDATA node is freed by the release after its records are delivered. */
+    size_t base = embi_slab_live_blocks(d->slab);
+    for (int i = 0; i < 4; i++) {
+        embi_node *t = &embi_new_text_utf8(d, S("y"))->base;
+        t->flags |= EMBI_NF_CDATA;
+        (void)embi_append_child(&root->base, t);
+        (void)embi_remove_child(&root->base, t);
+        EMB_CHECK_EQ_INT(deliver(d, &mo), 2);
+    }
+    EMB_CHECK_EQ_INT((long long)embi_slab_live_blocks(d->slab), (long long)base);
+    (void)embi_mo_disconnect(&mo);
+    embi_mut_release(d, nullptr, nullptr);
+    embi_document_free(d);
 }
 
 EMB_TEST_MAIN()
