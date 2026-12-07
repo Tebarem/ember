@@ -2523,7 +2523,8 @@ static int dyn_lookup(embi_js_runtime *rt, const embi_js_code *code, const embi_
 static embi_js_value dref_get(embi_js_runtime *rt, const dref *r, bool strict)
 {
     if (r->box) {
-        return r->box->value;
+        /* A let, const or class of the eval's caller read before its declaration ran (its TDZ). */
+        return embi_js_is_empty(r->box->value) ? tdz_error(rt, embi_js_key_to_value(rt, r->key)) : r->box->value;
     }
     int has = embi_js_obj_has_property(rt, r->obj, r->key);
     if (has == EMBI_JS_THREW) {
@@ -2558,6 +2559,10 @@ static int box_store_ro(embi_js_runtime *rt, bool strict)
 static int dref_put(embi_js_runtime *rt, dref *r, embi_js_value v, bool strict)
 {
     if (r->box) {
+        if (embi_js_is_empty(r->box->value)) {
+            (void)tdz_error(rt, embi_js_key_to_value(rt, r->key));
+            return EMBI_JS_THREW;
+        }
         if (r->ro || box_is_ro(r->box)) {
             return box_store_ro(rt, strict);
         }
@@ -4993,6 +4998,10 @@ dispatch_top:
             v = dref_get(rt, &r, (code->flags & EMBI_JS_CODE_STRICT) != 0);
         } else {
             v = ((embi_js_box *)embi_js_as_cell(h))->value;
+            if (embi_js_is_empty(v)) {
+                (void)tdz_error(rt, code->consts[code->dsites[OPERAND(1)].name]);
+                goto throw_;
+            }
         }
         if (v == EXC) {
             goto throw_;
@@ -5023,6 +5032,10 @@ dispatch_top:
             }
         } else {
             embi_js_box *bx = (embi_js_box *)embi_js_as_cell(h);
+            if (embi_js_is_empty(bx->value)) {
+                (void)tdz_error(rt, code->consts[code->dsites[OPERAND(1)].name]);
+                goto throw_;
+            }
             if (box_is_ro(bx)) {
                 if (box_store_ro(rt, (code->flags & EMBI_JS_CODE_STRICT) != 0) == EMBI_JS_THREW) {
                     goto throw_;

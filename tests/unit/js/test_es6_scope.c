@@ -38,6 +38,33 @@ EMB_TEST(es6_tdz)
     es6_env_free(e);
 }
 
+/* A direct eval reads and writes the caller's bindings through its context: a let, const or catch name read or assigned
+ * before its declaration ran is in its TDZ there too. */
+EMB_TEST(es6_direct_eval_tdz)
+{
+    es6_env e = es6_env_new();
+    EMB_REQUIRE(e.r != nullptr);
+    E6_THROWS(e, "function ev1() { eval('ev1v'); let ev1v = 1; } ev1();", "ReferenceError");
+    E6_THROWS(e, "{ eval('ev2v'); let ev2v; }", "ReferenceError");
+    E6_THROWS(e, "function ev3() { return eval('typeof ev3v'); let ev3v; } ev3();", "ReferenceError");
+    E6_THROWS(e, "function ev4() { eval('ev4v = 1'); let ev4v; } ev4();", "ReferenceError");
+    E6_THROWS(e, "function ev5() { eval('ev5v += 1'); let ev5v = 0; } ev5();", "ReferenceError");
+    E6_THROWS(e, "function ev6() { eval('ev6f()'); const ev6f = () => 1; } ev6();", "ReferenceError");
+    E6_THROWS(e, "function ev7() { 'use strict'; eval('ev7v'); let ev7v; } ev7();", "ReferenceError");
+    E6_THROWS(e, "function ev8() { eval('(() => ev8v)()'); let ev8v = 1; } ev8();", "ReferenceError");
+    E6_THROWS(e, "function ev9(a = eval('ev9b'), ev9b) {} ev9();", "ReferenceError");
+    E6_THROWS(e, "try { throw []; } catch ([ev10a = eval('ev10b'), ev10b]) {}", "ReferenceError");
+    /* The message names the binding. */
+    E6_TEXT(e, "var evm; try { (function () { eval('evmv'); let evmv; })(); } catch (x) { evm = x.message; } evm",
+            "Cannot access 'evmv' before initialization");
+    /* Initialized bindings read and write as before; a closure made by the eval sees the later value. */
+    E6_NUM(e, "function ev11() { let ev11v = 3; return eval('ev11v'); } ev11()", 3);
+    E6_NUM(e, "function ev12() { let ev12v = 3; eval('ev12v += 4'); return ev12v; } ev12()", 7);
+    E6_NUM(e, "function ev13() { var g = eval('() => ev13v'); let ev13v = 4; return g(); } ev13()", 4);
+    E6_NUM(e, "function ev14() { var ev14v; eval('ev14v = 5'); return ev14v; } ev14()", 5);
+    es6_env_free(e);
+}
+
 /* const requires an initializer and cannot be assigned. */
 EMB_TEST(es6_const_rules)
 {
