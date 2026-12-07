@@ -363,7 +363,7 @@ static double root_px_for(const embi_sctx *sc, uint16_t p)
 /* Finalizes the members of an array of values. The array is copied into the arena only when a
  * member changes; otherwise src is returned. */
 static const embi_value *fix_items(embi_sctx *sc, uint16_t p, const embi_value *src, uint32_t n,
-                                   bool *changed)
+                                   bool *changed, embi_arena *ar)
 {
     embi_value *dst = nullptr;
     for (uint32_t i = 0; i < n; i++) {
@@ -372,7 +372,7 @@ static const embi_value *fix_items(embi_sctx *sc, uint16_t p, const embi_value *
             continue;
         }
         if (dst == nullptr) {
-            dst = embi_arena_alloc(&sc->eng->arena, sizeof(embi_value) * n, 8);
+            dst = embi_arena_alloc(ar, sizeof(embi_value) * n, 8);
             memcpy(dst, src, sizeof(embi_value) * n);
         }
         dst[i] = *f;
@@ -394,15 +394,14 @@ static bool fix_member(embi_sctx *sc, uint16_t p, embi_value *x)
 
 /* Relative units inside compound values (lists, function arguments, positions, shadows,
  * transforms, filters) resolve like top-level lengths (CSS Values 4 section 6). o is the copy of
- * v being built; it is changed in place when a member changes. */
+ * v being built; it is changed in place when a member changes. Its new parts go to ar. */
 static void finalize_containers(embi_sctx *sc, uint16_t p, const embi_value *v, embi_value *o,
-                                bool *changed)
+                                bool *changed, embi_arena *ar)
 {
-    embi_style_engine *e = sc->eng;
     switch (v->kind) {
     case EMBI_V_LIST: {
         bool c = false;
-        const embi_value *items = fix_items(sc, p, v->list.items, v->list.n, &c);
+        const embi_value *items = fix_items(sc, p, v->list.items, v->list.n, &c, ar);
         if (c) {
             o->list.items = items;
             *changed = true;
@@ -411,7 +410,7 @@ static void finalize_containers(embi_sctx *sc, uint16_t p, const embi_value *v, 
     }
     case EMBI_V_FUNC: {
         bool c = false;
-        const embi_value *args = fix_items(sc, p, v->func.args, v->func.n, &c);
+        const embi_value *args = fix_items(sc, p, v->func.args, v->func.n, &c, ar);
         if (c) {
             o->func.args = args;
             *changed = true;
@@ -421,7 +420,7 @@ static void finalize_containers(embi_sctx *sc, uint16_t p, const embi_value *v, 
     case EMBI_V_POS_AXIS: {
         embi_value off = v->axis->off;
         if (fix_member(sc, p, &off)) {
-            embi_pos_axis *na = embi_arena_alloc(&e->arena, sizeof *na, 8);
+            embi_pos_axis *na = embi_arena_alloc(ar, sizeof *na, 8);
             *na = *v->axis;
             na->off = off;
             o->axis = na;
@@ -437,7 +436,7 @@ static void finalize_containers(embi_sctx *sc, uint16_t p, const embi_value *v, 
         bool cy = fix_member(sc, p, &yo);
         bool cz = zo.kind != EMBI_V_NONE && fix_member(sc, p, &zo);
         if (cx || cy || cz) {
-            embi_position *np = embi_arena_alloc(&e->arena, sizeof *np, 8);
+            embi_position *np = embi_arena_alloc(ar, sizeof *np, 8);
             *np = *v->pos;
             np->x.off = xo;
             np->y.off = yo;
@@ -456,7 +455,7 @@ static void finalize_containers(embi_sctx *sc, uint16_t p, const embi_value *v, 
             c |= fix_member(sc, p, &sh.blur);
             c |= fix_member(sc, p, &sh.spread);
             if (c && na == nullptr) {
-                na = embi_arena_alloc(&e->arena, sizeof(embi_shadow) * v->shadows.n, 8);
+                na = embi_arena_alloc(ar, sizeof(embi_shadow) * v->shadows.n, 8);
                 memcpy(na, v->shadows.p, sizeof(embi_shadow) * v->shadows.n);
             }
             if (c) {
@@ -473,10 +472,10 @@ static void finalize_containers(embi_sctx *sc, uint16_t p, const embi_value *v, 
         embi_xform *nx = nullptr;
         for (uint32_t i = 0; i < v->xf.n; i++) {
             bool c = false;
-            const embi_value *args = fix_items(sc, p, v->xf.p[i].args, v->xf.p[i].n, &c);
+            const embi_value *args = fix_items(sc, p, v->xf.p[i].args, v->xf.p[i].n, &c, ar);
             if (c) {
                 if (nx == nullptr) {
-                    nx = embi_arena_alloc(&e->arena, sizeof(embi_xform) * v->xf.n, 8);
+                    nx = embi_arena_alloc(ar, sizeof(embi_xform) * v->xf.n, 8);
                     memcpy(nx, v->xf.p, sizeof(embi_xform) * v->xf.n);
                 }
                 nx[i].args = args;
@@ -494,7 +493,7 @@ static void finalize_containers(embi_sctx *sc, uint16_t p, const embi_value *v, 
             embi_filter fl = v->filters.p[i];
             bool c = fix_member(sc, p, &fl.arg);
             if (c && nf == nullptr) {
-                nf = embi_arena_alloc(&e->arena, sizeof(embi_filter) * v->filters.n, 8);
+                nf = embi_arena_alloc(ar, sizeof(embi_filter) * v->filters.n, 8);
                 memcpy(nf, v->filters.p, sizeof(embi_filter) * v->filters.n);
             }
             if (c) {
@@ -518,8 +517,11 @@ static const embi_value *finalize(embi_sctx *sc, uint16_t p, const embi_value *v
     embi_value o = *v;
     bool changed = false;
     double root_px = root_px_for(sc, p);
+    /* VARMEM: a value computed from a value in a block (var(), a style attribute) is new as often as that one is: it goes to
+     * a block of its own too, and its parts are built in the scratch arena (released at the end of the cascade). */
+    bool vol = embi_style_vblock_var_of(e, v) != nullptr;
 
-    finalize_containers(sc, p, v, &o, &changed);
+    finalize_containers(sc, p, v, &o, &changed, vol ? &e->vscratch : &e->arena);
 
     switch (v->kind) {
 
@@ -683,6 +685,14 @@ static const embi_value *finalize(embi_sctx *sc, uint16_t p, const embi_value *v
     if (!changed) {
         return v;
     }
+    if (vol) {
+        embi_style_vblock *b = nullptr;
+        const embi_value *c = embi_style_canon_vol(e, &o, nullptr, true, &b);
+        if (b != nullptr) {
+            embi_style_vblock_hold(e, b);
+        }
+        return c;
+    }
     return embi_style_canon(e, &o);
 }
 
@@ -789,7 +799,7 @@ static bool embi_style_attr_lookup(void *user, embi_str ns, embi_str name, embi_
         return false;
     }
     size_t cap = (size_t)a->value.len * 3 + 4;
-    char *buf = embi_arena_alloc(&sc->eng->arena, cap, 1);
+    char *buf = embi_arena_alloc(&sc->eng->vscratch, cap, 1); /* read during the substitution (VARMEM: parsed values are copied) */
     size_t n = embi_dstr_to_utf8(a->value, buf, cap);
     if (n > cap) {
         n = cap;
@@ -825,6 +835,50 @@ static uint32_t embi_style_sibling_lookup(void *user, bool count)
     return count ? total : idx;
 }
 
+/* ------------------------------------------------------------------ the var() cache (VARMEM) */
+
+static size_t varrec_size(uint32_t len)
+{
+    return sizeof(embi_varrec) + len;
+}
+
+static void varrec_free(embi_style_engine *e, embi_varrec *r)
+{
+    e->nvcache--;
+    e->vcache_bytes -= varrec_size(r->len);
+    embi_free(r, varrec_size(r->len));
+}
+
+void embi_style_varrecs_drop(embi_style_engine *e, embi_style_vblock *b)
+{
+    embi_varrec *r = b->recs;
+    b->recs = nullptr;
+    while (r != nullptr) {
+        embi_varrec *next = r->next;
+        (void)embi_hashmap_remove_if(&e->vcache, r->key, (uint64_t)(uintptr_t)r);
+        varrec_free(e, r);
+        r = next;
+    }
+}
+
+void embi_style_vcache_clear(embi_style_engine *e)
+{
+    embi_hashmap_iter it = embi_hashmap_iter_begin(&e->vcache);
+    uint64_t k = 0, v = 0;
+    while (embi_hashmap_iter_next(&it, &k, &v)) {
+        embi_varrec *r = (embi_varrec *)(uintptr_t)v;
+        if (r->blk != nullptr) {
+            r->blk->recs = nullptr; /* all of them go */
+        }
+        varrec_free(e, r);
+    }
+    embi_hashmap_clear(&e->vcache);
+}
+
+/* The value of a declaration with var() for one longhand. Substitute into the scratch arena and look the text up: the same
+ * declaration, longhand and substituted text give the same value, so a restyle that changes nothing here (an animation
+ * frame) parses nothing. A new text is parsed into the scratch arena too, and its value made canonical in a value block of
+ * its own (VARMEM), which goes with the last group that holds the value, and the cache record with it. */
 static const embi_value *compute_var(embi_sctx *sc, const embi_pdecl *d, uint16_t orig)
 {
     if (embi_css_has_attr(d->raw)) {
@@ -833,8 +887,6 @@ static const embi_value *compute_var(embi_sctx *sc, const embi_pdecl *d, uint16_
     embi_var_env env = {.user = sc, .lookup = var_lookup, .attr = embi_style_attr_lookup, .max_tokens = 0,
                        .sibling = embi_style_sibling_lookup};
     embi_style_engine *e = sc->eng;
-    /* Substitute into the scratch arena and look the text up: the same declaration, longhand and substituted text give the
-     * same value, so a restyle that changes nothing here (an animation frame) allocates nothing in the engine arena. */
     embi_arena_pos mark = embi_arena_mark(&e->vscratch);
     embi_css_slice sub = d->raw;
     if (!embi_css_substitute_vars(&e->vscratch, &env, (embi_str){nullptr, 0}, d->raw, &sub)) {
@@ -847,38 +899,59 @@ static const embi_value *compute_var(embi_sctx *sc, const embi_pdecl *d, uint16_
     }
     embi_arena_reset_to(&e->vscratch, mark);
     embi_str text = {e->vsb.data, e->vsb.len};
-    uint64_t h = embi_hash_bytes(text.ptr, text.len, 0x7661u) ^ embi_hash64((uint64_t)(uintptr_t)d ^ ((uint64_t)orig << 48));
+    uint64_t h = embi_hash_bytes(text.ptr, text.len, 0x7661u) ^ embi_hash64((uint64_t)d->serial ^ ((uint64_t)orig << 48));
     uint64_t found = 0;
     if (embi_hashmap_get(&e->vcache, h, &found)) {
         const embi_varrec *rec = (const embi_varrec *)(uintptr_t)found;
-        if (rec->d == d && rec->orig == orig && rec->prop == (uint16_t)d->prop && rec->len == text.len && memcmp(rec->text, text.ptr, text.len) == 0) {
+        if (rec->serial == d->serial && rec->orig == orig && rec->prop == (uint16_t)d->prop && rec->len == text.len &&
+            memcmp(rec->text, text.ptr, text.len) == 0) {
+            if (rec->blk != nullptr) {
+                embi_style_vblock_hold(e, rec->blk); /* until the element's groups pin it */
+            }
             return rec->v;
         }
     }
     embi_longhand buf[EMBI_LONGHAND_MAX];
-    uint32_t n = embi_css_parse_decl_vars(&e->arena, d->prop, d->raw, &env, buf, EMBI_LONGHAND_MAX);
+    uint32_t n = embi_css_parse_decl_vars(&e->vscratch, d->prop, d->raw, &env, buf, EMBI_LONGHAND_MAX);
     const embi_value *v = nullptr;
+    embi_style_vblock *blk = nullptr;
     for (uint32_t i = 0; i < n && v == nullptr; i++) {
         if (buf[i].prop == orig) {
-            v = embi_style_canon(e, &buf[i].value);
+            v = embi_style_canon_vol(e, &buf[i].value, nullptr, true, &blk);
         }
     }
-    /* A value that substitutes a new text on every restyle (a custom property animated by script) would grow the cache
-     * without bound: at the cap the index starts over, so texts seen again are parsed once more and then remembered. */
+    embi_arena_reset_to(&e->vscratch, mark);
+    if (blk != nullptr) {
+        embi_style_vblock_hold(e, blk); /* until the element's groups pin it */
+    }
+    /* A value that substitutes a new text on every restyle whose value outlives the engine arena's (a found permanent value)
+     * would grow the cache without bound: at the cap the index starts over, so texts seen again are parsed once more and
+     * then remembered. */
     if (e->nvcache >= EMBI_STYLE_VCACHE_MAX) {
-        embi_hashmap_clear(&e->vcache);
-        e->nvcache = 0;
+        embi_style_vcache_clear(e);
     }
     if (!embi_hashmap_get(&e->vcache, h, &found)) {
-        embi_varrec *rec = embi_arena_alloc(&e->arena, sizeof *rec, 8);
-        rec->d = d;
+        embi_varrec *rec = embi_alloc(varrec_size(text.len));
+        rec->key = h;
+        rec->serial = d->serial;
         rec->orig = orig;
         rec->prop = (uint16_t)d->prop;
         rec->len = text.len;
-        rec->text = embi_style_copy_str(&e->arena, text).ptr;
+        memcpy(rec->text, text.ptr, text.len);
         rec->v = v;
+        rec->blk = blk;
+        rec->prev = nullptr;
+        rec->next = nullptr;
+        if (blk != nullptr) {
+            rec->next = blk->recs;
+            if (rec->next != nullptr) {
+                rec->next->prev = rec;
+            }
+            blk->recs = rec;
+        }
         embi_hashmap_put(&e->vcache, h, (uint64_t)(uintptr_t)rec);
         e->nvcache++;
+        e->vcache_bytes += varrec_size(text.len);
     }
     return v;
 }

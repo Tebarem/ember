@@ -172,8 +172,101 @@ embi_str embi_style_attr_utf8(const embi_dstr *d, size_t *cap_out, char **buf_ou
     return (embi_str){buf, (uint32_t)w};
 }
 
-/* Preparsed declarations of a style attribute, cached by the text. */
-/* The declarations of a style attribute value (kept in e->hints by its text). */
+/* ------------------------------------------------------------------ style attributes (VARMEM) */
+
+static void attr_unlink(embi_style_engine *e, embi_attrrec *r)
+{
+    if (r->prev != nullptr) {
+        r->prev->next = r->next;
+    } else {
+        e->attr_list = r->next;
+    }
+    if (r->next != nullptr) {
+        r->next->prev = r->prev;
+    }
+}
+
+/* The record goes: its block with the last group that points into it, the blocks it pinned likewise. */
+static void attr_free(embi_style_engine *e, embi_attrrec *r)
+{
+    (void)embi_hashmap_remove_if(&e->attrs, r->key, (uint64_t)(uintptr_t)r);
+    attr_unlink(e, r);
+    embi_style_vblock_drop(e, r->b);
+    for (uint32_t i = 0; i < r->xp.len; i++) {
+        embi_style_vblock_unpin(e, r->xp.data[i]);
+    }
+    embi_vec_free(&r->xp);
+    e->nattrs--;
+    e->attr_bytes -= sizeof *r;
+    embi_free(r, sizeof *r);
+}
+
+/* Drops the records that neither this resolve pass nor the last one used. Run when their number has doubled since the last
+ * sweep, so a drag that sets a new style attribute on every move keeps a bounded number, at O(1) a record. A record the
+ * running cascade gathered was used in this pass, so no candidate points into a dropped one. */
+static void attr_sweep(embi_style_engine *e)
+{
+    embi_attrrec *r = e->attr_list;
+    while (r != nullptr) {
+        embi_attrrec *next = r->next;
+        if (r->pass + 1u < e->pass_no) {
+            attr_free(e, r);
+        }
+        r = next;
+    }
+    e->attr_sweep = e->nattrs * 2u > EMBI_STYLE_ATTR_SWEEP_MIN ? e->nattrs * 2u : EMBI_STYLE_ATTR_SWEEP_MIN;
+}
+
+void embi_style_attrs_free(embi_style_engine *e)
+{
+    while (e->attr_list != nullptr) {
+        attr_free(e, e->attr_list);
+    }
+    embi_hashmap_free(&e->attrs);
+}
+
+/* A new record for the style attribute text: the text, its tokens, its declarations and their values in a block of its
+ * own, which groups that take its values pin. */
+static embi_attrrec *attr_parse(embi_style_engine *e, embi_str text, uint64_t key)
+{
+    embi_attrrec *r = embi_calloc(1, sizeof *r);
+    r->key = key;
+    r->b = embi_style_vblock_open_var(e, 1024u > text.len * 16u ? 1024u : (size_t)text.len * 16u);
+    embi_arena *a = embi_style_vblock_arena(r->b);
+    embi_str kept = embi_style_copy_str(a, text);
+    embi_css_slice cvs = embi_css_parse_cvs(a, kept);
+    embi_css_items items = embi_css_consume_declarations(a, cvs);
+    embi_css_decl *ds = embi_arena_alloc(a, sizeof(embi_css_decl) * (items.n + 1), 8);
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < items.n; i++) {
+        const embi_css_item *it = &items.p[i];
+        if (it->kind != EMBI_CSS_ITEM_DECL) {
+            continue;
+        }
+        ds[k].name = embi_atom_intern(it->name.ptr, it->name.len);
+        ds[k].important = it->important;
+        ds[k].value = it->prelude;
+        ds[k].prop = 0;
+        ds[k].order = it->start;
+        k++;
+    }
+    uint32_t cnt = 0;
+    r->r.d = embi_style_preparse_attr(e, r, ds, k, &cnt);
+    r->r.n = cnt;
+    r->r.text = kept;
+    embi_style_vblock_seal(e, r->b);
+    r->next = e->attr_list;
+    if (r->next != nullptr) {
+        r->next->prev = r;
+    }
+    e->attr_list = r;
+    e->nattrs++;
+    e->attr_bytes += sizeof *r;
+    return r;
+}
+
+/* The declarations of a style attribute value: a record kept by its text (e->attrs), which the next sweep drops when neither
+ * this resolve pass nor the last one used it. */
 static const embi_pdecl *attr_decls(embi_style_engine *e, const embi_dstr *value, uint32_t *n_out)
 {
     size_t cap = 0;
@@ -181,44 +274,24 @@ static const embi_pdecl *attr_decls(embi_style_engine *e, const embi_dstr *value
     embi_str text = embi_style_attr_utf8(value, &cap, &buf);
     uint64_t key = embi_hash_bytes(text.ptr, text.len, 0x5374u);
     uint64_t found = 0;
-    const embi_pdecl *decls = nullptr;
-    uint32_t n = 0;
-    if (embi_hashmap_get(&e->hints, key, &found) &&
-        ((const embi_style_declrec *)(uintptr_t)found)->text.len == text.len &&
-        memcmp(((const embi_style_declrec *)(uintptr_t)found)->text.ptr, text.ptr, text.len) == 0) {
-        const embi_style_declrec *rec = (const embi_style_declrec *)(uintptr_t)found;
-        decls = rec->d;
-        n = rec->n;
+    embi_attrrec *rec = nullptr;
+    if (embi_hashmap_get(&e->attrs, key, &found) &&
+        ((const embi_attrrec *)(uintptr_t)found)->r.text.len == text.len &&
+        memcmp(((const embi_attrrec *)(uintptr_t)found)->r.text.ptr, text.ptr, text.len) == 0) {
+        rec = (embi_attrrec *)(uintptr_t)found;
     } else {
-        embi_str kept = embi_style_copy_str(&e->arena, text);
-        embi_css_slice cvs = embi_css_parse_cvs(&e->arena, kept);
-        embi_css_items items = embi_css_consume_declarations(&e->arena, cvs);
-        embi_css_decl *ds = embi_arena_alloc(&e->arena, sizeof(embi_css_decl) * (items.n + 1), 8);
-        uint32_t k = 0;
-        for (uint32_t i = 0; i < items.n; i++) {
-            const embi_css_item *it = &items.p[i];
-            if (it->kind != EMBI_CSS_ITEM_DECL) {
-                continue;
-            }
-            ds[k].name = embi_atom_intern(it->name.ptr, it->name.len);
-            ds[k].important = it->important;
-            ds[k].value = it->prelude;
-            ds[k].prop = 0;
-            ds[k].order = it->start;
-            k++;
+        if (e->nattrs >= e->attr_sweep) {
+            attr_sweep(e);
         }
-        uint32_t cnt = 0;
-        decls = embi_style_preparse(e, ds, k, &cnt);
-        embi_style_declrec *rec = embi_arena_alloc(&e->arena, sizeof *rec, 8);
-        rec->d = decls;
-        rec->n = cnt;
-        rec->text = kept;
-        embi_hashmap_put(&e->hints, key, (uint64_t)(uintptr_t)rec);
-        n = cnt;
+        rec = attr_parse(e, text, key);
+        if (found == 0) {
+            embi_hashmap_put(&e->attrs, key, (uint64_t)(uintptr_t)rec);
+        }
     }
+    rec->pass = e->pass_no;
     embi_free(buf, cap);
-    *n_out = n;
-    return decls;
+    *n_out = rec->r.n;
+    return rec->r.d;
 }
 
 static bool decls_custom_only(const embi_pdecl *decls, uint32_t n)
@@ -312,12 +385,13 @@ static custom_result custom_value(embi_sctx *sc, const embi_pdecl *d, const embi
     embi_str name = embi_atom_str(d->name);
     embi_var_env venv = {.user = sc, .lookup = embi_style_var_lookup, .max_tokens = 0};
     embi_css_slice sub;
-    if (!embi_css_substitute_vars(&sc->eng->arena, &venv, name, raw, &sub)) {
+    /* The substitution and the validation are scratch (VARMEM): the map keeps a canonical copy of the tokens. */
+    if (!embi_css_substitute_vars(&sc->eng->vscratch, &venv, name, raw, &sub)) {
         return CUST_INVALID;
     }
     if (reg != nullptr) {
         embi_value tmp;
-        if (!embi_css_registered_parse(&sc->eng->arena, reg->syntax, sub, &tmp)) {
+        if (!embi_css_registered_parse(&sc->eng->vscratch, reg->syntax, sub, &tmp)) {
             return CUST_INVALID;
         }
     }
@@ -414,6 +488,7 @@ static void build_custom(embi_sctx *sc)
         return;
     }
 
+    embi_arena_pos smark = embi_arena_mark(&e->vscratch);
     uint32_t pn = sc->pcustom != nullptr ? sc->pcustom->n : 0;
     /* (the parent's entries, the declared ones and the registered resets below: every upsert may add one) */
     uint32_t cap = pn + sc->ncw;
@@ -516,6 +591,7 @@ static void build_custom(embi_sctx *sc)
     if (tmp != stack) {
         embi_free(tmp, sizeof(cust_tmp) * cap);
     }
+    embi_arena_reset_to(&e->vscratch, smark); /* the substitutions (custom_value) */
     sc->custom_ready = true;
 }
 
@@ -654,6 +730,7 @@ void embi_style_cascade_custom(embi_style_engine *e, embi_sctx *sc)
 
 embi_style *embi_style_cascade_finish(embi_style_engine *e, embi_sctx *sc)
 {
+    embi_arena_pos vmark = embi_arena_mark(&e->vscratch);
     embi_style_cascade_custom(e, sc);
     /* (the names the values look up, apart from those the custom properties did: embi_style_enter_own_custom) */
     const uint64_t vcustom = sc->vrefs;
@@ -699,5 +776,9 @@ embi_style *embi_style_cascade_finish(embi_style_engine *e, embi_sctx *sc)
     sc->vrefs |= vcustom;
     sc->sflags = (custom_pass(sc) ? EMBI_STYLEF_CUSTOM_PASS : 0u) | (custom_decl(sc) ? EMBI_STYLEF_CUSTOM_DECL : 0u) |
                  (sc->inh_reset ? EMBI_STYLEF_INHERIT_RESET : 0u);
-    return embi_style_finish_groups(e, sc);
+    embi_style *s = embi_style_finish_groups(e, sc);
+    /* VARMEM: the groups pin the blocks of the values they took; the rest go. */
+    embi_style_vblock_release_holds(e);
+    embi_arena_reset_to(&e->vscratch, vmark);
+    return s;
 }

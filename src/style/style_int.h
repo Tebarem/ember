@@ -84,6 +84,8 @@ typedef struct embi_pdecl {
     uint16_t prop;       /* top-level property id (0 for custom) */
     uint8_t flags;       /* EMBI_PD_* */
     uint32_t nlh;
+    uint32_t serial;     /* HAS_VAR: unique in the engine (the var() cache keys on it: a style attribute's declarations are
+                          * freed, and a later one may take the same address) */
     const embi_plh *lh;  /* parsed longhands (not HAS_VAR, not CUSTOM) */
     embi_css_slice raw;  /* HAS_VAR and CUSTOM: the raw value */
 } embi_pdecl;
@@ -140,7 +142,9 @@ typedef struct embi_cust_entry {
 
 /* Computed custom properties, sorted by name. Interned (embi_style_custom_intern) and counted by the styles that hold it:
  * freed with the last of them, so a value that changes on every restyle (a splitter's --left during a drag) does not
- * grow the engine. The entries' token lists are canonical copies in the engine arena (cust_canon), which stay. */
+ * grow the engine. The entries' token lists are canonical copies (cust_canon), heap blocks counted by the maps that hold
+ * them and freed with the last. No value points into them: compute_var parses var() into scratch memory and deep-copies
+ * the result into a value block (VARMEM, below). */
 typedef struct embi_custom_map embi_custom_map;
 struct embi_custom_map {
     uint32_t n;
@@ -500,17 +504,73 @@ typedef struct embi_share_slot {
 
 /* ------------------------------------------------------------------ engine */
 
-/* A value of a declaration with var() (compute.c compute_var), for one longhand and one substituted text. */
-typedef struct embi_varrec {
-    const void *d;          /* the declaration (embi_pdecl) */
-    const char *text;       /* the text after substitution (engine arena copy) */
+/* ---- VARMEM: the memory of values that change with custom properties.
+ *
+ * A drag that sets a new value of a custom property on every move (the editor's splitter sets --left on the workspace) makes
+ * new values on every move: the style attribute's declarations, the custom property maps and their token lists, the value
+ * of each declaration that reads the property through var(), and what is computed from those (calc(), em). None of them may
+ * live as long as the engine. They follow the lifetime rule of animated values (style.h, value blocks): each lives in a value
+ * block that the style groups pointing into it pin, and goes with the last of them.
+ * - A var() value (compute_var) is parsed into scratch memory and deep-copied into a block of its own, with its canonical
+ *   record (embi_style_canon_vol): equal values are still one pointer. The cache record of its text (embi_varrec) goes with
+ *   the block. A value computed from a block's value (finalize: calc(), em, relative colors) goes to a block too.
+ * - A style attribute's declarations (embi_attrrec) live in a block that the record holds while it is cached; records that
+ *   no restyle used for a while are dropped when their number doubles.
+ * - Custom property maps and their token lists are counted by the styles that hold them (intern.c).
+ * The permanent canonical values (style sheets, initial values) stay in the engine arena. When one of them is a value
+ * that a block holds already, that block is kept for good (embi_style_canon): a permanent holder never points into memory
+ * that goes.
+ * Between the computation of a value and the group that holds it, the cascade holds its block (embi_style_vblock_hold); the
+ * holds are let go when the element's style is built (embi_style_vblock_release_holds). */
+enum { EMBI_VB_ANIM = 0, EMBI_VB_VAR = 1 };
+
+typedef struct embi_canon_rec embi_canon_rec;
+typedef struct embi_varrec embi_varrec;
+typedef struct embi_vpiece embi_vpiece;
+
+struct embi_style_vblock {
+    embi_arena ar;
+    uint32_t pins; /* groups that point into the block (and VARMEM holds) */
+    bool held;     /* the animation layer has not dropped it yet (VARMEM: the attribute record, or the cascade, holds it) */
+    bool sealed;   /* its pieces are in the page map */
+    bool kept;     /* VARMEM: a permanent canonical value is in it: never freed before the engine */
+    uint8_t kind;  /* EMBI_VB_* */
+    embi_style_vblock *next; /* on the free list */
+    embi_vpiece *pieces;     /* its pieces while sealed; the array is kept across reuse */
+    uint32_t npieces, cappieces;
+    const embi_arena_block *sealed_last; /* the arena at the seal, to check that it did not grow after it */
+    size_t sealed_used;
+    embi_canon_rec *canon;   /* VARMEM: the canonical records in its memory (they leave the engine's table with it) */
+    embi_varrec *recs;       /* VARMEM: the var() cache records whose value is in it (freed with it) */
+};
+
+/* A value of a declaration with var() (compute.c compute_var), for one longhand and one substituted text. A heap block: it
+ * goes with the value block of its value (VARMEM), or when the cache is cleared. */
+struct embi_varrec {
+    uint64_t key;           /* its key in the engine's vcache */
+    uint32_t serial;        /* the declaration (embi_pdecl.serial) */
     uint32_t len;
     uint16_t orig;          /* the longhand */
     uint16_t prop;          /* the declared property (a shorthand gives other longhands from the same text) */
     const embi_value *v;    /* the canonical value, nullptr when the text is invalid for the longhand */
-} embi_varrec;
+    embi_style_vblock *blk; /* the block v is in, nullptr when v outlives the record */
+    embi_varrec *prev, *next; /* blk's records */
+    char text[];            /* the text after substitution */
+};
+
+/* VARMEM: a cached style attribute (cascade.c embi_style_gather_attr). */
+typedef struct embi_attrrec embi_attrrec;
+struct embi_attrrec {
+    embi_style_declrec r;   /* its declarations; the text and every part are in b */
+    uint64_t key;           /* its key in the engine's attrs */
+    uint64_t pass;          /* the last resolve pass that used it */
+    embi_style_vblock *b;   /* its memory, held while the record is cached */
+    EMBI_VEC(embi_style_vblock *) xp; /* the blocks of canonical values it took from elsewhere, pinned */
+    embi_attrrec *prev, *next;
+};
 
 #define EMBI_STYLE_VCACHE_MAX 65536u
+#define EMBI_STYLE_ATTR_SWEEP_MIN 32u
 
 struct embi_style_engine {
     embi_fontdb *fonts;
@@ -533,9 +593,16 @@ struct embi_style_engine {
     embi_hashmap stab;           /* style hash -> style */
     embi_hashmap ctab;           /* CF1: content hash -> custom property map (embi_style_custom_intern) */
     embi_custom_map *custom_live; /* every live custom map (embi_custom_map.prev/next) */
-    embi_hashmap cvtab;          /* token list hash -> its canonical copy (embi_cust_canon), the value of map entries */
-    embi_hashmap cvown;          /* the canonical copies' addresses -> their lengths */
-    embi_hashmap hints;          /* declaration cache: hash -> embi_style_declrec */
+    embi_hashmap cvtab;          /* token list hash -> its canonical copy (cust_canon), the value of map entries */
+    embi_hashmap cvown;          /* the canonical copies' token arrays -> their records */
+    size_t cv_bytes;             /* the canonical copies' bytes */
+    embi_hashmap hints;          /* presentational hint cache: hash -> embi_style_declrec */
+    embi_hashmap attrs;          /* VARMEM: style attribute cache: hash -> embi_attrrec */
+    embi_attrrec *attr_list;     /* every cached style attribute */
+    uint32_t nattrs, attr_sweep; /* their number, and the number at which the unused ones are dropped */
+    size_t attr_bytes;           /* the records' bytes (their blocks are in vblock_bytes[EMBI_VB_VAR]) */
+    uint32_t decl_serial;        /* the last embi_pdecl.serial given out */
+    EMBI_VEC(embi_style_vblock *) vhold; /* VARMEM: the blocks the running cascade holds */
     embi_hashmap rcache;         /* flatten cache: rule/nest hash -> embi_rcache_rec (sheets are immutable) */
     const embi_value *w_med;     /* the used initial border/outline width (medium, 3px) */
     uint64_t cache_hits, cache_misses;
@@ -593,6 +660,7 @@ struct embi_style_engine {
     embi_hashmap vcache;          /* key hash -> embi_varrec */
     embi_sb vsb;
     uint32_t nvcache;
+    size_t vcache_bytes;
     /* WPTASAN (vblock.c): the value blocks of the animation layer. vpages maps a page of memory to the chain of the pieces of
      * sealed blocks on it (nvpieces of them in all); vpins maps a group that points into some block to the block (or, tagged with bit 0, to an embi_vpin_list
      * when it points into several). */
@@ -600,8 +668,8 @@ struct embi_style_engine {
     uint8_t *vfilter; /* a counting filter in front of vpages (vblock.c) */
     uint32_t nvpieces;
     embi_hashmap vpins;
-    uint32_t nvblocks;
-    size_t vblock_bytes;
+    uint32_t nvblocks[2];         /* by kind (EMBI_VB_*): embi_style_vblock_count is the animation layer's */
+    size_t vblock_bytes[2];
     embi_style_vblock *vfree; /* freed blocks kept for reuse (their arena reset to its first block) */
     uint32_t nvfree;
     /* WPTASAN: the restyle that apply runs in (embi_style_anim_pass, embi_style_anim_own_change) */
@@ -623,8 +691,17 @@ struct embi_style_engine {
 /* ------------------------------------------------------------------ intern.c */
 
 /* Canonical copy of a value: simple values are deduplicated by their serialization. The result
- * lives as long as the engine. */
+ * lives as long as the engine (VARMEM: a value block it is found in is kept). */
 const embi_value *embi_style_canon(embi_style_engine *e, const embi_value *v);
+/* VARMEM: the canonical value equal to v, for a holder that pins blocks (a style group, through the cascade's hold, or an
+ * attribute record). Found: that value, and *blk its block (nullptr when it is in the engine arena). Not found: v is copied
+ * into the open block `into`, and canonical there when it is simple (it leaves the table with the block): a deep copy when
+ * deep is set, else the struct alone (its parts are in the block already); *blk = into. With into nullptr a block is opened
+ * for it, sealed and held by the running cascade (embi_style_vblock_hold), and *blk is that block. */
+const embi_value *embi_style_canon_vol(embi_style_engine *e, const embi_value *v, embi_style_vblock *into, bool deep,
+                                       embi_style_vblock **blk);
+/* VARMEM: takes the canonical records of a block that goes out of the engine's table. */
+void embi_style_canon_forget(embi_style_engine *e, embi_style_vblock *b);
 /* A group with the given values (one per slot, canonical), owned by the caller (one reference). */
 const embi_style_group *embi_style_group_intern(embi_style_engine *e, uint32_t gid,
                                                 const embi_value *const *vals);
@@ -679,6 +756,23 @@ void embi_style_vpin_group(embi_style_engine *e, const embi_style_group *g);
 void embi_style_vunpin_group(embi_style_engine *e, const embi_style_group *g);
 /* Engine teardown: frees the blocks that are left. */
 void embi_style_vblocks_free(embi_style_engine *e);
+/* VARMEM: a new block of values computed from custom properties, held by the caller (drop it, or hold it for the cascade). */
+embi_style_vblock *embi_style_vblock_open_var(embi_style_engine *e, size_t block_size);
+/* VARMEM: the VAR block p lies in (a sealed one), or nullptr. */
+embi_style_vblock *embi_style_vblock_var_of(const embi_style_engine *e, const void *p);
+/* VARMEM: the running cascade holds b until embi_style_vblock_release_holds (the end of the element's cascade). */
+void embi_style_vblock_hold(embi_style_engine *e, embi_style_vblock *b);
+void embi_style_vblock_release_holds(embi_style_engine *e);
+/* VARMEM: a pin of a holder other than a group (an attribute record), and its release. */
+void embi_style_vblock_pin(embi_style_vblock *b);
+void embi_style_vblock_unpin(embi_style_engine *e, embi_style_vblock *b);
+/* VARMEM: b holds a permanent canonical value: it stays until the engine goes. */
+void embi_style_vblock_keep(embi_style_vblock *b);
+/* VARMEM (compute.c): frees the var() cache records of a block that goes; and every record (the cache starts over). */
+void embi_style_varrecs_drop(embi_style_engine *e, embi_style_vblock *b);
+void embi_style_vcache_clear(embi_style_engine *e);
+/* VARMEM (cascade.c): drops every cached style attribute (engine teardown). */
+void embi_style_attrs_free(embi_style_engine *e);
 
 /* ------------------------------------------------------------------ flatten.c */
 
@@ -698,6 +792,10 @@ bool embi_style_sel_anc_state(const embi_sel_complex *c);
 /* Preparses a declaration list into the engine arena. */
 const embi_pdecl *embi_style_preparse(embi_style_engine *e, const embi_css_decl *decls, uint32_t n,
                                       uint32_t *count);
+/* VARMEM: preparses a style attribute's declarations into the open block of its record r (the canonical values it takes
+ * from other blocks are pinned in r->xp). */
+const embi_pdecl *embi_style_preparse_attr(embi_style_engine *e, embi_attrrec *r, const embi_css_decl *decls,
+                                           uint32_t n, uint32_t *count);
 
 /* ------------------------------------------------------------------ cascade.c */
 
@@ -770,6 +868,8 @@ void embi_style_release_subtree(embi_style_engine *e, embi_docstate *ds, embi_no
 void embi_style_cache_clear(embi_style_engine *e);
 /* Drops the matched-declarations cache and the custom swaps (what embi_style_cache_clear drops but the sharing slots). */
 void embi_style_match_cache_clear(embi_style_engine *e);
+/* Empties a slot of the matched-declarations cache: its references, and the pins on the blocks of its candidates. */
+void embi_style_mcache_slot_drop(embi_style_engine *e, embi_mcache_slot *m);
 void embi_style_value_serialize(embi_sb *sb, const embi_value *v);
 
 /* ------------------------------------------------------------------ fontface.c */

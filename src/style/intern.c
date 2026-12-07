@@ -113,11 +113,50 @@ static bool simple_value(const embi_value *v)
     }
 }
 
-typedef struct embi_canon_rec {
+struct embi_canon_rec {
     const char *text;
     uint32_t len;
     const embi_value *v;
-} embi_canon_rec;
+    uint64_t key;              /* its key in the engine's vtab */
+    embi_style_vblock *blk;    /* VARMEM: the value block it is in, nullptr for the engine arena */
+    embi_canon_rec *next;      /* the other records of blk */
+};
+
+/* Serializes the simple value v and looks it up: the record, or nullptr (*key: its vtab key, *taken: another text holds the
+ * key). */
+static const embi_canon_rec *canon_lookup(embi_style_engine *e, const embi_value *v, uint64_t *key, bool *taken)
+{
+    embi_sb_clear(&e->sb);
+    embi_value_serialize(&e->sb, v);
+    embi_str text = {e->sb.data, e->sb.len};
+    uint64_t h = embi_hash_bytes(text.ptr, text.len, 0x5157u);
+    uint64_t found = 0;
+    *key = h;
+    *taken = false;
+    if (embi_hashmap_get(&e->vtab, h, &found)) {
+        const embi_canon_rec *rec = (const embi_canon_rec *)(uintptr_t)found;
+        if (rec->len == text.len && memcmp(rec->text, text.ptr, text.len) == 0) {
+            return rec;
+        }
+        *taken = true; /* a hash collision: the value stays uncanonical. Practically unreachable. */
+    }
+    return nullptr;
+}
+
+/* A record for the text in e->sb (canon_lookup's) and nv, in arena a. */
+static embi_canon_rec *canon_add(embi_style_engine *e, embi_arena *a, const embi_value *nv, uint64_t key,
+                                 embi_style_vblock *blk)
+{
+    embi_canon_rec *rec = embi_arena_alloc(a, sizeof *rec, 8);
+    rec->text = embi_style_copy_str(a, (embi_str){e->sb.data, e->sb.len}).ptr;
+    rec->len = e->sb.len;
+    rec->v = nv;
+    rec->key = key;
+    rec->blk = blk;
+    rec->next = nullptr;
+    embi_hashmap_put(&e->vtab, key, (uint64_t)(uintptr_t)rec);
+    return rec;
+}
 
 const embi_value *embi_style_canon(embi_style_engine *e, const embi_value *v)
 {
@@ -126,30 +165,80 @@ const embi_value *embi_style_canon(embi_style_engine *e, const embi_value *v)
         *nv = *v;
         return nv;
     }
-    embi_sb_clear(&e->sb);
-    embi_value_serialize(&e->sb, v);
-    embi_str text = {e->sb.data, e->sb.len};
-    uint64_t h = embi_hash_bytes(text.ptr, text.len, 0x5157u);
-    uint64_t found = 0;
-    if (embi_hashmap_get(&e->vtab, h, &found)) {
-        const embi_canon_rec *rec = (const embi_canon_rec *)(uintptr_t)found;
-        if (rec->len == text.len && memcmp(rec->text, text.ptr, text.len) == 0) {
-            return rec->v;
+    uint64_t h = 0;
+    bool taken = false;
+    const embi_canon_rec *found = canon_lookup(e, v, &h, &taken);
+    if (found != nullptr) {
+        if (found->blk != nullptr) {
+            embi_style_vblock_keep(found->blk); /* VARMEM: a permanent holder now points into the block */
         }
-        /* A hash collision: keep the value uncanonical. Practically unreachable. */
-        embi_value *nv = embi_arena_alloc(&e->arena, sizeof *nv, 8);
-        *nv = *v;
-        return nv;
+        return found->v;
     }
     embi_value *nv = embi_arena_alloc(&e->arena, sizeof *nv, 8);
     *nv = *v;
-    embi_canon_rec *rec = embi_arena_alloc(&e->arena, sizeof *rec, 8);
-    rec->text = embi_style_copy_str(&e->arena, text).ptr;
-    rec->len = text.len;
-    rec->v = nv;
-    embi_hashmap_put(&e->vtab, h, (uint64_t)(uintptr_t)rec);
+    if (!taken) {
+        (void)canon_add(e, &e->arena, nv, h, nullptr);
+    }
     return nv;
 }
+
+const embi_value *embi_style_canon_vol(embi_style_engine *e, const embi_value *v, embi_style_vblock *into, bool deep,
+                                       embi_style_vblock **blk)
+{
+    bool simple = simple_value(v);
+    uint64_t h = 0;
+    bool taken = false;
+    if (simple) {
+        const embi_canon_rec *found = canon_lookup(e, v, &h, &taken);
+        if (found != nullptr) {
+            *blk = found->blk;
+            return found->v;
+        }
+    }
+    embi_style_vblock *b = into != nullptr ? into : embi_style_vblock_open_var(e, 256);
+    embi_arena *a = embi_style_vblock_arena(b);
+    embi_value *nv = embi_arena_alloc(a, sizeof *nv, 8);
+    if (deep) {
+        embi_value_copy(a, v, nv);
+    } else {
+        *nv = *v;
+    }
+    if (simple && !taken) {
+        /* e->sb still holds the text: embi_value_copy does not serialize */
+        embi_canon_rec *rec = canon_add(e, a, nv, h, b);
+        rec->next = b->canon;
+        b->canon = rec;
+    }
+    if (into == nullptr) {
+        /* the running cascade holds the new block instead of the caller: it goes with the cascade's holds unless a group
+         * pins it by then */
+        embi_style_vblock_seal(e, b);
+        embi_style_vblock_hold(e, b);
+        embi_style_vblock_drop(e, b);
+    }
+    *blk = b;
+    return nv;
+}
+
+void embi_style_canon_forget(embi_style_engine *e, embi_style_vblock *b)
+{
+    for (embi_canon_rec *r = b->canon; r != nullptr; r = r->next) {
+        (void)embi_hashmap_remove_if(&e->vtab, r->key, (uint64_t)(uintptr_t)r);
+    }
+    b->canon = nullptr;
+}
+
+/* The canonical copy of a token list (cust_canon, below), counted by the map entries that hold it. */
+typedef struct embi_cvrec {
+    uint32_t refs; /* map entries that hold it */
+    uint32_t n;
+    uint64_t key;  /* its key in cvtab */
+    size_t bytes;
+    embi_css_cv cv[];
+} embi_cvrec;
+
+static embi_cvrec *cvrec_of(const embi_style_engine *e, const embi_css_cv *p);
+static void cvrec_free(embi_style_engine *e, embi_cvrec *r);
 
 static size_t custom_size(uint32_t n)
 {
@@ -185,6 +274,13 @@ static void custom_free(embi_style_engine *e, embi_custom_map *m)
     if (e->mdiff_x == m || e->mdiff_y == m) {
         e->mdiff_x = e->mdiff_y = nullptr; /* (the sharing cache's last compare: the address may be another map's next) */
         e->mdiff = 0;
+    }
+    for (uint32_t i = 0; i < m->n; i++) {
+        embi_cvrec *r = m->e[i].val.n > 0 ? cvrec_of(e, m->e[i].val.p) : nullptr;
+        EMBI_ASSERT(m->e[i].val.n == 0 || (r != nullptr && r->refs > 0));
+        if (r != nullptr && --r->refs == 0) {
+            cvrec_free(e, r);
+        }
     }
     if (m->prev != nullptr) {
         m->prev->next = m->next;
@@ -229,6 +325,17 @@ void embi_style_custom_free_all(embi_style_engine *e)
     while (e->custom_live != nullptr) {
         custom_free(e, e->custom_live);
     }
+    /* token lists no map took (none, unless a map was never made from them) */
+    EMBI_VEC(embi_cvrec *) left = {0};
+    embi_hashmap_iter it = embi_hashmap_iter_begin(&e->cvown);
+    uint64_t k = 0, v = 0;
+    while (embi_hashmap_iter_next(&it, &k, &v)) {
+        embi_vec_push(&left, (embi_cvrec *)(uintptr_t)v);
+    }
+    for (uint32_t i = 0; i < left.len; i++) {
+        cvrec_free(e, left.data[i]);
+    }
+    embi_vec_free(&left);
 }
 
 /* CF1: interning of custom property maps. Two token lists are equal when every field of every token is (the strings by
@@ -282,72 +389,119 @@ static bool cvs_same(const embi_css_cv *a, const embi_css_cv *b, uint32_t n)
     return true;
 }
 
-/* A copy of the token list p in the engine's arena: the token strings and the nested lists too. The values of a custom
- * property map point into the memory of the declaration they came from (a style sheet's arena, the engine arena for a
- * style attribute). An interned map lives as long as the engine and later maps are compared with it, so it owns its
- * tokens rather than rely on the engine keeping every sheet it was given (retain_sheet) for as long. */
-static embi_str str_own(embi_style_engine *e, embi_str s)
+/* The canonical copy of a token list (cust_canon): one heap block with the tokens, their nested lists and their strings,
+ * counted by the custom property maps whose entries hold it and freed with the last of them. The values of a custom
+ * property map point into the memory of the declaration they came from (a style sheet's arena, a style attribute's block,
+ * the cascade's scratch memory for a substitution): the canonical copy owns its tokens instead. */
+
+#define CV_ALIGN (alignof(embi_css_cv))
+
+static size_t cvs_size(const embi_css_cv *p, uint32_t n)
+{
+    size_t z = sizeof(embi_css_cv) * n;
+    for (uint32_t i = 0; i < n; i++) {
+        z += p[i].tok.value.len + p[i].tok.repr.len;
+        if (p[i].nkids > 0) {
+            z += CV_ALIGN - 1 + cvs_size(p[i].kids, p[i].nkids);
+        }
+    }
+    return z;
+}
+
+/* Copies a string to *cur onwards. */
+static embi_str str_own(char **cur, embi_str s)
 {
     if (s.len == 0) {
         return (embi_str){"", 0};
     }
-    char *d = embi_arena_alloc(&e->arena, s.len, 1);
+    char *d = *cur;
     memcpy(d, s.ptr, s.len);
+    *cur += s.len;
     return (embi_str){d, s.len};
 }
 
-static const embi_css_cv *cvs_own(embi_style_engine *e, const embi_css_cv *p, uint32_t n)
+/* Copies p[0..n) to d, and its nested lists and strings to *cur onwards (within cvs_size of p). */
+static void cvs_own(char **cur, embi_css_cv *d, const embi_css_cv *p, uint32_t n)
 {
-    if (n == 0) {
-        return nullptr;
-    }
-    embi_css_cv *d = embi_arena_alloc(&e->arena, sizeof(embi_css_cv) * n, 8);
     for (uint32_t i = 0; i < n; i++) {
         d[i] = p[i];
-        d[i].tok.value = str_own(e, p[i].tok.value);
-        d[i].tok.repr = str_own(e, p[i].tok.repr);
-        d[i].kids = cvs_own(e, p[i].kids, p[i].nkids);
     }
-    return d;
+    for (uint32_t i = 0; i < n; i++) {
+        if (p[i].nkids > 0) {
+            *cur = (char *)(((uintptr_t)*cur + CV_ALIGN - 1) & ~(uintptr_t)(CV_ALIGN - 1));
+            embi_css_cv *k = (embi_css_cv *)(void *)*cur;
+            *cur += sizeof(embi_css_cv) * p[i].nkids;
+            cvs_own(cur, k, p[i].kids, p[i].nkids);
+            d[i].kids = k;
+        } else {
+            d[i].kids = nullptr;
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        d[i].tok.value = str_own(cur, p[i].tok.value);
+        d[i].tok.repr = str_own(cur, p[i].tok.repr);
+    }
 }
 
-/* The canonical copy of the token list v: one copy per content in the engine's arena (a hash collision leaves a second
- * copy, which only costs the pointer compares below a miss). An entry a map passes on from its parent is canonical
- * already and found by its address, without hashing its tokens; so is the same value in the next map built from the same
- * declarations. Equal pointers then mean equal values, which lets maps (here, CF1) and restyles (embi_style_diff, the
- * custom-only walk) compare entries without serializing them. */
+static embi_cvrec *cvrec_of(const embi_style_engine *e, const embi_css_cv *p)
+{
+    uint64_t found = 0;
+    return embi_hashmap_get(&e->cvown, (uint64_t)(uintptr_t)p, &found) ? (embi_cvrec *)(uintptr_t)found : nullptr;
+}
+
+static void cvrec_free(embi_style_engine *e, embi_cvrec *r)
+{
+    (void)embi_hashmap_remove_if(&e->cvtab, r->key, (uint64_t)(uintptr_t)r);
+    (void)embi_hashmap_remove(&e->cvown, (uint64_t)(uintptr_t)r->cv);
+    e->cv_bytes -= r->bytes;
+    embi_free(r, r->bytes);
+}
+
+/* The canonical copy of the token list v: one copy per content (a hash collision leaves a second copy, which only costs
+ * the pointer compares below a miss). An entry a map passes on from its parent is canonical already and found by its
+ * address, without hashing its tokens; so is the same value in the next map built from the same declarations. Equal
+ * pointers then mean equal values, which lets maps (here, CF1) and restyles (embi_style_diff, the custom-only walk) compare
+ * entries without serializing them. A new copy belongs to no one until a map holds it (custom_alloc). */
 static embi_css_slice cust_canon(embi_style_engine *e, embi_css_slice v)
 {
     if (v.n == 0) {
         return (embi_css_slice){nullptr, 0};
     }
-    uint64_t found = 0;
-    if (embi_hashmap_get(&e->cvown, (uint64_t)(uintptr_t)v.p, &found) && found == v.n) {
+    const embi_cvrec *own = cvrec_of(e, v.p);
+    if (own != nullptr && own->n == v.n) {
         return v;
     }
     uint64_t h = cvs_hash(v.p, v.n, embi_hash64(0x6376u ^ v.n));
+    uint64_t found = 0;
     if (embi_hashmap_get(&e->cvtab, h, &found)) {
-        const embi_css_slice *c = (const embi_css_slice *)(uintptr_t)found;
-        if (c->n == v.n && cvs_same(c->p, v.p, v.n)) {
-            return *c;
+        const embi_cvrec *c = (const embi_cvrec *)(uintptr_t)found;
+        if (c->n == v.n && cvs_same(c->cv, v.p, v.n)) {
+            return (embi_css_slice){c->cv, c->n};
         }
     }
-    embi_css_slice *c = embi_arena_alloc(&e->arena, sizeof *c, 8);
+    size_t bytes = sizeof(embi_cvrec) + cvs_size(v.p, v.n);
+    embi_cvrec *c = embi_alloc(bytes);
+    c->refs = 0;
     c->n = v.n;
-    c->p = cvs_own(e, v.p, v.n);
+    c->key = h;
+    c->bytes = bytes;
+    char *cur = (char *)(void *)(c->cv + v.n);
+    cvs_own(&cur, c->cv, v.p, v.n);
+    EMBI_ASSERT((size_t)(cur - (char *)c) <= bytes);
     if (found == 0) {
         embi_hashmap_put(&e->cvtab, h, (uint64_t)(uintptr_t)c);
     }
-    embi_hashmap_put(&e->cvown, (uint64_t)(uintptr_t)c->p, v.n);
-    return *c;
+    embi_hashmap_put(&e->cvown, (uint64_t)(uintptr_t)c->cv, (uint64_t)(uintptr_t)c);
+    e->cv_bytes += bytes;
+    return (embi_css_slice){c->cv, c->n};
 }
 
 #ifndef NDEBUG
 /* Whether v is a canonical token list (cust_canon gives it back as it is). */
 static bool cust_is_canon(const embi_style_engine *e, embi_css_slice v)
 {
-    uint64_t found = 0;
-    return v.n == 0 ? v.p == nullptr : embi_hashmap_get(&e->cvown, (uint64_t)(uintptr_t)v.p, &found) && found == v.n;
+    const embi_cvrec *own = v.n == 0 ? nullptr : cvrec_of(e, v.p);
+    return v.n == 0 ? v.p == nullptr : own != nullptr && own->n == v.n;
 }
 #endif
 
@@ -417,6 +571,11 @@ static const embi_custom_map *custom_intern(embi_style_engine *e, const embi_cus
     if (res == nullptr) {
         embi_custom_map *m = custom_alloc(e, n, acc);
         memcpy(m->e, c, sizeof(embi_cust_entry) * n);
+        for (uint32_t i = 0; i < n; i++) {
+            if (c[i].val.n > 0) {
+                cvrec_of(e, c[i].val.p)->refs++; /* the map holds its token lists */
+            }
+        }
         if (found == 0) {
             embi_hashmap_put(&e->ctab, h, (uint64_t)(uintptr_t)m);
         }

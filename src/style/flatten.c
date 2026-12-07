@@ -136,12 +136,35 @@ static uint32_t assign_ranks(embi_flat *f, uint32_t node, uint32_t next_rank)
 
 /* ------------------------------------------------------------------ declarations */
 
-/* Preparses a declaration block. The result lives in the engine arena. */
-static const embi_pdecl *preparse(embi_flat *f, const embi_css_decl *decls, uint32_t n,
+/* The canonical value of a preparsed declaration. A style attribute's (VARMEM) is put in its record's block (or found
+ * elsewhere: a value block it lies in is pinned by the record); a style sheet's lives as long as the engine. */
+static const embi_value *pcanon(embi_style_engine *e, embi_attrrec *ar, const embi_value *v)
+{
+    if (ar == nullptr) {
+        return embi_style_canon(e, v);
+    }
+    embi_style_vblock *b = nullptr;
+    const embi_value *c = embi_style_canon_vol(e, v, ar->b, false, &b);
+    if (b != nullptr && b != ar->b) {
+        bool seen = false;
+        for (uint32_t i = 0; i < ar->xp.len && !seen; i++) {
+            seen = ar->xp.data[i] == b;
+        }
+        if (!seen) {
+            embi_style_vblock_pin(b);
+            embi_vec_push(&ar->xp, b);
+        }
+    }
+    return c;
+}
+
+/* Preparses a declaration block. The result lives in the engine arena, or for a style attribute (ar) in its block. */
+static const embi_pdecl *preparse(embi_flat *f, embi_attrrec *ar, const embi_css_decl *decls, uint32_t n,
                                   uint32_t *count)
 {
     embi_style_engine *e = f->eng;
-    embi_pdecl *out = embi_arena_alloc(&e->arena, sizeof(embi_pdecl) * (size_t)(n + 1), 8);
+    embi_arena *a = ar != nullptr ? embi_style_vblock_arena(ar->b) : &e->arena;
+    embi_pdecl *out = embi_arena_alloc(a, sizeof(embi_pdecl) * (size_t)(n + 1), 8);
     uint32_t k = 0;
     for (uint32_t i = 0; i < n; i++) {
         const embi_css_decl *d = &decls[i];
@@ -164,9 +187,9 @@ static const embi_pdecl *preparse(embi_flat *f, const embi_css_decl *decls, uint
             if (wk != 0) {
                 embi_value kv = {0};
                 kv.kind = (uint8_t)wk;
-                embi_plh *pl = embi_arena_alloc(&e->arena, sizeof(embi_plh), 8);
+                embi_plh *pl = embi_arena_alloc(a, sizeof(embi_plh), 8);
                 pl[0].prop = 0;
-                pl[0].val = embi_style_canon(e, &kv);
+                pl[0].val = pcanon(e, ar, &kv);
                 pd.flags |= EMBI_PD_ALL;
                 pd.lh = pl;
                 pd.nlh = 1;
@@ -185,18 +208,19 @@ static const embi_pdecl *preparse(embi_flat *f, const embi_css_decl *decls, uint
         if (embi_css_has_var(d->value) || (prop != EMBI_PROP_content && embi_css_has_attr(d->value))) {
             pd.flags |= EMBI_PD_HAS_VAR;
             pd.raw = d->value;
+            pd.serial = ++e->decl_serial;
             out[k++] = pd;
             continue;
         }
         embi_longhand lh[EMBI_LONGHAND_MAX];
-        uint32_t cnt = embi_css_parse_decl(&e->arena, prop, d->value, lh, EMBI_LONGHAND_MAX);
+        uint32_t cnt = embi_css_parse_decl(a, prop, d->value, lh, EMBI_LONGHAND_MAX);
         if (cnt == 0) {
             continue; /* invalid for its property: dropped */
         }
-        embi_plh *pl = embi_arena_alloc(&e->arena, sizeof(embi_plh) * cnt, 8);
+        embi_plh *pl = embi_arena_alloc(a, sizeof(embi_plh) * cnt, 8);
         for (uint32_t j = 0; j < cnt; j++) {
             pl[j].prop = lh[j].prop;
-            pl[j].val = embi_style_canon(e, &lh[j].value);
+            pl[j].val = pcanon(e, ar, &lh[j].value);
         }
         pd.lh = pl;
         pd.nlh = cnt;
@@ -300,7 +324,7 @@ static const embi_rcache_rec *rule_compiled(embi_flat *f, const embi_css_rule *r
     uint32_t nd = 0;
     const embi_pdecl *pds = nullptr;
     if (list != nullptr) {
-        pds = preparse(f, r->decls, r->ndecls, &nd);
+        pds = preparse(f, nullptr, r->decls, r->ndecls, &nd);
     }
     return rcache_put(f, r, nest, list, pds, nd);
 }
@@ -391,7 +415,7 @@ static void flatten_rules(embi_flat *f, const embi_css_rule *rules, uint32_t n, 
                     const embi_rcache_rec *rec = rcache_find(f, r, nest);
                     if (rec == nullptr) {
                         uint32_t nd0 = 0;
-                        const embi_pdecl *pds0 = preparse(f, r->decls, r->ndecls, &nd0);
+                        const embi_pdecl *pds0 = preparse(f, nullptr, r->decls, r->ndecls, &nd0);
                         rec = rcache_put(f, r, nest, nest, pds0, nd0);
                     }
                     uint64_t order = (f->seq << 32) | r->order;
@@ -754,5 +778,14 @@ const embi_pdecl *embi_style_preparse(embi_style_engine *e, const embi_css_decl 
     embi_flat f;
     memset(&f, 0, sizeof f);
     f.eng = e;
-    return preparse(&f, decls, n, count);
+    return preparse(&f, nullptr, decls, n, count);
+}
+
+const embi_pdecl *embi_style_preparse_attr(embi_style_engine *e, embi_attrrec *r, const embi_css_decl *decls,
+                                           uint32_t n, uint32_t *count)
+{
+    embi_flat f;
+    memset(&f, 0, sizeof f);
+    f.eng = e;
+    return preparse(&f, r, decls, n, count);
 }

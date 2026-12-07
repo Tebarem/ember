@@ -216,6 +216,8 @@ typedef struct embi_style_stats {
     uint32_t styles, groups, custom_maps;
     size_t bytes;        /* interned styles, groups and custom maps (not the element slots) */
     size_t arena_bytes;  /* the engine arena: declared and canonical values, cached declarations */
+    size_t value_bytes;  /* the memory that comes and goes with custom properties and style attributes: value blocks, cached
+                          * style attributes, var() cache records, custom property token lists */
     uint64_t share_hits, share_misses; /* style sharing cache lookups of non-root elements */
     uint64_t share_xhits;              /* ... the hits of slots an earlier restyle pass stored (a new element equal to one it
                                         * replaces takes its style without a cascade) */
@@ -469,8 +471,10 @@ const void *embi_style_group_key(const embi_style *s, embi_prop_id prop);
  * under an old parent), and unpins them when it is freed. Styles hold their groups, so a style keeps its values alive for as
  * long as anyone keeps the style: a slot not restyled for many frames, the sharing cache, the change tracking, a layout
  * grave, the animator's kept base and parent styles. Nothing in a block points outside it (the animation layer fills it with
- * deep copies, embi_value_copy), so pinning the block of a value keeps all of the value alive. Other value memory of the
- * engine (its arena, the sheets it retains) lives as long as the engine, so groups never point into memory that goes first.
+ * deep copies, embi_value_copy), so pinning the block of a value keeps all of the value alive. The engine keeps the values
+ * that come and go with custom properties and style attributes in blocks of its own under the same rule (VARMEM,
+ * style_int.h). Other value memory of the engine (its arena, the sheets it retains) lives as long as the engine, so groups
+ * never point into memory that goes first.
  * Cost: one page-map lookup per slot when a group is created while blocks exist, one hash lookup when such a group is
  * freed, O(1) per block sealed and per block freed (see vblock.c); nothing while no block exists (no animation). Use: open a block, copy the values into its arena, seal it, build the
  * overlay, drop it. */
@@ -482,7 +486,7 @@ embi_arena *embi_style_vblock_arena(embi_style_vblock *b);
 void embi_style_vblock_seal(embi_style_engine *e, embi_style_vblock *b);
 /* The caller lets go: the block goes once no group pins it (at once when none does). */
 void embi_style_vblock_drop(embi_style_engine *e, embi_style_vblock *b);
-/* The blocks alive, and their bytes. */
+/* The blocks of the animation layer alive, and their bytes (the engine's own are in embi_style_stats.value_bytes). */
 uint32_t embi_style_vblock_count(const embi_style_engine *e);
 size_t embi_style_vblock_bytes(const embi_style_engine *e);
 /* A test hook: the sealed block whose memory contains p, or nullptr. */

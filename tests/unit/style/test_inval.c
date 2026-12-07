@@ -605,6 +605,121 @@ EMB_TEST(custom_property_drag_frees_the_maps_it_leaves)
     embi_incr_set_verify(0);
 }
 
+/* VARMEM: everything a new value of the dragged property makes goes again once no style holds it: the shell's style
+ * attribute, the custom property maps and their token lists, the value of every declaration that reads the property
+ * through var() (a grid track list, a length, a calc() through a derived property), and the values a style attribute of
+ * its own declares (a length, and an em length computed from it). So the engine's memory stops growing however many
+ * values the drag passes: the arena not at all, the rest within the slack of its caches. */
+static const char *k_mpage =
+    "<html><body><div id=ws class=ws><div class=row><div class=panel><p class=uses>a</p><p id=inl>b</p></div>"
+    "<div class=split></div><div class=panel><div class=derive><span class=usesx>c</span></div></div></div></div>"
+    "</body></html>";
+
+static size_t drag_bytes(fx *f, size_t *arena)
+{
+    embi_style_stats s;
+    embi_style_engine_stats(f->eng, &s);
+    *arena = s.arena_bytes;
+    return s.arena_bytes + s.value_bytes + s.bytes;
+}
+
+static void drag_move(fx *f, embi_element *ws, embi_element *inl, int i)
+{
+    char st[96];
+    SDL_snprintf(st, sizeof st, "--left:%dpx", 300 + i);
+    set_attr(f, ws, "style", st);
+    SDL_snprintf(st, sizeof st, "width:%dpx;margin-left:%d.5em", 100 + i, i);
+    set_attr(f, inl, "style", st);
+    (void)drag_resolve(f);
+}
+
+/* The memory the engine keeps once its sharing cache lets go (a change of the selector hooks clears the caches, and the next
+ * resolve restyles in full): the cache keeps its slots across passes, each with the style and the map of the parent it was
+ * filled under, and a new value of the shell's style attribute is a new key, so during the drag it holds up to its 512 slots'
+ * worth on top. */
+static size_t drag_kept(fx *f, uint32_t *maps)
+{
+    embi_style_set_sel_hooks(f->eng, nullptr);
+    (void)drag_resolve(f);
+    embi_style_stats s;
+    embi_style_engine_stats(f->eng, &s);
+    *maps = s.custom_maps;
+    size_t arena = 0;
+    return drag_bytes(f, &arena);
+}
+
+EMB_TEST(custom_property_drag_keeps_the_engine_memory_bounded)
+{
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    fx f = make(k_mpage, k_cmcss);
+    embi_style_track(f.eng, f.doc, true);
+    (void)drag_resolve(&f);
+    embi_element *ws = by_id(&f, "ws");
+    embi_element *inl = by_id(&f, "inl");
+    uint32_t maps1 = 0, maps2 = 0;
+    const int n = 400;
+    size_t arena0 = 0, arena1 = 0, arena2 = 0, kept1 = 0, kept2 = 0;
+    for (int i = 0; i < 2 * n; i++) {
+        if (i == 64) {
+            (void)drag_bytes(&f, &arena0); /* past the first sweep of the style attribute cache */
+        }
+        drag_move(&f, ws, inl, i);
+        size_t arena = 0;
+        (void)drag_bytes(&f, &arena);
+        if (i == n - 1) {
+            arena1 = arena;
+            kept1 = drag_kept(&f, &maps1);
+        }
+        arena2 = arena;
+    }
+    kept2 = drag_kept(&f, &maps2);
+    SDL_Log("arena %zu -> %zu -> %zu (%.0f bytes per value), kept %zu -> %zu, custom maps kept %u -> %u", arena0, arena1, arena2,
+            (double)(arena2 - arena0) / (2 * n - 64), kept1, kept2, maps1, maps2);
+    EMB_CHECK(arena1 == arena0); /* 7 KB per value before VARMEM */
+    EMB_CHECK(arena2 == arena0);
+    EMB_CHECK(kept2 <= kept1 + 1024);
+    EMB_CHECK(maps2 == maps1);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    embi_incr_set_verify(0);
+}
+
+/* VARMEM: with the arenas' poison on, a value given back while a style still points at it reads as poison. No style of the
+ * drag does, and the restyles never read one. */
+static uint32_t poisoned_styles(fx *f, embi_node *n)
+{
+    uint32_t bad = 0;
+    for (embi_node *k = n->first_child; k != nullptr; k = k->next) {
+        if (embi_is_element(k)) {
+            bad += embi_style_debug_poisoned(embi_style_get(f->eng, (embi_element *)k, EMBI_PE_NONE));
+            bad += poisoned_styles(f, k);
+        }
+    }
+    return bad;
+}
+
+EMB_TEST(custom_property_drag_never_frees_a_value_a_style_holds)
+{
+    embi_arena_debug_poison(true);
+    embi_incr_set_verify(2);
+    uint32_t base_fail = embi_incr_verify_failures();
+    fx f = make(k_mpage, k_cmcss);
+    embi_style_track(f.eng, f.doc, true);
+    (void)drag_resolve(&f);
+    embi_element *ws = by_id(&f, "ws");
+    embi_element *inl = by_id(&f, "inl");
+    for (int i = 0; i < 120; i++) {
+        drag_move(&f, ws, inl, i % 3 == 2 ? i - 2 : i); /* some values come back */
+        EMB_CHECK_EQ_INT((int)poisoned_styles(&f, &f.doc->base), 0);
+    }
+    EMB_CHECK_EQ_INT((int)embi_style_debug_poison_reads(f.eng), 0);
+    EMB_CHECK(embi_incr_verify_failures() == base_fail);
+    destroy(&f);
+    embi_incr_set_verify(0);
+    embi_arena_debug_poison(false);
+}
+
 /* A restyle that computes the same custom properties again gives the same custom property map, so a child that only
  * inherits keeps its style object. */
 EMB_TEST(equal_custom_properties_keep_the_style_objects)

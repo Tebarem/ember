@@ -302,21 +302,54 @@ static embi_style *mcache_find(embi_style_engine *e, embi_sctx *sc, const embi_e
     return (embi_style *)(uintptr_t)m->s;
 }
 
+/* The key of a slot compares the candidates' declarations and the parent's map by address. A style attribute's declarations
+ * live in a block of their own (VARMEM: freed with the attribute's record and the last group that pins it), and a map goes
+ * with the last style that holds it; the slot pins the one and holds the other, so neither address is another's while the
+ * slot is kept. pin false: lets them go. */
+static void mcache_keep(embi_style_engine *e, const embi_mcache_slot *m, bool pin)
+{
+    for (uint32_t i = 0; i < m->n; i++) {
+        embi_style_vblock *b = m->c[i].attr ? embi_style_vblock_var_of(e, m->c[i].d) : nullptr;
+        if (b != nullptr && pin) {
+            embi_style_vblock_pin(b);
+        } else if (b != nullptr) {
+            embi_style_vblock_unpin(e, b);
+        }
+    }
+    if (pin) {
+        embi_style_custom_ref(m->pcustom);
+    } else {
+        embi_style_custom_unref(e, m->pcustom);
+    }
+}
+
+void embi_style_mcache_slot_drop(embi_style_engine *e, embi_mcache_slot *m)
+{
+    if (m->s == nullptr) {
+        return;
+    }
+    const embi_style *s = m->s, *par = m->parent;
+    mcache_keep(e, m, false);
+    m->s = nullptr;
+    m->parent = nullptr;
+    m->pcustom = nullptr;
+    m->n = 0;
+    embi_style_unref(e, s);
+    embi_style_unref(e, par);
+}
+
 /* Stores the style the cascade of the candidates gave (sc->pread and sc->vrefs as the cascade left them). */
 static void mcache_put(embi_style_engine *e, const embi_sctx *sc, const embi_element *el, uint8_t pe, uint32_t slot, uint64_t hash,
                        const embi_style *s)
 {
     embi_mcache_slot *m = &e->mcache[slot];
-    embi_style_custom_ref(sc->pcustom); /* (the key holds its map: a freed one's address may be another map's) */
+    embi_style_ref(s);
+    embi_style_ref(sc->parent);
     if (m->s != nullptr) {
-        embi_style_unref(e, m->s);
-        embi_style_unref(e, m->parent);
-        embi_style_custom_unref(e, m->pcustom);
+        embi_style_mcache_slot_drop(e, m);
     } else {
         e->mcache_filled[e->nmcache_filled++] = (uint8_t)slot;
     }
-    embi_style_ref(s);
-    embi_style_ref(sc->parent);
     e->mcache_used = true;
     m->s = s;
     m->parent = sc->parent;
@@ -329,6 +362,7 @@ static void mcache_put(embi_style_engine *e, const embi_sctx *sc, const embi_ele
     m->pe = pe;
     m->n = sc->ncands;
     memcpy(m->c, sc->cands, sizeof(embi_cand) * sc->ncands);
+    mcache_keep(e, m, true);
     e->mcache_misses++;
 }
 
@@ -1111,7 +1145,7 @@ void embi_style_share_clear(embi_style_engine *e)
 }
 
 /* A slot is the same input in a later pass: its key holds the element's identity and its ancestors', the slot holds the
- * parent style and map (maps live as long as the engine), the outcomes of the position-dependent entries and the styles of
+ * parent style and map (a reference on each), the outcomes of the position-dependent entries and the styles of
  * the pseudo-elements, a stateful slot stored while no element was in a user-action state is taken only while none is, and
  * whatever else a cascade reads (the sheets, the environment, the hooks) clears the cache when it changes
  * (embi_style_cache_clear). */

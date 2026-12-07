@@ -34,24 +34,14 @@ static uint32_t vfilter_idx(uintptr_t page)
 }
 
 /* The part of one arena block of a sealed value block on one page. */
-typedef struct embi_vpiece {
+struct embi_vpiece {
     uintptr_t lo, hi; /* the whole arena block, [lo, hi) */
     uintptr_t page;
     embi_style_vblock *b;
     struct embi_vpiece *prev, *next; /* the chain of the page */
-} embi_vpiece;
-
-struct embi_style_vblock {
-    embi_arena ar;
-    uint32_t pins; /* groups that point into the block */
-    bool held;     /* the animation layer has not dropped it yet */
-    bool sealed;   /* its pieces are in the page map */
-    embi_style_vblock *next; /* on the free list */
-    embi_vpiece *pieces;     /* its pieces while sealed; the array is kept across reuse */
-    uint32_t npieces, cappieces;
-    const embi_arena_block *sealed_last; /* the arena at the seal, to check that it did not grow after it */
-    size_t sealed_used;
 };
+
+/* The block itself is in style_int.h (VARMEM: intern.c and compute.c fill its lists). */
 
 /* Freed blocks kept for reuse, so that an overlay per animated element and frame does not cost two allocations. */
 #define VFREE_MAX 64u
@@ -177,8 +167,14 @@ static void block_free(embi_style_engine *e, embi_style_vblock *b)
         check_sealed(b);
         vr_remove_block(e, b);
     }
-    e->vblock_bytes -= block_bytes(b);
-    e->nvblocks--;
+    if (b->canon != nullptr) {
+        embi_style_canon_forget(e, b); /* VARMEM: its canonical values leave the table */
+    }
+    if (b->recs != nullptr) {
+        embi_style_varrecs_drop(e, b); /* VARMEM: and the var() cache records of its values */
+    }
+    e->vblock_bytes[b->kind] -= block_bytes(b);
+    e->nvblocks[b->kind]--;
     if (e->nvfree < VFREE_MAX) {
         embi_arena_reset(&b->ar); /* keeps its first block; in the poison mode of the tests, poisoned and kept aside */
         b->next = e->vfree;
@@ -191,11 +187,19 @@ static void block_free(embi_style_engine *e, embi_style_vblock *b)
     embi_free(b, sizeof *b);
 }
 
-embi_style_vblock *embi_style_vblock_open(embi_style_engine *e, size_t block_size)
+static embi_style_vblock *block_open(embi_style_engine *e, size_t block_size, uint8_t kind)
 {
-    embi_style_vblock *b = e->vfree;
-    if (b != nullptr && b->ar.block_size == block_size) {
-        e->vfree = b->next;
+    /* A freed block of the same size, among the first few (the animation layer and VARMEM use different sizes). */
+    embi_style_vblock *b = nullptr;
+    embi_style_vblock **pp = &e->vfree;
+    for (uint32_t k = 0; *pp != nullptr && k < 4u; k++, pp = &(*pp)->next) {
+        if ((*pp)->ar.block_size == block_size) {
+            b = *pp;
+            *pp = b->next;
+            break;
+        }
+    }
+    if (b != nullptr) {
         e->nvfree--;
         b->next = nullptr;
         b->pins = 0;
@@ -204,10 +208,19 @@ embi_style_vblock *embi_style_vblock_open(embi_style_engine *e, size_t block_siz
         b = embi_calloc(1, sizeof *b);
         embi_arena_init(&b->ar, block_size);
     }
+    b->kept = false;
+    b->kind = kind;
+    b->canon = nullptr;
+    b->recs = nullptr;
     b->held = true;
-    e->nvblocks++;
-    e->vblock_bytes += sizeof *b;
+    e->nvblocks[kind]++;
+    e->vblock_bytes[kind] += sizeof *b;
     return b;
+}
+
+embi_style_vblock *embi_style_vblock_open(embi_style_engine *e, size_t block_size)
+{
+    return block_open(e, block_size, EMBI_VB_ANIM);
 }
 
 embi_arena *embi_style_vblock_arena(embi_style_vblock *b)
@@ -222,15 +235,18 @@ void embi_style_vblock_seal(embi_style_engine *e, embi_style_vblock *b)
     b->sealed_last = b->ar.last;
     b->sealed_used = b->ar.last != nullptr ? b->ar.last->used : 0;
     vr_insert_block(e, b);
-    e->vblock_bytes += block_bytes(b) - sizeof *b;
+    e->vblock_bytes[b->kind] += block_bytes(b) - sizeof *b;
 }
 
 void embi_style_vblock_drop(embi_style_engine *e, embi_style_vblock *b)
 {
+    if (b->kept) {
+        return; /* VARMEM: a permanent canonical value is in it */
+    }
     b->held = false;
     if (b->pins == 0) {
         if (!b->sealed) {
-            e->vblock_bytes += block_bytes(b) - sizeof *b; /* block_free takes the whole size off */
+            e->vblock_bytes[b->kind] += block_bytes(b) - sizeof *b; /* block_free takes the whole size off */
         }
         block_free(e, b);
     }
@@ -243,12 +259,12 @@ const embi_style_vblock *embi_style_vblock_debug_find(const embi_style_engine *e
 
 uint32_t embi_style_vblock_count(const embi_style_engine *e)
 {
-    return e->nvblocks;
+    return e->nvblocks[EMBI_VB_ANIM];
 }
 
 size_t embi_style_vblock_bytes(const embi_style_engine *e)
 {
-    return e->vblock_bytes;
+    return e->vblock_bytes[EMBI_VB_ANIM];
 }
 
 /* ------------------------------------------------------------------ pins */
@@ -316,6 +332,53 @@ static void unpin(embi_style_engine *e, embi_style_vblock *b)
     if (--b->pins == 0 && !b->held) {
         block_free(e, b);
     }
+}
+
+/* ------------------------------------------------------------------ VARMEM (style_int.h) */
+
+embi_style_vblock *embi_style_vblock_open_var(embi_style_engine *e, size_t block_size)
+{
+    return block_open(e, block_size, EMBI_VB_VAR);
+}
+
+embi_style_vblock *embi_style_vblock_var_of(const embi_style_engine *e, const void *p)
+{
+    if (e->nvpieces == 0 || p == nullptr) {
+        return nullptr;
+    }
+    embi_style_vblock *b = vr_find(e, p);
+    return b != nullptr && b->kind == EMBI_VB_VAR ? b : nullptr;
+}
+
+void embi_style_vblock_hold(embi_style_engine *e, embi_style_vblock *b)
+{
+    b->pins++;
+    embi_vec_push(&e->vhold, b);
+}
+
+void embi_style_vblock_release_holds(embi_style_engine *e)
+{
+    /* A block can be held more than once; each hold is one pin. */
+    for (uint32_t i = 0; i < e->vhold.len; i++) {
+        unpin(e, e->vhold.data[i]);
+    }
+    e->vhold.len = 0;
+}
+
+void embi_style_vblock_pin(embi_style_vblock *b)
+{
+    b->pins++;
+}
+
+void embi_style_vblock_unpin(embi_style_engine *e, embi_style_vblock *b)
+{
+    unpin(e, b);
+}
+
+void embi_style_vblock_keep(embi_style_vblock *b)
+{
+    b->kept = true;
+    b->held = true;
 }
 
 void embi_style_vunpin_group(embi_style_engine *e, const embi_style_group *g)

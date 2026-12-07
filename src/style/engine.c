@@ -494,17 +494,7 @@ void embi_style_match_cache_clear(embi_style_engine *e)
     }
     e->mcache_used = false;
     for (uint32_t k = 0; k < e->nmcache_filled; k++) {
-        const uint32_t i = e->mcache_filled[k];
-        if (e->mcache[i].s != nullptr) {
-            const embi_style *s = e->mcache[i].s, *par = e->mcache[i].parent;
-            const embi_custom_map *pm = e->mcache[i].pcustom;
-            e->mcache[i].s = nullptr;
-            e->mcache[i].parent = nullptr;
-            e->mcache[i].pcustom = nullptr;
-            embi_style_unref(e, s);
-            embi_style_unref(e, par);
-            embi_style_custom_unref(e, pm);
-        }
+        embi_style_mcache_slot_drop(e, &e->mcache[e->mcache_filled[k]]);
     }
     e->nmcache_filled = 0;
 }
@@ -529,6 +519,7 @@ void embi_style_engine_stats(const embi_style_engine *e, embi_style_stats *out)
     for (const embi_arena_block *b = e->arena.first; b != nullptr; b = b->next) {
         out->arena_bytes += b->cap + sizeof *b;
     }
+    out->value_bytes = e->vblock_bytes[EMBI_VB_VAR] + e->attr_bytes + e->vcache_bytes + e->cv_bytes;
 }
 
 uint32_t embi_style_group_count(void)
@@ -579,13 +570,18 @@ void embi_style_engine_destroy(embi_style_engine *e)
     embi_free(e->sc.cands, sizeof(embi_cand) * e->sc.capcands);
     embi_free(e->sc.cw, sizeof(embi_cust_win) * e->sc.capcw);
     embi_hashmap_free(&e->face_done);
+    /* VARMEM: the blocks go before the tables their records are in */
+    embi_style_vblock_release_holds(e);
+    embi_vec_free(&e->vhold);
+    embi_style_attrs_free(e);
+    embi_style_vcache_clear(e);
+    embi_style_vblocks_free(e);
     embi_hashmap_free(&e->hints);
     embi_hashmap_free(&e->rcache);
     embi_hashmap_free(&e->vtab);
     embi_hashmap_free(&e->vcache);
     embi_sb_free(&e->vsb);
     embi_arena_free(&e->vscratch);
-    embi_style_vblocks_free(e);
     embi_hashmap_free(&e->gtab);
     embi_hashmap_free(&e->stab);
     embi_style_custom_free_all(e);
