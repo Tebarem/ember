@@ -168,7 +168,7 @@ static double ink_sum(const uint8_t *px, int w, int h, const int bg[3])
 
 /* Colored text over a mid-gray backdrop in LCD mode blends correctly: every channel stays between the backdrop and the
  * text color (no overshoot), the edges have fringes, and the total ink stays within 10% of the gray render of the same
- * text (the filter taps sum to one, so there is no brightness shift). */
+ * text (a channel has the coverage of a whole px, so there is no brightness shift beyond the two tones'). */
 EMB_TEST(lcd_colored_text_on_gray_backdrop)
 {
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -198,7 +198,7 @@ EMB_TEST(lcd_colored_text_on_gray_backdrop)
     EMB_CHECK_EQ_INT(over, 0);
     EMB_CHECK(ig > 1000.0);
     EMB_CHECK(il > 0.9 * ig && il < 1.1 * ig);
-    /* Fringes: the green-blue split of the edges (the text is red, so R barely moves and G and B carry the filter). */
+    /* Fringes: the green-blue split of the edges (the text is red, so R barely moves and G and B carry the edges). */
     int split = 0;
     for (int i = 0; i < SW * SH; i++) {
         int d = (int)lcd[i * 4 + 1] - (int)lcd[i * 4 + 2];

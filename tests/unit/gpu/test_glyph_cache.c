@@ -11,7 +11,7 @@
 
 #include <SDL3/SDL_stdinc.h>
 
-/* The glyph coverage cache (gpu/glyph.h): gray, grid-fitted text whose map to device px is an axis-aligned scale is drawn
+/* The glyph coverage cache (gpu/glyph.h): grid-fitted text, gray or LCD, whose map to device px is an axis-aligned scale is drawn
  * from cells of a coverage atlas instead of by Slug. These tests draw synthetic glyphs (a ring and a slanted wedge, in
  * font units with y up, placed like the text path places glyphs) through embi_frame_fill_text, with the cache on and off,
  * and compare the pixels, the cache's counters and the draw counts. */
@@ -117,6 +117,9 @@ static void ref_record(int g, float size, float x, float y, uint32_t c)
     }
 }
 
+/* Set while the LCD tests draw: the glyphs of draw_glyph are then LCD text. */
+static bool g_lcd;
+
 /* One glyph of the text path at pen (x, y), size px (CSS px per em), color c. */
 static void draw_glyph(embi_frame *f, int g, float size, float x, float y, uint32_t c, uint32_t xform)
 {
@@ -129,7 +132,7 @@ static void draw_glyph(embi_frame *f, int g, float size, float x, float y, uint3
     const float s = size / UPEM;
     const float m[6] = {s, 0.0f, 0.0f, -s, x, y};
     /* size stands for the device px per em: exact at a device scale of 1 (the frame's scale is not known here). */
-    embi_frame_fill_text(f, 0x6100u + (uint64_t)g, q, n, m, c, false, size, xform, 0);
+    embi_frame_fill_text(f, 0x6100u + (uint64_t)g, q, n, m, c, g_lcd, size, xform, 0);
 }
 
 /* The reference alpha (0 to 1, W x H) of scene at device scale scale. */
@@ -443,7 +446,7 @@ EMB_TEST(glyph_cache_hit_miss_and_offsets)
 }
 
 /* What the cache turns away: a glyph too large for a cell, an origin off a whole px along y, a transform that is not an
- * axis-aligned scale, LCD text, a glyph map with a skew. Each is still drawn, by Slug. */
+ * axis-aligned scale, a glyph map with a skew. Each is still drawn, by Slug. (LCD text is cached: see the LCD tests.) */
 typedef struct refuse_case {
     int which;
 } refuse_case;
@@ -458,27 +461,20 @@ static void scene_refuse(embi_frame *f, void *user)
     } else if (rc->which == 2) {
         const float skew[6] = {1.0f, 0.0f, 0.2f, 1.0f, 0.0f, 0.0f};
         draw_glyph(f, 0, 16.0f, 10.0f, 40.0f, RGBA(0, 0, 0, 255), embi_frame_xform(f, skew));
-    } else if (rc->which == 4) {
+    } else if (rc->which == 3) {
         draw_glyph(f, 0, 120.0f, 10.0f, 80.0f, RGBA(0, 0, 0, 255), 0); /* 60 px, its cell over 64 */
-    } else if (rc->which == 5) {
+    } else if (rc->which == 4) {
         /* Synthetic oblique: the glyph's own map has a skew. */
         embi_qcurve q[32];
         const uint32_t n = glyph_curves(2, q);
         const float m[6] = {0.016f, 0.0f, 0.0032f, -0.016f, 10.0f, 40.0f};
         embi_frame_fill_text(f, 0x6102u, q, n, m, RGBA(0, 0, 0, 255), false, 0.0f, 0, 0);
-    } else if (rc->which == 6) {
+    } else if (rc->which == 5) {
         draw_glyph(f, 0, 110.0f, 10.0f, 85.0f, RGBA(0, 0, 0, 255), 0);
-    } else {
-        embi_frame_set_text_aa(f, EMBI_TEXT_AA_LCD_RGB, false);
-        embi_frame_set_opaque_backdrop(f, true);
-        embi_qcurve q[32];
-        const uint32_t n = glyph_curves(0, q);
-        const float m[6] = {0.016f, 0.0f, 0.0f, -0.016f, 10.0f, 40.0f};
-        embi_frame_fill_text(f, 0x6100u, q, n, m, RGBA(0, 0, 0, 255), true, 0.0f, 0, 0);
     }
 }
 
-EMB_TEST(glyph_cache_refuses_large_offset_transformed_and_lcd)
+EMB_TEST(glyph_cache_refuses_large_offset_and_transformed)
 {
     slug_rig rg;
     if (!slug_rig_open(&rg, W, H)) {
@@ -486,7 +482,7 @@ EMB_TEST(glyph_cache_refuses_large_offset_transformed_and_lcd)
         EMB_SKIP("no GPU device");
     }
     embi_glyph_cache *gc = embi_renderer_glyphs(rg.r);
-    for (int which = 0; which < 6; which++) {
+    for (int which = 0; which < 5; which++) {
         refuse_case rc = {which};
         (void)slug_rig_frame(&rg, 1.0f, scene_refuse, &rc, true, RGBA(255, 255, 255, 255));
         const embi_glyph_stats s = embi_glyph_get_stats(gc);
@@ -501,14 +497,258 @@ EMB_TEST(glyph_cache_refuses_large_offset_transformed_and_lcd)
         EMB_CHECK(ink > 20u); /* drawn all the same */
         SDL_free(px);
     }
-    /* The two large ones (embi_glyph_add refuses them) and the one off a whole px (embi_glyph_find does); the other
-     * three never reach the cache. */
+    /* The two large ones (embi_glyph_add refuses them) and the one off a whole px (embi_glyph_find does); the skew and
+     * the synthetic oblique never reach the cache. */
     EMB_CHECK_EQ_INT((int)embi_glyph_get_stats(gc).refused, 3);
     EMB_CHECK_EQ_INT((int)embi_glyph_get_stats(gc).full, 0);
     /* A ring of 55 px (a cell under the limit) is cached. */
-    refuse_case below = {6};
+    refuse_case below = {5};
     (void)slug_rig_frame(&rg, 1.0f, scene_refuse, &below, true, RGBA(255, 255, 255, 255));
     EMB_CHECK_EQ_INT((int)embi_glyph_get_stats(gc).cells, 1);
+    slug_rig_close(&rg);
+}
+
+/* LCD text tests. The target's backdrop is a neutral gray, so that the reversed order (BGR) is the RGB image with red and
+ * blue swapped. */
+#define LCD_BG RGBA(240, 240, 240, 255)
+/* Limits of the LCD cache test, about 1.5 times the measured values (in the test's log lines): the largest channel
+ * difference in levels (26 at scale 1, 12 at scale 2), and the channels off by more than a level (530 at scale 1, 350 at
+ * scale 2, of 92160). */
+#define LCD_MAX_LEVELS 40
+#define LCD_OVER_MAX 800
+
+typedef struct lcd_case {
+    bool bgr;     /* the BGR order (the channel offsets mirror) */
+    bool neutral; /* gray text: the channels have one value each, so RGB and BGR are the same drawing */
+} lcd_case;
+
+/* The line of scene_line, as LCD text: each size's three glyphs on two whole px baselines, at pen positions with every kind
+ * of subpixel offset along x. */
+static void scene_lcd(embi_frame *f, void *user)
+{
+    const lcd_case *lc = user;
+    if (f != nullptr) {
+        embi_frame_set_text_aa(f, lc->bgr ? EMBI_TEXT_AA_LCD_BGR : EMBI_TEXT_AA_LCD_RGB, false);
+        embi_frame_set_opaque_backdrop(f, true);
+    }
+    /* (44 px glyphs stay out: their cells are over the cache's side limit, and they go to Slug) */
+    static const float sizes[] = {9.0f, 11.0f, 13.0f, 16.0f, 20.0f, 27.0f, 36.0f};
+    g_lcd = true;
+    uint32_t k = 0;
+    for (int row = 0; row < 2; row++) {
+        float x = 3.0f;
+        for (uint32_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+            for (int g = 0; g < 3; g++) {
+                const float frac = 0.141f * (float)(k % 8u) + 0.011f;
+                const uint32_t color = lc->neutral ? RGBA(29, 29, 29, 255)
+                                       : (k & 1u)  ? RGBA(20, 24, 30, 255)
+                                                   : RGBA(200, 40, 30, 255);
+                const float y = row == 0 ? 44.0f : 90.0f;
+                draw_glyph(f, g, sizes[i], SDL_floorf(x) + frac, y, color, 0);
+                x += sizes[i] * 0.45f;
+                k++;
+            }
+            x = x > (float)W - 40.0f ? 3.0f : x;
+        }
+    }
+    g_lcd = false;
+}
+
+/* The per-channel reference of an LCD scene at device scale scale: every glyph's outline is covered once per channel, by
+ * the box of that channel's subpixel center (the pixel center plus its offset, mirrored for BGR), toned for the channel's
+ * value (covtone_lcd), and blended over the backdrop in the target's space, glyph by glyph in draw order. The outline
+ * moved by minus the offset covers the pixel center the way the outline covers the offset center. out: W * H * 3 values in
+ * [0, 1]. */
+static float *ref_lcd(emb_test_scene_fn scene, void *user, float scale, bool bgr)
+{
+    ref_rec rec = {nullptr, 0, 0, scale};
+    g_ref_rec = &rec;
+    scene(nullptr, user);
+    g_ref_rec = nullptr;
+    float *out = SDL_malloc((size_t)W * H * 3u * sizeof *out);
+    float *cov = SDL_calloc((size_t)W * H, sizeof *cov);
+    if (out == nullptr || cov == nullptr) {
+        SDL_free(out);
+        SDL_free(cov);
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < (uint32_t)W * H; i++) {
+        for (int c = 0; c < 3; c++) {
+            out[i * 3u + (uint32_t)c] = covtone_chan(LCD_BG, c);
+        }
+    }
+    const float side = bgr ? -1.0f : 1.0f;
+    for (uint32_t k = 0; k < rec.n; k++) {
+        const ref_glyph *gl = &rec.g[k];
+        for (int c = 0; c < 3; c++) {
+            const float off = side * ((float)c - 1.0f) / 3.0f;
+            float (*q)[6] = SDL_malloc((size_t)gl->n * sizeof *q);
+            for (uint32_t i = 0; i < gl->n; i++) {
+                for (int j = 0; j < 6; j++) {
+                    q[i][j] = gl->q[i][j] - ((j & 1) == 0 ? off : 0.0f);
+                }
+            }
+            covref_raster((const float (*)[6])q, gl->n, W, H, cov);
+            SDL_free(q);
+            const float v = covtone_chan(gl->color, c);
+            for (uint32_t i = 0; i < (uint32_t)W * H; i++) {
+                const float a = covtone_lcd(cov[i], v);
+                float *o = &out[i * 3u + (uint32_t)c];
+                *o = v * a + *o * (1.0f - a);
+            }
+        }
+        SDL_free(gl->q);
+    }
+    SDL_free(rec.g);
+    SDL_free(cov);
+    return out;
+}
+
+/* LCD pixels against the reference: the largest difference in levels, the channels off by more than tol, and the channels
+ * the reference inks (3 levels or more off the backdrop) that the image leaves at the backdrop (cut). */
+typedef struct lcd_cmp {
+    int max;
+    uint32_t over;
+    uint32_t cut;
+    uint32_t ink;
+} lcd_cmp;
+
+static lcd_cmp compare_lcd(const uint8_t *px, const float *ref, int tol)
+{
+    lcd_cmp c = {0, 0, 0, 0};
+    for (uint32_t i = 0; i < (uint32_t)W * H; i++) {
+        for (uint32_t ch = 0; ch < 3u; ch++) {
+            const int want = (int)SDL_roundf(ref[i * 3u + ch] * 255.0f);
+            const int got = px[i * 4u + ch];
+            const int bgv = covtone_chan(LCD_BG, (int)ch) * 255.0f + 0.5f;
+            const int d = SDL_abs(got - want);
+            c.max = d > c.max ? d : c.max;
+            c.over += d > tol ? 1u : 0u;
+            c.cut += (SDL_abs(want - bgv) >= 3 && got == bgv) ? 1u : 0u;
+            c.ink += want != bgv ? 1u : 0u;
+        }
+    }
+    return c;
+}
+
+/* LCD text goes through the cache: a line of glyphs on whole px baselines, at subpixel offsets, is cached (no refusal),
+ * and each channel matches the exact coverage of its subpixel box at the tone of its value. */
+EMB_TEST(glyph_cache_lcd_matches_exact_per_channel)
+{
+    slug_rig rg;
+    if (!slug_rig_open(&rg, W, H)) {
+        slug_rig_close(&rg);
+        EMB_SKIP("no GPU device");
+    }
+    embi_glyph_cache *gc = embi_renderer_glyphs(rg.r);
+    static const float scales[] = {1.0f, 2.0f};
+    for (uint32_t si = 0; si < sizeof scales / sizeof scales[0]; si++) {
+        lcd_case lc = {false, false};
+        const embi_glyph_stats s0 = embi_glyph_get_stats(gc);
+        (void)slug_rig_frame(&rg, scales[si], scene_lcd, &lc, true, LCD_BG);
+        const embi_glyph_stats s1 = embi_glyph_get_stats(gc);
+        EMB_CHECK_EQ_INT((int)(s1.refused - s0.refused), 0); /* none turned away: the LCD glyphs are cached */
+        EMB_CHECK_EQ_INT((int)(s1.hits + s1.adds - s0.hits - s0.adds), 42); /* 7 sizes, 3 glyphs, 2 rows */
+        float *ref = ref_lcd(scene_lcd, &lc, scales[si], false);
+        uint8_t *px = slug_rig_read(&rg);
+        EMB_REQUIRE(ref != nullptr && px != nullptr);
+        const lcd_cmp c = compare_lcd(px, ref, 1);
+        SDL_Log("LCD cache at scale %.0f: max %d, %u of %u channels over 1, %u cut of %u inked", scales[si], c.max,
+                c.over, (uint32_t)W * H * 3u, c.cut, c.ink);
+        SDL_free(px);
+        SDL_free(ref);
+        EMB_CHECK_EQ_INT((int)c.cut, 0);
+        EMB_CHECK(c.max <= LCD_MAX_LEVELS);
+        EMB_CHECK(c.over <= LCD_OVER_MAX);
+    }
+    EMB_CHECK_EQ_INT((int)embi_glyph_get_stats(gc).refused, 0);
+    slug_rig_close(&rg);
+}
+
+/* The BGR order is the RGB drawing with red and blue swapped, within a level (neutral text on a neutral backdrop). */
+EMB_TEST(glyph_cache_lcd_bgr_mirrors_rgb)
+{
+    slug_rig rg;
+    if (!slug_rig_open(&rg, W, H)) {
+        slug_rig_close(&rg);
+        EMB_SKIP("no GPU device");
+    }
+    lcd_case rgb = {false, true};
+    lcd_case bgr = {true, true};
+    (void)slug_rig_frame(&rg, 1.0f, scene_lcd, &rgb, true, LCD_BG);
+    uint8_t *a = slug_rig_read(&rg);
+    (void)slug_rig_frame(&rg, 1.0f, scene_lcd, &bgr, true, LCD_BG);
+    uint8_t *b = slug_rig_read(&rg);
+    EMB_REQUIRE(a != nullptr && b != nullptr);
+    int max = 0;
+    uint32_t fringes = 0;
+    for (uint32_t i = 0; i < (uint32_t)W * H; i++) {
+        const int d0 = SDL_abs((int)a[i * 4u] - (int)b[i * 4u + 2u]);
+        const int d1 = SDL_abs((int)a[i * 4u + 1u] - (int)b[i * 4u + 1u]);
+        const int d2 = SDL_abs((int)a[i * 4u + 2u] - (int)b[i * 4u]);
+        max = d0 > max ? d0 : max;
+        max = d1 > max ? d1 : max;
+        max = d2 > max ? d2 : max;
+        fringes += SDL_abs((int)a[i * 4u] - (int)a[i * 4u + 2u]) > 24 ? 1u : 0u;
+    }
+    SDL_Log("LCD BGR against RGB with red and blue swapped: max %d levels; RGB fringe pixels %u", max, fringes);
+    EMB_CHECK(max <= 1);
+    EMB_CHECK(fringes > 40u); /* the drawing has color fringes, so the swap was tested */
+    SDL_free(a);
+    SDL_free(b);
+    slug_rig_close(&rg);
+}
+
+/* A line of LCD text drawn as kept text: the first frame records and keeps it, the next frames replay it. */
+static void scene_kept_lcd(embi_frame *f, void *user)
+{
+    embi_frame_set_text_aa(f, EMBI_TEXT_AA_LCD_RGB, false);
+    embi_frame_set_opaque_backdrop(f, true);
+    const uint64_t key = embi_frame_text_key(f, 0x5EEDu, 0);
+    if (key != 0 && embi_frame_text_reuse(f, key, 0, 0)) {
+        return;
+    }
+    if (key != 0) {
+        embi_frame_text_keep_begin(f);
+    }
+    scene_lcd(f, user);
+    if (key != 0) {
+        embi_frame_text_keep_end(f, key);
+    }
+}
+
+/* LCD text kept across frames (its prims keep the LCD pipe): the replayed frame equals the plain one, channel for channel. */
+EMB_TEST(glyph_cache_lcd_text_is_kept)
+{
+    slug_rig rg;
+    if (!slug_rig_open(&rg, W, H)) {
+        slug_rig_close(&rg);
+        EMB_SKIP("no GPU device");
+    }
+    lcd_case lc = {false, false};
+    (void)slug_rig_frame(&rg, 1.0f, scene_lcd, &lc, true, LCD_BG);
+    uint8_t *plain = slug_rig_read(&rg);
+    (void)slug_rig_frame(&rg, 1.0f, scene_kept_lcd, &lc, true, LCD_BG); /* records and keeps */
+    uint8_t *first = slug_rig_read(&rg);
+    embi_text_keep_stats s0;
+    embi_renderer_text_keep_stats(rg.r, &s0);
+    (void)slug_rig_frame(&rg, 1.0f, scene_kept_lcd, &lc, true, LCD_BG); /* replays */
+    uint8_t *replay = slug_rig_read(&rg);
+    embi_text_keep_stats s1;
+    embi_renderer_text_keep_stats(rg.r, &s1);
+    EMB_REQUIRE(plain != nullptr && first != nullptr && replay != nullptr);
+    EMB_CHECK_EQ_INT((int)(s1.hits - s0.hits), 1);
+    EMB_CHECK(s1.prims_reused > s0.prims_reused);
+    int max = 0;
+    for (uint32_t i = 0; i < (uint32_t)W * H * 4u; i++) {
+        const int d = SDL_abs((int)plain[i] - (int)replay[i]);
+        max = d > max ? d : max;
+    }
+    SDL_Log("LCD text kept: the replayed frame against the plain one: max %d levels", max);
+    EMB_CHECK_EQ_INT(max, 0);
+    SDL_free(plain);
+    SDL_free(first);
+    SDL_free(replay);
     slug_rig_close(&rg);
 }
 

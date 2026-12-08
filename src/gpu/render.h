@@ -296,8 +296,9 @@ typedef struct embi_text_target {
 
 /* embi_frame_fill_quads for a glyph with a solid color: the text path. lcd selects LCD antialiasing and is
  * honored only where embi_frame_text_target says lcd for the xform. ppem is the glyph's size in device px per em (0:
- * unknown); gray text under 20 px per em that the glyph cache does not take is measured with more rays per pixel. The
- * text tone curve applies (box.slang). */
+ * unknown); gray text under 20 px per em that the glyph cache does not take is measured with more rays per pixel. LCD
+ * text that the glyph cache takes is drawn from its cells as well, in three passes that each read the cell at the pixel
+ * shifted by the channel's offset; the rest is drawn from the outline. The text tone curve applies (box.slang). */
 void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves, uint32_t n,
                           const float to_local[6], uint32_t rgba, bool lcd, float ppem, uint32_t xform, uint32_t clip);
 
@@ -308,7 +309,7 @@ void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves
  * places); 0 when it is not kept (content 0, a transform that is not fit, keeping turned off). embi_frame_text_reuse records
  * the prims kept for key with the transform and clip given (true), or does nothing (false: the text is drawn). A drawing is
  * kept by drawing it between embi_frame_text_keep_begin and embi_frame_text_keep_end(key): it is kept when it recorded only
- * glyph cache prims (gray grid-fitted text), and at least one, and at most EMBI_TKEEP_MAX_PRIMS / 4. While a keep is open
+ * glyph cache prims (gray or LCD grid-fitted text), and at least one, and at most EMBI_TKEEP_MAX_PRIMS / 4. While a keep is open
  * nothing is culled to the damage of a region frame; the glyphs the damage misses are dropped at its end, as the glyph path
  * drops them. The kept prims are trimmed to what the last frame drew when they pass their bound, which starts at
  * EMBI_TKEEP_MAX_PRIMS and follows what the frames draw (twice that, up to EMBI_TKEEP_CEIL_PRIMS: a frame that draws more
@@ -386,7 +387,7 @@ void embi_frame_note_dropped(embi_frame *f);
 /* The renderer's outline cache (gpu/slug.h). */
 typedef struct embi_slug embi_slug;
 [[nodiscard]] embi_slug *embi_renderer_slug(embi_renderer *r);
-/* The renderer's glyph coverage cache (gpu/glyph.h): gray grid-fitted text drawn by embi_frame_fill_text goes through it. */
+/* The renderer's glyph coverage cache (gpu/glyph.h): grid-fitted text drawn by embi_frame_fill_text goes through it. */
 typedef struct embi_glyph_cache embi_glyph_cache;
 [[nodiscard]] embi_glyph_cache *embi_renderer_glyphs(embi_renderer *r);
 

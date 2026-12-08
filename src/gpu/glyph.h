@@ -5,7 +5,8 @@
  * (shaders/glyph.slang renders the cells, box.slang draws them as EMBI_PRIM_GLYPH prims).
  *
  * What goes through it. The renderer asks for a glyph of the text path (embi_frame_fill_text) whose map from em to device
- * px is an axis-aligned scale plus a translation, drawn gray (LCD text stays on Slug). Along y the glyph's device origin
+ * px is an axis-aligned scale plus a translation, gray or LCD (an LCD pass reads the cell at the pixel shifted by its color
+ * channel's offset, a third of a px at most, which the empty px around a cell's ink covers). Along y the glyph's device origin
  * must be on a whole px (within EMBI_GLYPH_Y_TOL px: the text path puts the baseline of grid-fitted text on a pixel row),
  * else the glyph stays on Slug. Along x any offset shares the cell: a cell row holds the glyph's coverage at offset 0
  * sampled EMBI_GLYPH_SUBPX times per device px, and a pixel of the glyph at offset f blends the two samples around its

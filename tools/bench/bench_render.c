@@ -22,7 +22,7 @@
  * the retained scene (gpu/scene.h, SCENE_CHUNK items each) once, and every later frame draws the unchanged chunks again: it
  * must record no prim.
  *
- *     bench_render [--budget MS] [--only KINDS] [--scale S]
+ *     bench_render [--budget MS] [--only KINDS] [--scale S] [--lcd]
  *
  * --only KINDS  records only the scene items of these kinds, a comma-separated list of text, paths, images, fills,
  *              borders, gradients and none (an empty scene: the fixed cost of a frame). It splits the GPU time of the
@@ -30,6 +30,7 @@
  * --scale S    the device scale of the scene (default 1). The target keeps its size and the items shrink, so the
  *              pixels shaded scale by S * S while the prims and vertices stay the same: a cost that does not follow
  *              S * S is per prim, not per pixel.
+ * --lcd       the scene's text is LCD text (on an opaque backdrop, where the frame takes LCD), as the windows draw it.
  * --budget MS  the steady-state budget of bench_budget.h, gated on the retained scene's CPU (begin + chunk lookups + end):
  *              p95 at most MS, one draw call, and no prim recorded after the warm-up; the GPU time is reported for both
  *              modes and the full re-record is reported, neither gated (a full redraw of the glyphs is fill bound). CPU
@@ -309,9 +310,14 @@ static double g_budget_ms;           /* --budget: 0 is off */
 static uint32_t g_only = 0x3fu;      /* --only: a bit per ITEM_ kind recorded */
 static float g_scale = 1.0f;         /* --scale: the device scale of the scene */
 static bool g_kept;                  /* the scene-kept mode: text runs drawn through the text kept across frames */
+static bool g_lcd;                   /* --lcd: the text is LCD text, on an opaque backdrop, where the frame takes it */
 
 static void scene_record(embi_frame *f, const scene *s, uint32_t first, uint32_t end)
 {
+    if (g_lcd) {
+        embi_frame_set_text_aa(f, EMBI_TEXT_AA_LCD_RGB, false);
+        embi_frame_set_opaque_backdrop(f, true);
+    }
     const float uv[4] = {0.1f, 0.1f, 0.9f, 0.9f};
     const embi_stop stops[2] = {{0.0f, 0xffffffffu}, {1.0f, 0xff000000u}};
     for (uint32_t i = first; i < end; i++) {
@@ -572,8 +578,10 @@ int main(int argc, char **argv)
             if (!(g_scale > 0.0f)) {
                 g_scale = 1.0f;
             }
+        } else if (SDL_strcmp(argv[i], "--lcd") == 0) {
+            g_lcd = true;
         } else {
-            SDL_Log("usage: %s [--budget MS] [--only KINDS] [--scale S]", argv[0]);
+            SDL_Log("usage: %s [--budget MS] [--only KINDS] [--scale S] [--lcd]", argv[0]);
             return 0;
         }
     }

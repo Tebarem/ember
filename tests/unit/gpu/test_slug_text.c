@@ -89,7 +89,7 @@ EMB_TEST(text_lcd_request_without_backdrop_is_gray)
 
 /* LCD text takes the tone curve per color channel, with that channel's own value. A wide bar whose top edge runs through
  * the middle of a pixel row covers half of every channel in that row, whatever the filter along x; over a mid gray
- * backdrop each channel then lands where covtone says for its value, on RGB and BGR panels alike. */
+ * backdrop each channel then lands where covtone_lcd says for its value, on RGB and BGR panels alike. */
 static void scene_lcd_bar(embi_frame *f, void *user)
 {
     const embi_text_aa *aa = user;
@@ -115,7 +115,7 @@ EMB_TEST(text_lcd_tone_is_per_channel)
         const uint8_t *half = a + ((size_t)8 * W + 22u) * 4u, *full = a + ((size_t)16 * W + 22u) * 4u;
         int want[3];
         for (int c = 0; c < 3; c++) {
-            const float t = covtone(0.5f, (float)text[c] / 255.0f);
+            const float t = covtone_lcd(0.5f, (float)text[c] / 255.0f);
             want[c] = (int)(128.0f + ((float)text[c] - 128.0f) * t + 0.5f);
             EMB_CHECK(SDL_abs((int)half[c] - want[c]) <= 3);
             EMB_CHECK(SDL_abs((int)full[c] - text[c]) <= 1);
@@ -126,6 +126,77 @@ EMB_TEST(text_lcd_tone_is_per_channel)
         EMB_CHECK(want[0] - 128 > 128 - want[2] + 20);
         SDL_free(a);
     }
+}
+
+/* LCD text among other prims: each run of LCD text between other prims is a batch drawn in three passes, and a frame is
+ * held to a number of those; past it the other prims are drawn in the three passes too. A row of stems a third of a px off
+ * the grid, each followed by a fill: with few stems or many, every stem is there with red and blue apart, and the fills
+ * and the page have their colors in all three channels. */
+#define ROW_W 400
+#define ROW_H 40
+
+static void scene_lcd_row(embi_frame *f, void *user)
+{
+    const int *stems = user;
+    const float square[4] = {0, 0, 0, 0};
+    const float page[4] = {0, 0, (float)ROW_W, (float)ROW_H};
+    embi_frame_fill(f, page, square, RGBA(255, 255, 255, 255), 0, 0);
+    embi_frame_set_text_aa(f, EMBI_TEXT_AA_LCD_RGB, false);
+    embi_frame_set_opaque_backdrop(f, true);
+    const float id[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    for (int k = 0; k < *stems; k++) {
+        const float x = 4.0f + 3.0f * (float)k + 1.0f / 3.0f;
+        embi_qcurve q[4];
+        rect_curves(q, x, 8.0f, x + 1.0f, 24.0f, true);
+        embi_frame_fill_text(f, 0x2000u + (uint64_t)k, q, 4, id, RGBA(0, 0, 0, 255), true, 0.0f, 0, 0);
+        const float dot[4] = {4.0f + 3.0f * (float)k, 30.0f, 2.0f, 2.0f};
+        embi_frame_fill(f, dot, square, RGBA(200, 120, 40, 255), 0, 0);
+    }
+}
+
+EMB_TEST(text_lcd_among_many_prims_stays_lcd)
+{
+    static const int counts[2] = {8, 120};
+    uint8_t *rows[2] = {nullptr, nullptr};
+    for (int n = 0; n < 2; n++) {
+        int stems = counts[n];
+        uint8_t *a = emb_test_render(ROW_W, ROW_H, scene_lcd_row, &stems);
+        if (a == nullptr) {
+            SDL_free(rows[0]);
+            EMB_SKIP("no GPU device");
+        }
+        rows[n] = a;
+        int colored = 0, inked = 0, dots = 0;
+        for (int k = 0; k < stems; k++) {
+            int ink = 0;
+            for (int x = 4 + 3 * k; x < 4 + 3 * k + 3; x++) {
+                const uint8_t *p = a + ((size_t)16 * ROW_W + (size_t)x) * 4u;
+                ink += 255 - p[1];
+                colored += SDL_abs((int)p[0] - (int)p[2]) > 24 ? 1 : 0;
+            }
+            inked += ink > 150 ? 1 : 0;
+            const uint8_t *d = a + ((size_t)30 * ROW_W + (size_t)(4 + 3 * k)) * 4u;
+            dots += d[0] == 200 && d[1] == 120 && d[2] == 40 && d[3] == 255 ? 1 : 0;
+        }
+        const uint8_t *page = a + ((size_t)36 * ROW_W + 390u) * 4u;
+        SDL_Log("lcd row of %d stems: %d with ink, %d pixels with red and blue apart, %d fills right", stems, inked, colored,
+                dots);
+        EMB_CHECK_EQ_INT(inked, stems);
+        EMB_CHECK(colored >= stems);
+        EMB_CHECK_EQ_INT(dots, stems);
+        EMB_CHECK(page[0] == 255 && page[1] == 255 && page[2] == 255 && page[3] == 255);
+    }
+    /* The first stems are the same pixels in both frames: the way the frame is batched does not show. */
+    int differ = 0;
+    for (int y = 0; y < ROW_H; y++) {
+        for (int x = 0; x < 4 + 3 * counts[0]; x++) {
+            const size_t i = ((size_t)y * ROW_W + (size_t)x) * 4u;
+            differ += SDL_memcmp(rows[0] + i, rows[1] + i, 4) != 0 ? 1 : 0;
+        }
+    }
+    EMB_CHECK_EQ_INT(differ, 0);
+    SDL_free(rows[0]);
+    SDL_free(rows[1]);
 }
 
 /* embi_frame_text_target: the device matrix, and fit and lcd flags per transform. */

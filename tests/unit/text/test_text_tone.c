@@ -15,18 +15,26 @@
 
 #include <SDL3/SDL_init.h>
 
+/* The gray tone (lcd false) or the tone of an LCD channel. */
+static float tone_of(bool lcd, float cov, float src)
+{
+    return lcd ? covtone_lcd(cov, src) : covtone(cov, src);
+}
+
 EMB_TEST(tone_is_monotonic_in_coverage_for_every_color)
 {
-    for (int c = 0; c <= 255; c++) {
-        const float src = (float)c / 255.0f;
-        EMB_CHECK(SDL_fabsf(covtone(0.0f, src)) < 1e-3f);
-        EMB_CHECK(SDL_fabsf(covtone(1.0f, src) - 1.0f) < 1e-3f);
-        float prev = covtone(0.0f, src);
-        for (int i = 1; i <= 256; i++) {
-            const float v = covtone((float)i / 256.0f, src);
-            EMB_CHECK(v >= prev - 1e-5f);
-            EMB_CHECK(v >= 0.0f && v <= 1.0f);
-            prev = v;
+    for (int lcd = 0; lcd < 2; lcd++) {
+        for (int c = 0; c <= 255; c++) {
+            const float src = (float)c / 255.0f;
+            EMB_CHECK(SDL_fabsf(tone_of(lcd != 0, 0.0f, src)) < 1e-3f);
+            EMB_CHECK(SDL_fabsf(tone_of(lcd != 0, 1.0f, src) - 1.0f) < 1e-3f);
+            float prev = tone_of(lcd != 0, 0.0f, src);
+            for (int i = 1; i <= 256; i++) {
+                const float v = tone_of(lcd != 0, (float)i / 256.0f, src);
+                EMB_CHECK(v >= prev - 1e-5f);
+                EMB_CHECK(v >= 0.0f && v <= 1.0f);
+                prev = v;
+            }
         }
     }
 }

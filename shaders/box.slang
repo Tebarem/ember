@@ -44,8 +44,9 @@
 // Cached glyphs (KIND_GLYPH, see the glyph coverage cache in src/gpu/glyph.h): a glyph of untransformed text has its
 // Slug coverage rendered once into a cell of the coverage atlas, sampled GLYPH_SUBPX times per device px along x, and
 // its prim is the cell's device px rect. The fragment shader reads the two samples around its pixel's offset in the cell
-// and blends them, then shapes the coverage as for any text. The atlas is bound at sampler slot 12, after the 12 texture slots,
-// in every draw, so text through the cache never breaks a batch.
+// and blends them, then shapes the coverage as for any text. LCD glyphs (the TEXT_LCD_BIT) are drawn in three passes, one per
+// color channel, each reading the cell at the pixel shifted by its channel's offset (fsChan). The atlas is bound at sampler
+// slot 12, after the 12 texture slots, in every draw, so text through the cache never breaks a batch.
 //
 // Output is premultiplied. The pipeline blends ONE, ONE_MINUS_SRC_ALPHA.
 //! vs: samplers=0 storage_textures=0 storage_buffers=6 uniform_buffers=0
@@ -74,7 +75,7 @@ EMB_FS_SSBO(fsSlugData, 19, 118, 6);
 
 // Fragment storage slot 7: two floats, the subpixel offset in device px (-1/3, 0, 1/3) and the index (0, 1, 2) of the color
 // channel the current LCD text draw writes (render.c draws LCD text prims three times, with write
-// masks R, G and B, binding a different buffer each time). Unused by every other prim.
+// masks R, G, and B with alpha, binding a different buffer each time). Unused by every other prim.
 EMB_FS_SSBO(fsChan, 20, 119, 7);
 
 // Text prims (solid outline prims with the text bits in the kind word's index field, mirrored from
@@ -82,10 +83,14 @@ EMB_FS_SSBO(fsChan, 20, 119, 7);
 static const uint TEXT_BIT = 1u;
 static const uint TEXT_LCD_BIT = 2u;
 static const uint TEXT_SMALL_BIT = 4u; // gray text of a small size: two rays per axis
-// The text tone (textTone): the gamma of the linear-light blend it emulates and the contrast term. Mirrored in
+// The text tone (textTone, textToneLcd): the gamma of the linear-light blend it emulates and the contrast term, for gray
+// text and for LCD text. LCD text takes a lower gamma and less contrast, as ClearType does next to grayscale text: light
+// text on dark comes out lighter than gray text of the same outline, and dark text on light the same. Mirrored in
 // tests/unit/text/coverage_tone.h.
 static const float TEXT_GAMMA = 2.5;
 static const float TEXT_CONTRAST = 1.0;
+static const float LCD_GAMMA = 1.8;
+static const float LCD_CONTRAST = 0.25;
 
 
 // Sampled textures: EMBI_DRAW_TEXS = 12 slots, each a 2D array texture (one layer per shared atlas page; a
@@ -274,7 +279,8 @@ VSOut vsMain(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     // below are h = 0.5 / kx, which grows the em box by exactly half a device px per device axis.
     const float kx = abs(det) / max(abs(D11) + abs(D01), 1e-20);
     const float ky = abs(det) / max(abs(D10) + abs(D00), 1e-20);
-    // LCD text reaches 5/6 px beyond a pixel center along x (the filter), so its quad grows a full px.
+    // LCD text reaches 5/6 px beyond a pixel center along x (a channel's px, a third of a px off), so its quad grows a
+    // full px.
     const bool lcdPrim = (p.kind & KIND_MASK) == KIND_FILL && ((p.kind >> 8) & TEXT_LCD_BIT) != 0u;
     const float2 pad = float2((lcdPrim ? 1.0 : 0.5) / kx, 0.5 / ky);
     const float2 lo = p.rect.xy - pad;
@@ -538,8 +544,7 @@ float4 sideShade(uint k, float2 u, float2 size, Border b, Xform px)
 
 // Slug coverage of an outline prim at em point em, with foot the device px per em unit. Its blob
 // is at extraBits.z (byte offset) and its band word at extraBits.w. Returns the coverage in [0, 1].
-// widthScale narrows the horizontal footprint of the pixel to 1 / widthScale px (the three LCD
-// subpixels use 3).
+// widthScale narrows the horizontal footprint of the pixel to 1 / widthScale px.
 float outlineCoverageEx(float2 em, float2 foot, Prim p, float widthScale)
 {
     return outlineCoverageBlob(fsSlugData(), p.extraBits.z, p.extraBits.w, p.rect, em, foot, widthScale);
@@ -557,44 +562,53 @@ float outlineCoverage(float2 em, float2 foot, Prim p)
     return outlineCoverageEx(em, foot, p, 1.0);
 }
 
-// LCD coverage of one color channel whose center is chanOff device px from the pixel center: the
-// FreeType default LCD filter (taps 0x08 0x4D 0x56 0x4D 0x08 over 256) applied to five third-pixel
-// box coverages centered at chanOff + (j - 2) / 3. The map is axis aligned (D01 = 0, D00 = foot.x),
-// so a device offset of d px along x is d / foot.x in em x.
+// LCD coverage of one color channel whose center is chanOff device px from the pixel center: the coverage of a one px box
+// centered on the channel (a box of three subpixels, the lightest LCD filter: a wider one leaves faint coverage beyond a
+// stem's edge, which the tone lifts for light text), with two rays per axis. The map is axis aligned (D01 = 0,
+// D00 = foot.x), so a device offset of d px along x is d / foot.x in em x.
 float lcdCoverage(float2 em, float2 foot, Prim p, float chanOff)
 {
-    float sum = 0.0;
-    const float taps[5] = {0.03125, 0.30078125, 0.3359375, 0.30078125, 0.03125};
-    for (uint j = 0u; j < 5u; j++) {
-        const float d = chanOff + (float(j) - 2.0) * (1.0 / 3.0);
-        sum += taps[j] * outlineCoverageEx(em + float2(d / foot.x, 0.0), foot, p, 3.0);
-    }
-    return sum;
+    return outlineCoverageRays(em + float2(chanOff / foot.x, 0.0), foot, p, 2u);
 }
 
 // Text tone. The target holds gamma-encoded values and blends in that space, which makes dark text on light heavier and
 // light text on dark thinner than the same coverage blended in linear light. This returns the alpha that, blended in the
-// target's space, gives what a linear-light blend of the text over its assumed background (the opposite luminance) gives
-// for coverage a, with a contrast term that fades out for light text. src is the text color's value (its luminance, or
-// the channel's value for LCD text), gamma-encoded.
+// target's space, gives what a linear-light blend of the text over its assumed background (the opposite value) gives for
+// coverage a, with a contrast term that fades out for light text. src is the text color's value in [0, 1] (its luminance,
+// or the channel's value for LCD text), gamma-encoded; linSrc and linDst are it and its opposite in linear light.
+float textToneOf(float a, float src, float linSrc, float linDst, float contrast, float invGamma)
+{
+    const float dst = 1.0 - src;
+    const float a1 = a + (1.0 - a) * (contrast * linDst) * a;
+    const float d = src - dst;
+    // Mid-value text: the blend and the background coincide and the result tends to a1, so the tone has no jump.
+    const bool mid = abs(d) < 1.0 / 256.0;
+    // A pow of zero is not safe on every target, so it is not taken: linear zero is zero.
+    const float lin = linSrc * a1 + linDst * (1.0 - a1);
+    const float o = lin > 0.0 ? pow(max(lin, 1e-9), invGamma) : 0.0;
+    const float r = saturate(mid ? a1 : (o - dst) / (mid ? 1.0 : d));
+    // An empty pixel stays empty and a full one full, whatever the rounding above.
+    return a <= 0.0 ? 0.0 : (a >= 1.0 ? 1.0 : r);
+}
+
+// The tone of gray text.
 float textTone(float a, float srcIn)
 {
     // A luminance sum can land a hair outside [0, 1], and dst goes under a square root.
     const float src = saturate(srcIn);
     const float dst = 1.0 - src;
     // The gamma is 2.5, so that to linear light is x * x * sqrt(x) and only the way back takes a pow.
-    const float linSrc = src * src * sqrt(src);
-    const float linDst = dst * dst * sqrt(dst);
-    const float a1 = a + (1.0 - a) * (TEXT_CONTRAST * linDst) * a;
-    const float d = src - dst;
-    // Mid-luminance text: the blend and the background coincide and the result tends to a1, so the tone has no jump.
-    const bool mid = abs(d) < 1.0 / 256.0;
-    // A pow of zero is not safe on every target, so it is not taken: linear zero is zero.
-    const float lin = linSrc * a1 + linDst * (1.0 - a1);
-    const float o = lin > 0.0 ? pow(max(lin, 1e-9), 1.0 / TEXT_GAMMA) : 0.0;
-    const float r = saturate(mid ? a1 : (o - dst) / (mid ? 1.0 : d));
-    // An empty pixel stays empty and a full one full, whatever the rounding above.
-    return a <= 0.0 ? 0.0 : (a >= 1.0 ? 1.0 : r);
+    return textToneOf(a, src, src * src * sqrt(src), dst * dst * sqrt(dst), TEXT_CONTRAST, 1.0 / TEXT_GAMMA);
+}
+
+// The tone of one color channel of LCD text, whose value is src.
+float textToneLcd(float a, float srcIn)
+{
+    const float src = saturate(srcIn);
+    const float dst = 1.0 - src;
+    const float linSrc = src > 0.0 ? pow(src, LCD_GAMMA) : 0.0;
+    const float linDst = dst > 0.0 ? pow(dst, LCD_GAMMA) : 0.0;
+    return textToneOf(a, src, linSrc, linDst, LCD_CONTRAST, 1.0 / LCD_GAMMA);
 }
 
 float4 fsMain(VSOut i) : SV_Target
@@ -624,7 +638,7 @@ float4 fsMain(VSOut i) : SV_Target
                 // The channel this pass writes: its subpixel offset, and its index, whose color value is the text's.
                 const float chanOff = asfloat(fsChan().Load(0u));
                 const uint chan = uint(asfloat(fsChan().Load(4u)));
-                cov = textTone(lcdCoverage(i.em, i.foot, p, chanOff), tc[chan]);
+                cov = textToneLcd(lcdCoverage(i.em, i.foot, p, chanOff), tc[chan]);
             } else if ((index & TEXT_SMALL_BIT) != 0u) {
                 cov = textTone(outlineCoverageRays(i.em, i.foot, p, 2u), dot(tc.rgb, float3(0.2126, 0.7152, 0.0722)));
             } else {
@@ -637,7 +651,15 @@ float4 fsMain(VSOut i) : SV_Target
         // The plane's quad is its whole layer region, transparent at the edge: no edge coverage.
         cov = 1.0;
     } else if (kind == KIND_GLYPH) {
-        cov = textTone(glyphCoverage(p, fpos), dot(embiUnpackRGBA8(p.color).rgb, float3(0.2126, 0.7152, 0.0722)));
+        if ((index & TEXT_LCD_BIT) != 0u) {
+            // LCD text from the cell: this pass's channel reads the cell at the pixel shifted by the channel's offset.
+            const float4 tc = embiUnpackRGBA8(p.color);
+            const float chanOff = asfloat(fsChan().Load(0u));
+            const uint chan = uint(asfloat(fsChan().Load(4u)));
+            cov = textToneLcd(glyphCoverage(p, fpos + float2(chanOff, 0.0)), tc[chan]);
+        } else {
+            cov = textTone(glyphCoverage(p, fpos), dot(embiUnpackRGBA8(p.color).rgb, float3(0.2126, 0.7152, 0.0722)));
+        }
     } else {
         cov = devCoverage(sdRRectG(pix, p.rect, p.radii), px);
     }

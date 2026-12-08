@@ -97,6 +97,15 @@ typedef struct embi_gbuf {
 /* LCD text prims: the ubershader with a color write mask, drawn once per channel (R, G, B) over the
  * same batch. A batch of this pipe is drawn three times. */
 #define EMBI_PIPE_LCD 2u
+/* The LCD batches a frame may hold before its other prims join them. An LCD batch is drawn in three passes, one per
+ * color channel, each with a pipeline of its own, and a pipeline bind has the backend write every binding again: the D3D12
+ * backend has 2048 sampler descriptors for a command buffer and spends 13 on each bind, so a frame of a few dozen runs of
+ * LCD text among other prims would run it out. In a frame with more, the prims of the ordinary pipeline are batched with
+ * the LCD text and drawn in its three passes as well (a pass writes one color channel, the last one alpha too, and
+ * source-over is the same per channel). That costs their fill three times and takes three binds per batch, where the
+ * batches are then few. Text is painted after the backgrounds of its stacking context, so it takes a page of many
+ * stacking contexts or inline blocks with text to get here. */
+#define EMBI_LCD_BATCHES_MAX 24u
 /* R4c: the ubershader with the destination-in blend (out = dst * src.a), for the composite of a mask layer. */
 #define EMBI_PIPE_DSTIN 3u
 
@@ -198,7 +207,7 @@ struct embi_renderer {
     SDL_Thread *warm_thread;  /* embi_renderer_warm: creating the first frame's buffers */
     SDL_AtomicInt buffer_creates; /* GPU buffers created by this renderer */
     embi_gpu *gpu;                           /* for the lazily made LCD pipelines */
-    SDL_GPUGraphicsPipeline *lcd_pipeline[3]; /* write masks R, G, B; made on first use */
+    SDL_GPUGraphicsPipeline *lcd_pipeline[3]; /* write masks R, G, B and alpha; made on first use */
     bool clear_failed;                        /* the region clear pipeline could not be made: not retried */
     bool clear_fault;                         /* test hook: making it fails */
     bool warmed;                              /* embi_renderer_warm ran once */
@@ -519,12 +528,14 @@ static SDL_GPUGraphicsPipeline *embi_make_pipeline_mask(embi_gpu *g, SDL_GPUText
     return p;
 }
 
-/* The three LCD pipelines (write masks R, G, B) from one compile of the ubershader. False on failure
+/* The three LCD pipelines (write masks R, G, and B with alpha) from one compile of the ubershader. False on failure
  * (nothing is kept). */
 static bool embi_make_lcd_pipelines(embi_renderer *r)
 {
-    static const SDL_GPUColorComponentFlags masks[3] = {
-        SDL_GPU_COLORCOMPONENT_R, SDL_GPU_COLORCOMPONENT_G, SDL_GPU_COLORCOMPONENT_B};
+    /* The last pass writes alpha as well: over its opaque backdrop LCD text leaves alpha at one, and the other prims a
+     * frame draws through these passes (EMBI_LCD_BATCHES_MAX) get their alpha once. */
+    static const SDL_GPUColorComponentFlags masks[3] = {SDL_GPU_COLORCOMPONENT_R, SDL_GPU_COLORCOMPONENT_G,
+                                                        SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A};
     SDL_GPUDevice *dev = embi_gpu_device(r->gpu);
     SDL_GPUShader *vs = embi_gpu_make_shader(r->gpu, &embi_shader_box.vs, SDL_GPU_SHADERSTAGE_VERTEX);
     SDL_GPUShader *fs =
@@ -2213,11 +2224,12 @@ static bool embi_glyph_culled(const embi_frame *f, const float r[4])
     return r[0] + r[2] < dx0 || r[0] > dx1 || r[1] + r[3] < dy0 || r[1] > dy1;
 }
 
-/* The glyph cache path of embi_frame_fill_text (gpu/glyph.h): a gray glyph of grid-fitted text whose map to device px is
- * an axis-aligned scale and a translation is drawn from its cell. bits are the text bits of the prim. Returns true when
- * the glyph is done with (drawn from the cache, or culled), false when it is for the Slug path. */
+/* The glyph cache path of embi_frame_fill_text (gpu/glyph.h): a glyph of grid-fitted text whose map to device px is an
+ * axis-aligned scale and a translation is drawn from its cell, gray or LCD (lcd: the prim goes to the LCD pipe). bits are
+ * the text bits of the prim. Returns true when the glyph is done with (drawn from the cache, or culled), false when it is
+ * for the Slug path. */
 static bool embi_frame_glyph(embi_frame *f, uint64_t key, const embi_qcurve *curves, uint32_t n, const float to_local[6],
-                             uint32_t rgba, uint32_t bits, uint32_t xform, uint32_t clip)
+                             uint32_t rgba, uint32_t bits, bool lcd, uint32_t xform, uint32_t clip)
 {
     embi_renderer *r = f->r;
     if (curves == nullptr || n == 0 || to_local == nullptr || (rgba >> 24) == 0u || !embi_xform_usable(f, xform) ||
@@ -2276,6 +2288,10 @@ static bool embi_frame_glyph(embi_frame *f, uint64_t key, const embi_qcurve *cur
     pr.xform = xform;
     pr.clip = clip;
     embi_frame_push_prim(f, &pr, EMBI_NO_TEX);
+    if (lcd) {
+        embi_vec_at(&f->tags, f->tags.len - 1u).pipe = EMBI_PIPE_LCD;
+        f->lcd_prims++;
+    }
     return true;
 }
 
@@ -2288,8 +2304,8 @@ void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves
     embi_text_target tt;
     const bool have_target = embi_frame_text_target(f, xform, &tt);
     const bool use_lcd = lcd && have_target && tt.lcd;
-    if (!use_lcd && have_target && tt.fit &&
-        embi_frame_glyph(f, key, curves, n, to_local, rgba, EMBI_TEXTBIT_TEXT, xform, clip)) {
+    const uint32_t cache_bits = EMBI_TEXTBIT_TEXT | (use_lcd ? EMBI_TEXTBIT_LCD : 0u);
+    if (have_target && tt.fit && embi_frame_glyph(f, key, curves, n, to_local, rgba, cache_bits, use_lcd, xform, clip)) {
         return;
     }
     const uint32_t before = f->prims.len;
@@ -2298,7 +2314,7 @@ void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves
     if (f->prims.len != before + 1u) {
         return;
     }
-    uint32_t bits = EMBI_TEXTBIT_TEXT | (use_lcd ? EMBI_TEXTBIT_LCD : 0u);
+    uint32_t bits = cache_bits;
     if (!use_lcd && ppem > 0.0f && ppem < EMBI_TEXT_SMALL_PPEM) {
         bits |= EMBI_TEXTBIT_SMALL;
     }
@@ -2312,12 +2328,18 @@ void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves
 
 /* Text kept across frames -------------------------------------------------- */
 
+/* A cached glyph prim drawn as LCD text (its prim bits carry EMBI_TEXTBIT_LCD, and its tag the LCD pipe). */
+static bool embi_glyph_is_lcd(const embi_prim *p)
+{
+    return (p->kind & EMBI_PRIM_KIND_MASK) == EMBI_PRIM_GLYPH && ((p->kind >> 8) & EMBI_TEXTBIT_LCD) != 0u;
+}
+
 static bool embi_tkeep_prim_ok(const embi_frame *f, uint32_t i)
 {
     const embi_prim *p = &f->prims.data[i];
     const embi_ptag *t = &f->tags.data[i];
     return (p->kind & EMBI_PRIM_OUTLINE) == 0u && (p->kind & EMBI_PRIM_KIND_MASK) == EMBI_PRIM_GLYPH && t->tex == EMBI_NO_TEX &&
-           t->pipe == f->blend_pipe;
+           (t->pipe == f->blend_pipe || (t->pipe == EMBI_PIPE_LCD && embi_glyph_is_lcd(p)));
 }
 
 uint64_t embi_frame_text_key(const embi_frame *f, uint64_t content, uint32_t xform)
@@ -2363,6 +2385,10 @@ bool embi_frame_text_reuse(embi_frame *f, uint64_t key, uint32_t xform, uint32_t
         p.xform = xform;
         p.clip = clip;
         embi_frame_push_prim(f, &p, EMBI_NO_TEX);
+        if (embi_glyph_is_lcd(&p)) {
+            embi_vec_at(&f->tags, f->tags.len - 1u).pipe = EMBI_PIPE_LCD;
+            f->lcd_prims++;
+        }
     }
     e->used = r->tk_frames;
     r->tk_st.hits++;
@@ -2467,14 +2493,18 @@ static bool embi_batch_has_tex(const embi_batch *b, uint32_t tex)
  * border, gradient or outline) joins any batch. Batches are contiguous runs of the prim array, so each one uploads as one
  * range. The region clear is prim 0 and is skipped unless the frame clears, so the runs that follow it still start at
  * prim 1. */
-static void embi_build_batches(embi_renderer *r)
+static uint32_t embi_build_batches_as(embi_renderer *r, bool lcd_all)
 {
     const embi_frame *f = &r->frame;
+    uint32_t lcd = 0;
     embi_vec_clear(&r->batches);
     for (uint32_t i = 0; i < f->prims.len; i++) {
-        const embi_ptag tg = embi_vec_at(&f->tags, i);
+        embi_ptag tg = embi_vec_at(&f->tags, i);
         if (tg.pipe == EMBI_PIPE_CLEAR && !f->region_clear) {
             continue; /* the region clear of a frame that does not clear */
+        }
+        if (lcd_all && tg.pipe == EMBI_PIPE_BOX) {
+            tg.pipe = EMBI_PIPE_LCD;
         }
         bool cut = r->batches.len == 0;
         if (!cut) {
@@ -2485,12 +2515,23 @@ static void embi_build_batches(embi_renderer *r)
         if (cut) {
             embi_batch nb = {.first = i, .count = 0, .ntex = 0, .pipe = tg.pipe};
             embi_vec_push(&r->batches, nb);
+            lcd += tg.pipe == EMBI_PIPE_LCD ? 1u : 0u;
         }
         embi_batch *b = &embi_vec_at(&r->batches, r->batches.len - 1);
         if (tg.tex != EMBI_NO_TEX && !embi_batch_has_tex(b, tg.tex)) {
             b->texs[b->ntex++] = tg.tex;
         }
         b->count++;
+    }
+    return lcd;
+}
+
+/* The batches of the frame. Its LCD text is in batches of its own, unless those are more than EMBI_LCD_BATCHES_MAX: then
+ * the prims of the ordinary pipeline are in the LCD batches too. */
+static void embi_build_batches(embi_renderer *r)
+{
+    if (embi_build_batches_as(r, false) > EMBI_LCD_BATCHES_MAX) {
+        (void)embi_build_batches_as(r, true);
     }
 }
 
@@ -3106,8 +3147,9 @@ static SDL_GPUTexture *embi_scene_batch_texture(const embi_renderer *r, uint32_t
 
 /* Groups the runs of the frame's chunks into batches: a batch ends where the pipeline changes or a run's textures do not fit
  * the window. Each batch's run table (first instance, first prim per run) goes into r->runs. */
-static void embi_scene_build_batches(embi_renderer *r, const embi_frame *f)
+static uint32_t embi_scene_build_batches_as(embi_renderer *r, const embi_frame *f, bool lcd_all)
 {
+    uint32_t lcd = 0;
     embi_vec_clear(&r->batches);
     embi_vec_clear(&r->runs);
     const embi_scene *sc = f->scene;
@@ -3118,8 +3160,9 @@ static void embi_scene_build_batches(embi_renderer *r, const embi_frame *f)
             if (run->count == 0) {
                 continue;
             }
+            const uint8_t pipe = lcd_all && run->pipe == EMBI_PIPE_BOX ? (uint8_t)EMBI_PIPE_LCD : run->pipe;
             embi_batch *b = r->batches.len > 0 ? &r->batches.data[r->batches.len - 1] : nullptr;
-            bool cut = b == nullptr || b->pipe != run->pipe;
+            bool cut = b == nullptr || b->pipe != pipe;
             if (!cut) {
                 uint32_t extra = 0;
                 for (uint32_t t = 0; t < run->ntex; t++) {
@@ -3128,9 +3171,10 @@ static void embi_scene_build_batches(embi_renderer *r, const embi_frame *f)
                 cut = b->ntex + extra > EMBI_DRAW_TEXS;
             }
             if (cut) {
-                const embi_batch nb = {.first = r->runs.len / 2u, .count = 0, .nrun = 0, .ntex = 0, .pipe = run->pipe};
+                const embi_batch nb = {.first = r->runs.len / 2u, .count = 0, .nrun = 0, .ntex = 0, .pipe = pipe};
                 embi_vec_push(&r->batches, nb);
                 b = &r->batches.data[r->batches.len - 1];
+                lcd += pipe == EMBI_PIPE_LCD ? 1u : 0u;
             }
             for (uint32_t t = 0; t < run->ntex; t++) {
                 if (!embi_batch_has_tex(b, run->texs[t])) {
@@ -3142,6 +3186,15 @@ static void embi_scene_build_batches(embi_renderer *r, const embi_frame *f)
             b->count += run->count;
             b->nrun++;
         }
+    }
+    return lcd;
+}
+
+/* As embi_build_batches: past EMBI_LCD_BATCHES_MAX LCD batches, the prims of the ordinary pipeline join them. */
+static void embi_scene_build_batches(embi_renderer *r, const embi_frame *f)
+{
+    if (embi_scene_build_batches_as(r, f, false) > EMBI_LCD_BATCHES_MAX) {
+        (void)embi_scene_build_batches_as(r, f, true);
     }
 }
 

@@ -144,7 +144,7 @@ float slugCover(float s, bool evenOdd)
 // Slug coverage of the outline whose blob is at byte offset blob of sb, at em point em, with foot the device px per em
 // unit along em x and y. bands is the band word (bits 0..4 horizontal band count, 5..9 vertical, bit 10 even-odd) and
 // box the blob's em box (x0, y0, x1, y1). Returns the coverage in [0, 1]. widthScale narrows the horizontal footprint of
-// the pixel to 1 / widthScale px (the three LCD subpixels use 3). rays is the number of rays per axis: each horizontal ray
+// the pixel to 1 / widthScale px. rays is the number of rays per axis: each horizontal ray
 // is exact along itself but a point sample across, so rays horizontal rays at y offsets ((i + 0.5) / rays - 0.5) px (and
 // as many vertical rays at the same x offsets) sample the pixel's extent across as well. Each ray picks its own band. The
 // coverages and the weights are averaged per axis and the two axes mixed by weight; one ray is the pixel center alone.

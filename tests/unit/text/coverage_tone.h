@@ -9,9 +9,11 @@
 
 #include <SDL3/SDL_stdinc.h>
 
-/* TEXT_GAMMA and TEXT_CONTRAST of box.slang. */
+/* TEXT_GAMMA, TEXT_CONTRAST, LCD_GAMMA and LCD_CONTRAST of box.slang. */
 #define COVTONE_GAMMA 2.5f
 #define COVTONE_CONTRAST 1.0f
+#define COVTONE_LCD_GAMMA 1.8f
+#define COVTONE_LCD_CONTRAST 0.25f
 
 /* Value (0..1) of one channel of an RGBA8 color (r in the low byte: channel 0). */
 static inline float covtone_chan(uint32_t rgba, int chan)
@@ -25,19 +27,16 @@ static inline float covtone_lum(uint32_t rgba)
     return 0.2126f * covtone_chan(rgba, 0) + 0.7152f * covtone_chan(rgba, 1) + 0.0722f * covtone_chan(rgba, 2);
 }
 
-/* textTone(cov, src) for gamma-encoded text value src. To linear light is x * x * sqrt(x), as in the shader. */
-static inline float covtone(float cov, float src)
+/* textToneOf of box.slang: lin_src and lin_dst are src and 1 - src in linear light. */
+static inline float covtone_of(float cov, float s, float lin_src, float lin_dst, float contrast, float inv_gamma)
 {
-    const float s = src < 0.0f ? 0.0f : (src > 1.0f ? 1.0f : src);
     const float dst = 1.0f - s;
-    const float lin_src = s * s * SDL_sqrtf(s);
-    const float lin_dst = dst * dst * SDL_sqrtf(dst);
-    const float a1 = cov + (1.0f - cov) * (COVTONE_CONTRAST * lin_dst) * cov;
+    const float a1 = cov + (1.0f - cov) * (contrast * lin_dst) * cov;
     const float d = s - dst;
     float r = a1;
     if (SDL_fabsf(d) >= 1.0f / 256.0f) {
         const float lin = lin_src * a1 + lin_dst * (1.0f - a1);
-        r = ((lin > 0.0f ? SDL_powf(lin, 1.0f / COVTONE_GAMMA) : 0.0f) - dst) / d;
+        r = ((lin > 0.0f ? SDL_powf(lin, inv_gamma) : 0.0f) - dst) / d;
     }
     if (cov <= 0.0f) {
         return 0.0f;
@@ -46,4 +45,22 @@ static inline float covtone(float cov, float src)
         return 1.0f;
     }
     return r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
+}
+
+/* textTone(cov, src) for gamma-encoded text value src: gray text. To linear light is x * x * sqrt(x), as in the shader. */
+static inline float covtone(float cov, float src)
+{
+    const float s = src < 0.0f ? 0.0f : (src > 1.0f ? 1.0f : src);
+    const float dst = 1.0f - s;
+    return covtone_of(cov, s, s * s * SDL_sqrtf(s), dst * dst * SDL_sqrtf(dst), COVTONE_CONTRAST, 1.0f / COVTONE_GAMMA);
+}
+
+/* textToneLcd(cov, src): one color channel of LCD text, whose value is src. */
+static inline float covtone_lcd(float cov, float src)
+{
+    const float s = src < 0.0f ? 0.0f : (src > 1.0f ? 1.0f : src);
+    const float dst = 1.0f - s;
+    const float lin_src = s > 0.0f ? SDL_powf(s, COVTONE_LCD_GAMMA) : 0.0f;
+    const float lin_dst = dst > 0.0f ? SDL_powf(dst, COVTONE_LCD_GAMMA) : 0.0f;
+    return covtone_of(cov, s, lin_src, lin_dst, COVTONE_LCD_CONTRAST, 1.0f / COVTONE_LCD_GAMMA);
 }
