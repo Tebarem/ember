@@ -19,6 +19,9 @@
 #include "emb_render_test.h"
 
 #include "../gpu/render_check.h"
+#include "../gpu/slug_rig.h"
+
+#include "gpu/glyph.h"
 
 #include <SDL3/SDL_init.h>
 
@@ -120,9 +123,9 @@ typedef struct curve_buf {
     uint32_t n, cap;
 } curve_buf;
 
-static void collect(void *user, const float q[6])
+/* Appends one curve to b, mapped to the device by x += skew * y. */
+static void curve_push(curve_buf *b, const float q[6], float skew)
 {
-    curve_buf *b = user;
     if (b->n == b->cap) {
         b->cap = b->cap ? b->cap * 2u : 1024u;
         b->q = SDL_realloc(b->q, (size_t)b->cap * sizeof *b->q);
@@ -131,12 +134,22 @@ static void collect(void *user, const float q[6])
             return;
         }
     }
-    /* The map to the device: the tiny skew of the transform (x += SKEW * y). */
     float *o = b->q[b->n++];
     for (int i = 0; i < 6; i += 2) {
-        o[i] = q[i] + SKEW * q[i + 1];
+        o[i] = q[i] + skew * q[i + 1];
         o[i + 1] = q[i + 1];
     }
+}
+
+static void collect(void *user, const float q[6])
+{
+    /* The map to the device: the tiny skew of the transform (x += SKEW * y). */
+    curve_push(user, q, SKEW);
+}
+
+static void collect_plain(void *user, const float q[6])
+{
+    curve_push(user, q, 0.0f);
 }
 
 typedef struct scene {
@@ -280,6 +293,240 @@ EMB_TEST(coverage_against_reference)
                 EMB_CHECK(st.holes + st.leaks <= st.glyph_px / 100u);
                 EMB_CHECK(st.mean <= 0.08);
             }
+        }
+    }
+    embi_text_destroy(t);
+}
+
+/* ------------------------------------------------------------------ cached glyphs
+ *
+ * Gray text drawn fitted takes the glyph coverage cache (gpu/glyph.h), and the measurement above does not reach it (its
+ * skew turns the fit off). This one draws each glyph as its own embi_frame_fill_text call, one key per glyph as real text
+ * does, with no skew, the baseline on the whole device row CACHED_Y, and the pen x of the string moved by a fraction f
+ * (CACHED_F). Before a frame is trusted, the cache statistics must show that every glyph of the frame was looked up in the
+ * cache without a refusal. The printed coverage-cached lines are a tuning gate for later work on the glyph cache, as the
+ * coverage lines are for the text pipeline: the assertions are the same loose bounds, and the numbers are pooled over the
+ * five offsets. */
+
+#define CACHED_Y 40.0f
+#define CACHED_FRAMES 5
+static const float cached_f[CACHED_FRAMES] = {0.0f, 0.2f, 0.4f, 0.6f, 0.8f};
+
+typedef struct cached_glyph {
+    uint64_t key;
+    float x;      /* the glyph's origin on the device before the fraction f: the pen of the string */
+    curve_buf cb; /* the glyph's outline, relative to its origin */
+} cached_glyph;
+
+typedef struct cached_scene {
+    cached_glyph *gl;
+    uint32_t n;
+    float f;
+} cached_scene;
+
+static void draw_cached(embi_frame *f, void *user)
+{
+    const cached_scene *s = user;
+    embi_frame_set_text_aa(f, EMBI_TEXT_AA_GRAY, false);
+    for (uint32_t i = 0; i < s->n; i++) {
+        const cached_glyph *g = &s->gl[i];
+        const float to_local[6] = {1.0f, 0.0f, 0.0f, 1.0f, g->x + s->f, CACHED_Y};
+        embi_frame_fill_text(f, g->key, (const embi_qcurve *)g->cb.q, g->cb.n, to_local, RGBA(255, 255, 255, 255), 0.0f,
+                             false, 0, 0);
+    }
+}
+
+/* Each glyph of the layout with outline curves, drawn alone: its outline relative to its origin, and that origin on the
+ * device (before the fraction f). Spaces have no outline and are left out, as the text path draws nothing for them. */
+static bool cached_glyphs(embi_text *t, const embi_text_layout *lay, const embi_text_vruns *vr, cached_glyph **out,
+                          uint32_t *count)
+{
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < vr->items.len; i++) {
+        total += vr->items.data[i].glyph_end - vr->items.data[i].glyph_begin;
+    }
+    cached_glyph *gl = SDL_calloc(total > 0 ? total : 1u, sizeof *gl);
+    if (gl == nullptr) {
+        return false;
+    }
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < vr->items.len; i++) {
+        const embi_text_vrun *it = &vr->items.data[i];
+        float pen = TEXT_X + it->x;
+        for (uint32_t g = it->glyph_begin; g < it->glyph_end; g++) {
+            const embi_text_glyph *eg = &lay->glyphs.data[g];
+            /* The glyph alone: a one-glyph item at the origin 0 of its outline. */
+            embi_text_vrun one_run = {.run = it->run, .glyph_begin = g, .glyph_end = g + 1, .x = 0.0f, .level = it->level};
+            embi_text_vruns one;
+            SDL_memset(&one, 0, sizeof one);
+            one.items.data = &one_run;
+            one.items.len = 1;
+            one.items.cap = 1;
+            curve_buf cb = {0};
+            embi_text_outline(t, lay, &one, 0.0f, 0.0f, collect_plain, &cb);
+            if (cb.n > 0) {
+                gl[n].key = ((uint64_t)(it->run + 1u) << 32) | eg->gid;
+                gl[n].x = pen;
+                gl[n].cb = cb;
+                n++;
+            } else {
+                SDL_free(cb.q);
+            }
+            pen += eg->advance;
+        }
+    }
+    *out = gl;
+    *count = n;
+    return true;
+}
+
+static void cached_glyphs_free(cached_glyph *gl, uint32_t n)
+{
+    if (gl == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        SDL_free(gl[i].cb.q);
+    }
+    SDL_free(gl);
+}
+
+/* Adds the pixels of one frame to the statistics, as measure does for a frame. */
+static void compare_alpha(const uint8_t *px, const float *ref, stats *st, float *diff, uint32_t *nd, double *sum)
+{
+    for (uint32_t i = 0; i < (uint32_t)TW * TH; i++) {
+        const float g = (float)px[i * 4 + 3] / 255.0f;
+        const float r = ref[i];
+        if (r > 0.002f) {
+            st->glyph_px++;
+        }
+        if (r > 0.998f && g < 1.0f - 2.0f / 255.0f - 1e-4f) {
+            st->holes++;
+        }
+        if (r < 0.002f && g > 2.0f / 255.0f + 1e-4f) {
+            st->leaks++;
+        }
+        if (r > 0.002f || px[i * 4 + 3] != 0) {
+            const float d = SDL_fabsf(g - r);
+            diff[(*nd)++] = d;
+            *sum += (double)d;
+            st->max = (double)d > st->max ? (double)d : st->max;
+        }
+    }
+}
+
+static int measure_cached(embi_text *t, const char *family, float size, stats *st)
+{
+    SDL_memset(st, 0, sizeof *st);
+    embi_str fam = tx_s(family);
+    embi_text_style style;
+    tx_style(&style, &fam, 1, size);
+    embi_text_layout lay;
+    if (!tx_shape(t, TEXT_STRING, &style, &lay)) {
+        return M_FAIL;
+    }
+    embi_text_vruns vr;
+    SDL_memset(&vr, 0, sizeof vr);
+    cached_scene s;
+    SDL_memset(&s, 0, sizeof s);
+    if (!embi_text_line(&lay, 0, lay.text_len, &vr) || !cached_glyphs(t, &lay, &vr, &s.gl, &s.n)) {
+        embi_text_vruns_free(&vr);
+        embi_text_layout_free(&lay);
+        return M_FAIL;
+    }
+
+    slug_rig rg;
+    const bool open = slug_rig_open(&rg, TW, TH);
+    int rc = M_FAIL;
+    if (!open && rg.g == nullptr) {
+        rc = M_NO_GPU;
+    } else if (open && s.n > 0) {
+        float *ref = SDL_calloc((size_t)TW * TH, sizeof(float));
+        float *diff = SDL_calloc((size_t)CACHED_FRAMES * TW * TH, sizeof(float));
+        embi_glyph_cache *gc = embi_renderer_glyphs(rg.r);
+        bool ok = ref != nullptr && diff != nullptr && gc != nullptr;
+        uint32_t nd = 0;
+        double sum = 0.0;
+        for (uint32_t k = 0; ok && k < CACHED_FRAMES; k++) {
+            s.f = cached_f[k];
+            /* The reference: the device outlines of the whole string at this offset, without the skew. */
+            curve_buf rb = {0};
+            embi_text_outline(t, &lay, &vr, TEXT_X + s.f, CACHED_Y, collect_plain, &rb);
+            ok = rb.n > 0;
+            if (ok) {
+                covref_raster((const float (*)[6])rb.q, rb.n, TW, TH, ref);
+            }
+            SDL_free(rb.q);
+
+            const embi_glyph_stats before = embi_glyph_get_stats(gc);
+            (void)slug_rig_frame(&rg, 1.0f, draw_cached, &s, true, RGBA(0, 0, 0, 0));
+            const embi_glyph_stats after = embi_glyph_get_stats(gc);
+            uint8_t *px = ok ? slug_rig_read(&rg) : nullptr;
+            ok = px != nullptr;
+            if (ok) {
+                const uint64_t looked_up = (after.hits + after.adds) - (before.hits + before.adds);
+                if (looked_up != s.n || after.refused != before.refused) {
+                    SDL_Log("coverage-cached: frame at f=%.1f took %llu glyphs from the cache, want %u (refused %llu)",
+                            (double)s.f, (unsigned long long)looked_up, s.n,
+                            (unsigned long long)(after.refused - before.refused));
+                    ok = false;
+                } else {
+                    compare_alpha(px, ref, st, diff, &nd, &sum);
+                }
+            }
+            SDL_free(px);
+        }
+        if (ok) {
+            if (nd > 0) {
+                SDL_qsort(diff, nd, sizeof(float), cmp_float);
+                st->mean = sum / (double)nd;
+                st->p99 = (double)diff[(size_t)((double)(nd - 1) * 0.99)];
+            }
+            ok = st->glyph_px > 0;
+        }
+        rc = ok ? M_OK : M_FAIL;
+        SDL_free(ref);
+        SDL_free(diff);
+    }
+    slug_rig_close(&rg);
+    cached_glyphs_free(s.gl, s.n);
+    embi_text_vruns_free(&vr);
+    embi_text_layout_free(&lay);
+    return rc;
+}
+
+EMB_TEST(coverage_cached_against_reference)
+{
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        EMB_SKIP("no video subsystem");
+    }
+    static const struct {
+        const char *file, *family, *label;
+    } fonts[] = {
+        {"tests/fonts/NotoSans-Regular.ttf", "Noto Test", "NotoSans"},
+        {"tests/fonts/SourceSans3-Regular.otf", "Source Test", "SourceSans3"},
+    };
+    static const float sizes[] = {8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24, 32};
+    embi_text *t = embi_text_create();
+    EMB_REQUIRE(t != nullptr);
+    for (uint32_t i = 0; i < 2; i++) {
+        embi_face_desc d = {0};
+        d.family = tx_s(fonts[i].family);
+        EMB_REQUIRE(tx_add_file(t, fonts[i].file, &d) == 1);
+    }
+    for (uint32_t i = 0; i < 2; i++) {
+        for (uint32_t k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
+            stats st;
+            const int rc = measure_cached(t, fonts[i].family, sizes[k], &st);
+            if (rc == M_NO_GPU) {
+                embi_text_destroy(t);
+                EMB_SKIP("no GPU device");
+            }
+            EMB_CHECK(rc == M_OK);
+            SDL_Log("coverage-cached %s %.0fpx mean=%.4f p99=%.4f max=%.4f holes=%u leaks=%u (glyph px %u)",
+                    fonts[i].label, (double)sizes[k], st.mean, st.p99, st.max, st.holes, st.leaks, st.glyph_px);
+            EMB_CHECK(st.holes + st.leaks <= st.glyph_px / 100u);
+            EMB_CHECK(st.mean <= 0.08);
         }
     }
     embi_text_destroy(t);

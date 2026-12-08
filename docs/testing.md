@@ -87,6 +87,20 @@ and note.
 `tools/wpt/select_reftests.py` picks the tests from a WPT checkout (skipping tests that need scripts, `reftest-wait`, vertical
 writing modes, print media, iframes and the like), and `tools/wpt/sync.sh` is the helper for refreshing the vendored subset.
 
+## Page screenshots
+
+`shot` (`tools/shot/shot.c`) renders one HTML file to a BMP without a window. It loads the page into an offscreen view on a
+GPU device, renders frames until the picture stops changing (and until the system font index is ready), then reads the
+view back and saves it. Its options are `--size WxH` (CSS px, default 1000x800), `--scale S` (device px per CSS px),
+`--aa gray|lcd|lcd-bgr`, `--hinting natural|sharp|none`, `--dark` for the dark color scheme and `--no-system-fonts`.
+
+```sh
+build/tools/shot/shot --size 1000x2400 --no-system-fonts tests/text/specimen.html build/shot-out/specimen.bmp
+```
+
+System fonts make the picture depend on the machine it is drawn on, so use `--no-system-fonts` when the picture has to be
+the same everywhere. Exit code 77 means there is no GPU device.
+
 ## WPT testharness.js tests
 
 `test_bindings_wpt_th` (`tests/unit/bindings/test_wpt_th.c`) runs the testharness tests listed in `tests/wpt/testharness.txt`
