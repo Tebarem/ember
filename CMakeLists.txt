@@ -79,7 +79,7 @@ option(EMBER_SDL_EXTERNAL "Shared library only: do not link SDL3 and SDL_image i
 # tests every test executable would be linked that way. Needs clang.
 option(EMBER_LTO_FULL "With EMBER_MIN_SIZE and clang LTO: full LTO instead of ThinLTO (smaller, slower JS compile)" OFF)
 option(EMBER_OUTLINE "With EMBER_MIN_SIZE and clang: enable the machine outliner (-mllvm -enable-machine-outliner=always)" ${EMBER_MIN_SIZE})
-option(EMBER_COMPRESS_ASSETS "Store the shader blobs, the prelude scripts, the UA style sheet, the Brotli dictionary and the RegExp property data LZ-compressed and expand them where they are used (tools/lz, src/base/lz.c), and with EMBER_NET the root certificates as DER instead of PEM. In the Ember-only library (clang 19, MIN_SIZE, NET off) the shaders, scripts and style sheet save 184 KB; the dictionary, SPIR-V at -O0 and the property data about 110 KB more; the DER roots 73 KB with NET. Default: on with EMBER_MIN_SIZE" ${EMBER_MIN_SIZE})
+option(EMBER_COMPRESS_ASSETS "Store the shader blobs, the prelude scripts, the UA style sheet, the Brotli dictionary and the RegExp property data LZ-compressed and expand them where they are used (tools/lz, src/base/lz.c), and with EMBER_NET the root certificates as DER instead of PEM. In the Ember-only library (clang 19, MIN_SIZE, NET off) the shaders, scripts and style sheet save 184 KB; the dictionary, SPIR-V at -O0 and the property data about 110 KB more; the DER roots 73 KB with NET. The 26 Unicode property tables of kb_text_shape (376 KB) are stored packed too (43 KB) and expanded into 376 KB of zero-initialized memory per process on the first shaping or segmentation call, which saves about 330 KB. Default: on with EMBER_MIN_SIZE" ${EMBER_MIN_SIZE})
 # slangc optimisation level of the SPIR-V blobs. -O2 inlines and unrolls: the box fragment shader is 125 KB at -O2 and
 # 65 KB at -O0 (the driver optimises it again anyway). Default: -O0 with EMBER_MIN_SIZE, -O2 otherwise.
 if(EMBER_MIN_SIZE)
@@ -122,6 +122,8 @@ if(EMBER_COMPRESS_ASSETS)
     ember_set_warnings(ember_lz)
     add_executable(ember_incbin tools/lz/incbin.c)
     ember_set_warnings(ember_incbin)
+    add_executable(ember_kbstrip tools/lz/kbstrip.c)
+    ember_set_warnings(ember_kbstrip)
     if(EMBER_NET)
         add_executable(ember_pem2der tools/lz/pem2der.c)
         ember_set_warnings(ember_pem2der)
@@ -254,6 +256,8 @@ if(EMBER_COMPRESS_ASSETS)
     ember_lz_pack(_unused "${CMAKE_SOURCE_DIR}/src/style/ua/html.css" "ua/html.css")
     ember_lz_pack(_unused "${CMAKE_SOURCE_DIR}/src/codec/data/brotli_dict.bin" "codec/brotli_dict.bin")
     ember_lz_pack_inc(tables/re_set_data "${CMAKE_SOURCE_DIR}/src/js/regexp_unicode.inc" embi_re_set_data 1)
+    # SZ4: the Unicode tables of kb_text_shape (gen/ember_kb/kb_text_shape.h, kb_tables.h; src/text/kb_impl.c).
+    ember_lz_kb_tables()
     if(EMBER_NET)
         # Mozilla's roots as DER records (tools/lz/pem2der.c) instead of the PEM text: 200 KB to 127 KB.
         set(_roots_der "${CMAKE_BINARY_DIR}/gen/ember_lz/net/roots.der")

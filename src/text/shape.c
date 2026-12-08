@@ -8,6 +8,8 @@
 
 #include "text/text_int.h"
 
+#include "text/kb_init.h"
+
 #include "kb_text_shape.h"
 
 #include <SDL3/SDL_stdinc.h>
@@ -374,6 +376,7 @@ static void cfgs_free(shape_state *s)
 static kbts_shape_config *cfg_get(shape_state *s, embi_face *face, uint32_t inst, kbts_font *kf,
                                   kbts_script script, kbts_language lang, float *user)
 {
+    embi_kb_tables_init(); /* creating a shape config looks up glyphs (dotted circle, space, virama) through the tables */
     for (uint32_t i = 0; i < s->ncfg; i++) {
         const cfg_entry *e = &s->cfgs[i];
         if (e->uid == face->uid && e->inst == inst && e->script == script && e->lang == lang &&
@@ -445,6 +448,7 @@ static bool kb_shape_run(embi_text *t, embi_face *face, uint32_t inst, const flo
     if (kf == nullptr) {
         return false;
     }
+    embi_kb_tables_init(); /* kbts_PushGlyph and kbts_ShapeDirect2 read the tables (cfg_get also calls it) */
     bool ok = false;
     kbts_shape_config *cfg = cfg_get(s, face, inst, kf, script, lang, (float *)user);
     if (cfg == nullptr) {
@@ -1092,6 +1096,7 @@ static bool analyze_breaks(const char *text, uint32_t len, uint8_t dir, uint8_t 
 {
     kbts_break_state state;
     memset(&state, 0, sizeof state);
+    embi_kb_tables_init(); /* kbts_BreakAddCodepoint reads the tables */
     kbts_BreakBegin(&state, kb_dir(dir), kb_line_style(line_break), 0);
     const char *p = text;
     const char *end = text + len;
@@ -1289,6 +1294,7 @@ void embi_shape_breaks_reference(const char *text, uint32_t len, uint8_t dir, ui
     kbts_break_flags *f = embi_calloc((size_t)len + 1, sizeof(kbts_break_flags));
     int nbr = 0, nf = 0;
     if (len > 0) {
+        embi_kb_tables_init();
         kbts_BreakEntireStringUtf8(kb_dir(dir), kb_line_style(line_break), 0, text, (int)len, br, (int)cap,
                                    &nbr, f, (int)len + 1, &nf);
     }

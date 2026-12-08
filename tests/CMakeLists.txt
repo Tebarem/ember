@@ -55,7 +55,7 @@ foreach(_mdir IN LISTS _ember_test_mod_dirs)
 
     if(NOT EMBER_COMPRESS_ASSETS)
         # These read the compressed assets (gen/ember_lz), which exist only in a build that compresses them.
-        list(FILTER _ember_test_srcs EXCLUDE REGEX "/test_(lz_assets|blob_lz)[.]c$")
+        list(FILTER _ember_test_srcs EXCLUDE REGEX "/test_(lz_assets|blob_lz|text_kbtables)[.]c$")
     endif()
 
     # Test-only dependencies: tests/unit/<mod>/deps.txt, whitespace-separated module names.
@@ -99,6 +99,12 @@ foreach(_mdir IN LISTS _ember_test_mod_dirs)
         endif()
         # Tests find fixtures (tests/fonts, tests/data, third_party/*-tests) under this root.
         target_compile_definitions(${_exe} PRIVATE EMBER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+        if(_base STREQUAL "test_text_kbtables")
+            # SZ4: this test carries its own copy of kb_text_shape (the vendored header, static); kb's warnings are not ours.
+            target_include_directories(${_exe} PRIVATE "${CMAKE_SOURCE_DIR}/third_party/kb")
+            target_compile_options(${_exe} PRIVATE -w)
+            target_compile_definitions(${_exe} PRIVATE EMBER_LZ_ASSETS=1)
+        endif()
         if(EMBER_NET)
             target_compile_definitions(${_exe} PRIVATE EMBER_NET=1)
         endif()
@@ -129,3 +135,12 @@ foreach(_mdir IN LISTS _ember_test_mod_dirs)
         set_tests_properties(${_exe} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 endforeach()
+
+# SZ4: the build tools of the compressed assets (tools/lz/incbin.c width 8, tools/lz/kbstrip.c) on small inputs.
+if(EMBER_COMPRESS_ASSETS)
+    add_test(NAME tools_lz_kb
+        COMMAND ${CMAKE_COMMAND}
+            -DINCBIN=$<TARGET_FILE:ember_incbin> -DKBSTRIP=$<TARGET_FILE:ember_kbstrip>
+            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/tools_lz_kb
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_lz_kb.cmake)
+endif()

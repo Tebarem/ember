@@ -32,3 +32,8 @@ if(NOT EMBER_DEFAULT_FONT)
         target_compile_definitions(ember_${_mod} PRIVATE EMBI_TEST_DEFAULT_FONT_HOOK=1)
     endif()
 endif()
+
+# SZ4: the test hook that gives tests/unit/text/test_text_kbtables.c the library's copy of the kb tables.
+if(EMBER_TESTS AND EMBER_COMPRESS_ASSETS)
+    target_compile_definitions(ember_${_mod} PRIVATE EMBI_KB_TEST_HOOK=1)
+endif()

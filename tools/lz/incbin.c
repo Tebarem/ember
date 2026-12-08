@@ -1,5 +1,5 @@
 /* incbin INC NAME WIDTH OUT: writes the elements of the array NAME of a generated .inc file (a one- or two-dimensional list of
- * integer literals, as tools/unicodegen and tools/entitiesgen write them) as WIDTH-byte (1, 2 or 4) little-endian values to
+ * integer literals, as tools/unicodegen and tools/entitiesgen write them) as WIDTH-byte (1, 2, 4 or 8) little-endian values to
  * OUT. Used at build time (SZ3a, cmake/EmberCompress.cmake) to give the lookup tables that are stored LZ-compressed a binary
  * input, so that the .inc files stay the single source of the data. The array is found by "NAME[" followed by "= {"
  * on the declaration. Prints the number of elements. */
@@ -16,8 +16,8 @@ int main(int argc, char **argv)
         return 2;
     }
     int width = atoi(argv[3]);
-    if (width != 1 && width != 2 && width != 4) {
-        fprintf(stderr, "incbin: width must be 1, 2 or 4\n");
+    if (width != 1 && width != 2 && width != 4 && width != 8) {
+        fprintf(stderr, "incbin: width must be 1, 2, 4 or 8\n");
         return 2;
     }
     FILE *f = fopen(argv[1], "rb");
@@ -84,7 +84,7 @@ int main(int argc, char **argv)
         } else if (isdigit((unsigned char)*p)) {
             char *end;
             unsigned long long v = strtoull(p, &end, 0);
-            if (v >> (8 * width) != 0) { /* (a shift by 64 never happens: width is at most 4) */
+            if (width < 8 && v >> (8 * width) != 0) { /* (no shift by 64) */
                 fprintf(stderr, "incbin: value %llu does not fit %d bytes\n", v, width);
                 fclose(o);
                 free(s);
