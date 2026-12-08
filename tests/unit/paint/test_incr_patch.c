@@ -869,7 +869,11 @@ EMB_TEST(the_side_tables_do_not_grow_with_the_hover_of_an_element_that_keeps_its
     rig r;
     rig_open(&r, page);
     tcount base = tcount_of(&r.list);
-    EMB_CHECK(base.stops > 0 && base.shadows > 0 && base.paths > 0);
+    EMB_CHECK(base.stops > 0 && base.shadows > 0);
+    /* without SVG support the svg has no box, so the list has no path */
+#if EMBER_SVG
+    EMB_CHECK(base.paths > 0);
+#endif
     for (int i = 0; i < 20; i++) {
         const bool on = i % 2 == 0;
         set_class(&r.h, "gb", on ? "h" : "");

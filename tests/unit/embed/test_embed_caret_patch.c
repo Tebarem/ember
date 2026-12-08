@@ -154,11 +154,14 @@ static void other_reason_blocks_the_patch(const char *js)
     rig_close(v, g, rt);
 }
 
+#if EMBER_CANVAS
+/* (without canvas support getContext returns null, so the script throws and nothing draws) */
 EMB_TEST(a_hover_is_a_patch_unless_a_canvas_draws_in_the_frame)
 {
     other_reason_blocks_the_patch("var x = document.getElementById('c').getContext('2d'); x.fillStyle = '#f00'; "
                                   "x.fillRect(0, 0, 10, 10); true");
 }
+#endif
 
 EMB_TEST(a_hover_is_a_patch_unless_an_iframe_is_inserted_in_the_frame)
 {

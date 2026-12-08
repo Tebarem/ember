@@ -703,6 +703,7 @@ EMB_TEST(rows_with_images_built_in_a_batch_do_not_grow_the_urls)
     ph_free(&h);
 }
 
+#if EMBER_SVG
 /* Rows with a shape built again together (their shadows change, their shapes do not): the batch names the paths their last
  * build made, so the path table does not grow. */
 EMB_TEST(rows_with_shapes_built_in_a_batch_do_not_grow_the_paths)
@@ -741,5 +742,6 @@ EMB_TEST(rows_with_shapes_built_in_a_batch_do_not_grow_the_paths)
     embi_paint_cache_free(c);
     ph_free(&h);
 }
+#endif
 
 EMB_TEST_MAIN()

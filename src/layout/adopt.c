@@ -37,8 +37,9 @@
  * Without a build (embi_lay_oof_fast). The build is a function of its inputs: the DOM subtree, the styles it reads, the
  * context of the host and a few settings. A child taken or built here keeps, beside its digest, a recipe of how its boxes
  * came from those inputs: for each element in tree order whether the build made it a box (and which), left it out by its
- * style (display: none) or never looked at it (below a display: none or an svg root); for each box its element and, for a
- * text box, the text node and offset its bytes are in. A recipe is only kept for a child whose build read nothing but the
+ * style (display: none) or never looked at it (below a display: none or an svg root, or, in a build without SVG support,
+ * an SVG element); for each box its element and, for a text box, the text node and offset its bytes are in. A recipe is
+ * only kept for a child whose build read nothing but the
  * elements, their styles and the DOM (embi_lay_build_plain: no counter, list item, display: contents, generated or image
  * content, pseudo-element box, form control, foreignObject). When the host's own box is what its build gives it
  * (embi_lay_oof_fast_host) and every element child of the host has the digest of an old child with a recipe, and each
@@ -46,6 +47,9 @@
  * it leaves out by its style still has display: none, the build would give the old child's boxes again: the new elements
  * and texts go into the old boxes as the recipe says, and nothing is built or compared box by box.
  */
+#ifndef EMBER_SVG
+#error "EMBER_SVG must be defined to 0 or 1 (CMakeLists.txt adds it for every target)"
+#endif
 #include "layout_int.h"
 
 #include <string.h>
@@ -604,6 +608,15 @@ static void rc_record(embi_lctx *c, adopt_scratch *s, embi_box *top)
     bool ok = true;
     for (uint32_t i = 0; ok && i < ne; i++) {
         embi_element *el = s->e.data[i];
+#if !EMBER_SVG
+        if (el->base.extra == EMBI_NS_SVG) {
+            /* without SVG support the build makes no box of an SVG element, whatever its style, and never looks below
+             * it (box.c build_element_body); the namespace is in the digest */
+            r->ek[i] = RC_SKIP;
+            ok = el->box == nullptr;
+            continue;
+        }
+#endif
         if (embi_lay_build_fo(el)) {
             ok = false;
             break;
