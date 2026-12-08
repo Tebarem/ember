@@ -76,14 +76,13 @@ static uint32_t glyph_curves(int g, embi_qcurve *out)
 }
 
 /* The exact reference of a scene: while ref_rec is set, draw_glyph draws nothing and records each glyph's outline in device
- * px (the frame's scale applied), with its color and darkening. ref_alpha then rasterizes each glyph with the exact area
- * coverage (coverage_ref.h), passes it through the text contrast curve (coverage_tone.h) and composites the glyphs in order
+ * px (the frame's scale applied), with its color. ref_alpha then rasterizes each glyph with the exact area
+ * coverage (coverage_ref.h), passes it through the text tone curve (coverage_tone.h) and composites the glyphs in order
  * into an alpha image, which is what the alpha channel of the scene drawn on a transparent target should hold. */
 typedef struct ref_glyph {
     float (*q)[6];
     uint32_t n;
     uint32_t color;
-    float darken;
 } ref_glyph;
 
 typedef struct ref_rec {
@@ -94,7 +93,7 @@ typedef struct ref_rec {
 
 static ref_rec *g_ref_rec;
 
-static void ref_record(int g, float size, float x, float y, uint32_t c, float darken)
+static void ref_record(int g, float size, float x, float y, uint32_t c)
 {
     ref_rec *r = g_ref_rec;
     embi_qcurve q[32];
@@ -108,7 +107,6 @@ static void ref_record(int g, float size, float x, float y, uint32_t c, float da
     o->q = SDL_malloc((size_t)n * sizeof *o->q);
     o->n = n;
     o->color = c;
-    o->darken = darken;
     for (uint32_t i = 0; i < n; i++) {
         float p[6];
         SDL_memcpy(p, &q[i], sizeof p);
@@ -120,10 +118,10 @@ static void ref_record(int g, float size, float x, float y, uint32_t c, float da
 }
 
 /* One glyph of the text path at pen (x, y), size px (CSS px per em), color c. */
-static void draw_glyph(embi_frame *f, int g, float size, float x, float y, uint32_t c, float darken, uint32_t xform)
+static void draw_glyph(embi_frame *f, int g, float size, float x, float y, uint32_t c, uint32_t xform)
 {
     if (g_ref_rec != nullptr) {
-        ref_record(g, size, x, y, c, darken);
+        ref_record(g, size, x, y, c);
         return;
     }
     embi_qcurve q[32];
@@ -131,7 +129,7 @@ static void draw_glyph(embi_frame *f, int g, float size, float x, float y, uint3
     const float s = size / UPEM;
     const float m[6] = {s, 0.0f, 0.0f, -s, x, y};
     /* size stands for the device px per em: exact at a device scale of 1 (the frame's scale is not known here). */
-    embi_frame_fill_text(f, 0x6100u + (uint64_t)g, q, n, m, c, darken, false, size, xform, 0);
+    embi_frame_fill_text(f, 0x6100u + (uint64_t)g, q, n, m, c, false, size, xform, 0);
 }
 
 /* The reference alpha (0 to 1, W x H) of scene at device scale scale. */
@@ -151,9 +149,8 @@ static float *ref_alpha(emb_test_scene_fn scene, void *user, float scale)
     for (uint32_t k = 0; k < rec.n; k++) {
         covref_raster((const float (*)[6])rec.g[k].q, rec.g[k].n, W, H, cov);
         const float lum = covtone_lum(rec.g[k].color);
-        const float boost = covtone_boost(rec.g[k].darken);
         for (uint32_t i = 0; i < (uint32_t)W * H; i++) {
-            const float a = covtone(cov[i], lum, boost);
+            const float a = covtone(cov[i], lum);
             out[i] = a + out[i] * (1.0f - a);
         }
         SDL_free(rec.g[k].q);
@@ -213,7 +210,7 @@ static void scene_line(embi_frame *f, void *user)
                 const float frac = lc->exact ? 0.25f * (float)(k % 4u) : 0.141f * (float)(k % 8u) + 0.011f;
                 const uint32_t color = (k & 1u) ? RGBA(20, 24, 30, 255) : RGBA(200, 40, 30, 255);
                 const float y = row == 0 ? 44.0f : 90.0f - 0.25f * (float)(i % 4u);
-                draw_glyph(f, g, sizes[i], SDL_floorf(x) + frac, y, color, (k % 3u) * 0.1f, 0);
+                draw_glyph(f, g, sizes[i], SDL_floorf(x) + frac, y, color, 0);
                 x += sizes[i] * 0.62f;
                 k++;
             }
@@ -253,7 +250,7 @@ static cmp compare(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h, i
     return c;
 }
 
-/* Cached glyphs at offsets on the cells' samples hold the exact area coverage of the glyph (through the text contrast
+/* Cached glyphs at offsets on the cells' samples hold the exact area coverage of the glyph (through the text tone
  * curve), up to the error of the cell's rays. Only the first row is compared: the second is drawn by Slug (one ray per axis
  * unless the glyph is small), whose error against the exact coverage is not the cache's. */
 #define CACHED_ROWS 50u
@@ -337,7 +334,7 @@ static void scene_fringe(embi_frame *f, void *user)
     const fringe_case *fc = user;
     for (int k = 0; k < 40; k++) {
         const float x = 4.0f + (float)k * 7.0f + (float)k * (1.0f / 37.0f);
-        draw_glyph(f, k % 4, fc->size + (float)(k % 5), x, 60.0f, RGBA(0, 0, 0, 255), (k % 3) * 0.1f, 0);
+        draw_glyph(f, k % 4, fc->size + (float)(k % 5), x, 60.0f, RGBA(0, 0, 0, 255), 0);
     }
 }
 
@@ -395,7 +392,7 @@ static void scene_offsets(embi_frame *f, void *user)
 {
     const offs_case *oc = user;
     for (uint32_t i = 0; i < oc->n; i++) {
-        draw_glyph(f, 0, oc->size, oc->xs[i], oc->ys[i], RGBA(0, 0, 0, 255), 0.0f, 0);
+        draw_glyph(f, 0, oc->size, oc->xs[i], oc->ys[i], RGBA(0, 0, 0, 255), 0);
     }
 }
 
@@ -455,29 +452,29 @@ static void scene_refuse(embi_frame *f, void *user)
 {
     const refuse_case *rc = user;
     if (rc->which == 0) {
-        draw_glyph(f, 0, 140.0f, 10.0f, 85.0f, RGBA(0, 0, 0, 255), 0.0f, 0); /* a ring of 70 px */
+        draw_glyph(f, 0, 140.0f, 10.0f, 85.0f, RGBA(0, 0, 0, 255), 0); /* a ring of 70 px */
     } else if (rc->which == 1) {
-        draw_glyph(f, 0, 16.0f, 10.0f, 40.3f, RGBA(0, 0, 0, 255), 0.0f, 0); /* off a whole px along y */
+        draw_glyph(f, 0, 16.0f, 10.0f, 40.3f, RGBA(0, 0, 0, 255), 0); /* off a whole px along y */
     } else if (rc->which == 2) {
         const float skew[6] = {1.0f, 0.0f, 0.2f, 1.0f, 0.0f, 0.0f};
-        draw_glyph(f, 0, 16.0f, 10.0f, 40.0f, RGBA(0, 0, 0, 255), 0.0f, embi_frame_xform(f, skew));
+        draw_glyph(f, 0, 16.0f, 10.0f, 40.0f, RGBA(0, 0, 0, 255), embi_frame_xform(f, skew));
     } else if (rc->which == 4) {
-        draw_glyph(f, 0, 120.0f, 10.0f, 80.0f, RGBA(0, 0, 0, 255), 0.0f, 0); /* 60 px, its cell over 64 */
+        draw_glyph(f, 0, 120.0f, 10.0f, 80.0f, RGBA(0, 0, 0, 255), 0); /* 60 px, its cell over 64 */
     } else if (rc->which == 5) {
         /* Synthetic oblique: the glyph's own map has a skew. */
         embi_qcurve q[32];
         const uint32_t n = glyph_curves(2, q);
         const float m[6] = {0.016f, 0.0f, 0.0032f, -0.016f, 10.0f, 40.0f};
-        embi_frame_fill_text(f, 0x6102u, q, n, m, RGBA(0, 0, 0, 255), 0.0f, false, 0.0f, 0, 0);
+        embi_frame_fill_text(f, 0x6102u, q, n, m, RGBA(0, 0, 0, 255), false, 0.0f, 0, 0);
     } else if (rc->which == 6) {
-        draw_glyph(f, 0, 110.0f, 10.0f, 85.0f, RGBA(0, 0, 0, 255), 0.0f, 0);
+        draw_glyph(f, 0, 110.0f, 10.0f, 85.0f, RGBA(0, 0, 0, 255), 0);
     } else {
         embi_frame_set_text_aa(f, EMBI_TEXT_AA_LCD_RGB, false);
         embi_frame_set_opaque_backdrop(f, true);
         embi_qcurve q[32];
         const uint32_t n = glyph_curves(0, q);
         const float m[6] = {0.016f, 0.0f, 0.0f, -0.016f, 10.0f, 40.0f};
-        embi_frame_fill_text(f, 0x6100u, q, n, m, RGBA(0, 0, 0, 255), 0.0f, true, 0.0f, 0, 0);
+        embi_frame_fill_text(f, 0x6100u, q, n, m, RGBA(0, 0, 0, 255), true, 0.0f, 0, 0);
     }
 }
 
@@ -529,7 +526,7 @@ static void scene_mixed(embi_frame *f, void *user)
             embi_frame_linear(f, rect, r0, rect[0], 0.0f, rect[0] + 30.0f, 0.0f, stops, 2, false, 0, 0);
         }
         draw_glyph(f, i % 3, 12.0f + (float)(i % 4) * 3.0f, (float)(i * 7) + 0.3f * (float)i, 70.0f,
-                   RGBA(0, 0, 0, 255), 0.0f, 0);
+                   RGBA(0, 0, 0, 255), 0);
     }
 }
 
@@ -585,7 +582,7 @@ static void scene_many(embi_frame *f, void *user)
         const uint32_t k = mc->first + i;
         /* Distinct sizes make distinct cells. */
         draw_glyph(f, (int)(k % 3u), 10.0f + 0.25f * (float)k, 4.0f + (float)(i % 12u) * 26.0f,
-                   30.0f + (float)(i / 12u % 3u) * 30.0f, RGBA(0, 0, 0, 255), 0.0f, 0);
+                   30.0f + (float)(i / 12u % 3u) * 30.0f, RGBA(0, 0, 0, 255), 0);
     }
 }
 
@@ -789,7 +786,7 @@ static void scene_keyed(embi_frame *f, void *user)
         const uint32_t n = glyph_curves(g, q);
         const float s = (10.0f + 0.25f * (float)k) / UPEM;
         const float m[6] = {s, 0.0f, 0.0f, -s, 4.0f + (float)(i % 12u) * 26.0f, 30.0f + (float)(i / 12u % 3u) * 30.0f};
-        embi_frame_fill_text(f, kc->key + (uint64_t)g, q, n, m, RGBA(0, 0, 0, 255), 0.0f, false, 0.0f, 0, 0);
+        embi_frame_fill_text(f, kc->key + (uint64_t)g, q, n, m, RGBA(0, 0, 0, 255), false, 0.0f, 0, 0);
     }
 }
 

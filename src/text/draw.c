@@ -382,12 +382,16 @@ static float face_pixel_unit(embi_text *t, outline_state *o, embi_face *face, ui
 #define EMBI_SHARP_HINT_SCHEME 0xC2B2AE3D27D4EB4Full
 #define EMBI_PIXEL_HINT_SCHEME 0x165667B19E3779F9ull
 
-/* The cache key of the hinted outline of glyph gid at ppem64 (px per em in 1/64) with the synthetic bold strength64 (0: regular)
- * and the text hinting mode: SHARP curves (x fitted) never meet the NATURAL ones. */
+/* The cache key of the hinted outline of glyph gid at ppem64 (px per em in 1/64) with the synthetic bold strength64 (0: regular),
+ * the stem darkening dark64 (0: none; both in 1/64 font units) and the text hinting mode: SHARP curves (x fitted) never meet the
+ * NATURAL ones. */
 static uint64_t hint_key_for(embi_face *face, uint32_t inst, uint32_t gid, uint32_t ppem64, uint32_t strength64,
-                             embi_text_hinting mode)
+                             uint32_t dark64, embi_text_hinting mode)
 {
     uint64_t variant = strength64 != 0 ? (variant_key(face->uid, inst, gid, strength64) ^ EMBI_BOLD_HINT_SCHEME) : 0;
+    if (dark64 != 0) {
+        variant = mix64(variant ^ (0x6461726B00000000ull | dark64));
+    }
     if (mode == EMBI_TEXT_HINTING_SHARP) {
         variant ^= EMBI_SHARP_HINT_SCHEME;
     }
@@ -397,10 +401,11 @@ static uint64_t hint_key_for(embi_face *face, uint32_t inst, uint32_t gid, uint3
 /* The hinted curves of glyph gid at s device px per font unit (vertically), or nullptr to draw it unhinted. oe is the regular
  * outline. A bold request (strength64 != 0) hints the regular outline and then emboldens the hinted curves: the stems grow to the
  * right, the baseline and the left edges stay, and the top grows by the strength rounded to whole device px (FreeType's
- * EmboldenXY with the bottom-left anchor), so the top edges stay on their rows. The result is cached by size, strength and mode;
- * the key (*key_out) names the curves. A glyph without edges is remembered as unhinted. */
+ * EmboldenXY with the bottom-left anchor), so the top edges stay on their rows. The stem darkening (dark64 != 0) grows the hinted
+ * curves in x alone, half on each side, by its exact amount: the rows the fit chose stay as they are. The result is cached by
+ * size, strengths and mode; the key (*key_out) names the curves. A glyph without edges is remembered as unhinted. */
 static const outline_entry *hint_get(embi_text *t, embi_face *face, uint32_t inst, uint32_t gid, const outline_entry *oe,
-                                     float s, uint32_t strength64, embi_text_hinting mode, uint64_t *key_out)
+                                     float s, uint32_t strength64, uint32_t dark64, embi_text_hinting mode, uint64_t *key_out)
 {
     outline_state *o = outline_of(t);
     const float upem = (float)face->font.metrics.units_per_em;
@@ -413,7 +418,7 @@ static const outline_entry *hint_get(embi_text *t, embi_face *face, uint32_t ins
         return nullptr;
     }
     s = (float)ppem64 / (64.0f * upem);
-    const uint64_t key = hint_key_for(face, inst, gid, ppem64, strength64, mode);
+    const uint64_t key = hint_key_for(face, inst, gid, ppem64, strength64, dark64, mode);
     *key_out = key;
     uint64_t v;
     if (embi_hashmap_get(&o->hinted, key, &v)) {
@@ -421,7 +426,7 @@ static const outline_entry *hint_get(embi_text *t, embi_face *face, uint32_t ins
         return e->n > 0 ? e : nullptr;
     }
     outline_entry *e = embi_calloc(1, sizeof *e);
-    if (strength64 == 0) {
+    if (strength64 == 0 && dark64 == 0) {
         const embi_hint_zones *z = hint_zones(t, o, face, inst);
         /* The y fit needs usable zones and a tall enough x-height; SHARP also fits the vertical stems in x, at any size. */
         bool fit_y = false;
@@ -459,20 +464,27 @@ static const outline_entry *hint_get(embi_text *t, embi_face *face, uint32_t ins
         }
     } else {
         uint64_t rkey = 0;
-        const outline_entry *r = hint_get(t, face, inst, gid, oe, s, 0, mode, &rkey);
+        const outline_entry *r = hint_get(t, face, inst, gid, oe, s, 0, 0, mode, &rkey);
         if (r != nullptr && r->n > 0) {
             const float str = (float)strength64 / 64.0f;
-            /* The strength in whole device px, as a function of the key (strength64 and ppem64). */
+            const float dark = (float)dark64 / 64.0f;
+            /* The bold strength in whole device px, as a function of the key (strength64 and ppem64). */
             const float ystr = SDL_roundf(str * s) / s;
-            /* SHARP: the stems grow by whole columns too (at least one), so they stay on them. */
+            /* SHARP: the stems of a bold grow by whole columns too (at least one), so they stay on them. */
             float xstr = str;
-            if (mode == EMBI_TEXT_HINTING_SHARP) {
+            if (mode == EMBI_TEXT_HINTING_SHARP && strength64 != 0) {
                 const float cols = SDL_roundf(str * s);
                 xstr = (cols < 1.0f ? 1.0f : cols) / s;
             }
             e->n = r->n;
             e->curves = embi_alloc(sizeof(embi_qcurve) * e->n);
-            embi_embolden(r->curves, r->n, r->starts, r->nstarts, xstr, ystr, true, e->curves);
+            embi_embolden(r->curves, r->n, r->starts, r->nstarts, xstr + dark, ystr, true, e->curves);
+            /* The anchor kept the left edges: the darkening is put half on each side. */
+            for (uint32_t i = 0; dark > 0.0f && i < e->n; i++) {
+                e->curves[i].x0 -= 0.5f * dark;
+                e->curves[i].cx -= 0.5f * dark;
+                e->curves[i].x1 -= 0.5f * dark;
+            }
             e->nstarts = r->nstarts;
             e->starts = embi_alloc(sizeof(uint32_t) * e->nstarts);
             SDL_memcpy(e->starts, r->starts, sizeof(uint32_t) * e->nstarts);
@@ -770,24 +782,27 @@ static bool colr_visit(void *ctx, const embi_colr_op *op)
 
 /* ------------------------------------------------------------------ crisp text (W4h) */
 
-/* Text above this many device px per em is drawn unfitted, and so is text with no darkening. */
+/* Text above this many device px per em is drawn unfitted. */
 #define EMBI_FIT_MAX_PX 36.0f
 #define EMBI_FIT_MIN_XHEIGHT_PX 3.0f
 #define EMBI_LCD_MAX_PX 40.0f /* larger text gains nothing from LCD and costs 15x the coverage work: gray */
-#define EMBI_DARKEN_SMALL_PX 0.40f /* total stem darkening at 13 px and below: the worst subpixel phase of a 1.17 px stem */
-#define EMBI_DARKEN_MAX_PX 0.25f   /* ... 0.25 px from 16 px up, fading to none at the next size ... */
+/* Stem darkening, in device px: the outline grows by this much in total, at its full amount up to a size and falling to none at
+ * a larger one. Fitting pulls ink in, and small text is drawn heavier by other engines than its bare outline. */
+#define EMBI_DARKEN_SMALL_PX 0.22f
 #define EMBI_DARKEN_SMALL_UPTO_PX 13.0f
-#define EMBI_DARKEN_FULL_PX 16.0f
-#define EMBI_DARKEN_NONE_PX 26.0f /* ... fading to none at this one */
+#define EMBI_DARKEN_NONE_PX 28.0f
+#define EMBI_DARKEN_NONE_SHARE 0.5f /* of it that unhinted text takes (its edges are not pulled in by the fit) */
 
 /* How a run is drawn on its transform: the vertical fit scale k (1 = unfitted), the device y map
- * (m3, m5) used to put baselines on pixel rows, the stem darkening in device px, and whether LCD
+ * (m3, m5) used to put baselines on pixel rows, the stem darkening, and whether LCD
  * antialiasing is wanted. on == false draws through the plain path (colour glyphs, rotation). */
 typedef struct text_fit {
     bool on;
     float k;
     float m3, m5;
-    float darken;
+    /* The stem darkening in device px (0: none), for glyphs of a scale of dark_scale device px per local px. */
+    float dark_px;
+    float dark_scale;
     bool lcd;
     bool hint;  /* glyphs are hinted (text/hint.c) instead of scaled by k */
     embi_text_hinting mode; /* the view's text hinting; NONE takes no fit, snap, hint or boxy rounding */
@@ -849,21 +864,17 @@ static float fit_scale(embi_text *t, embi_face *face, uint32_t inst, float size_
     return k;
 }
 
+/* The stem darkening of text of size_px device px per em, in device px, in steps of 1/16 as synthetic bold quantizes (so
+ * the full amount is drawn as 1/4 px). */
 static float stem_darkening(float size_px)
 {
-    if (size_px <= EMBI_DARKEN_SMALL_UPTO_PX) {
-        return EMBI_DARKEN_SMALL_PX;
-    }
-    if (size_px <= EMBI_DARKEN_FULL_PX) {
-        return EMBI_DARKEN_SMALL_PX + (EMBI_DARKEN_MAX_PX - EMBI_DARKEN_SMALL_PX) *
-                                          (size_px - EMBI_DARKEN_SMALL_UPTO_PX) /
-                                          (EMBI_DARKEN_FULL_PX - EMBI_DARKEN_SMALL_UPTO_PX);
-    }
+    float d = EMBI_DARKEN_SMALL_PX;
     if (size_px >= EMBI_DARKEN_NONE_PX) {
-        return 0.0f;
+        d = 0.0f;
+    } else if (size_px > EMBI_DARKEN_SMALL_UPTO_PX) {
+        d *= (EMBI_DARKEN_NONE_PX - size_px) / (EMBI_DARKEN_NONE_PX - EMBI_DARKEN_SMALL_UPTO_PX);
     }
-    return EMBI_DARKEN_MAX_PX * (EMBI_DARKEN_NONE_PX - size_px) /
-           (EMBI_DARKEN_NONE_PX - EMBI_DARKEN_FULL_PX);
+    return SDL_roundf(d * 16.0f) / 16.0f;
 }
 
 /* ------------------------------------------------------------------ bitmap colour glyphs (W4i) */
@@ -1013,12 +1024,15 @@ static void draw_glyph(embi_text *t, embi_frame *f, embi_face *face, uint32_t in
     if (ro == nullptr || ro->n == 0) {
         return;
     }
-    const outline_entry *oe = strength64 != 0 ? bold_get(t, face, inst, gid, strength64) : ro;
-    if (oe == nullptr || oe->n == 0) {
-        return;
+    /* The stem darkening of this glyph in 1/64 font units, like the bold's strength, from the device px of the run (not of a
+     * pixel-art face or a glyph of rectangles, whose edges are on whole px). Whatever the transform, it is no more than a
+     * sixteenth of the em. */
+    const float upem = (float)face->font.metrics.units_per_em;
+    uint32_t dark64 = 0;
+    if (fit->dark_px > 0.0f && fit->dark_scale > 0.0f && fit->pixel_unit <= 0.0f && !ro->boxy && G[0] > 0.0f && upem > 0.0f) {
+        const float fu = fit->dark_px / (fit->dark_scale * G[0]);
+        dark64 = (uint32_t)SDL_roundf((fu < upem / 16.0f ? fu : upem / 16.0f) * 64.0f);
     }
-    /* The cache key of the unhinted curves drawn: the bold variant, or the glyph. */
-    const uint64_t ckey = strength64 != 0 ? variant_key(face->uid, inst, gid, strength64) : glyph_key(face->uid, inst, gid);
     float M[6];
     SDL_memcpy(M, G, sizeof M);
     /* A glyph of a pixel-art face (the face passes embi_hint_pixel_face, and the glyph lies on its grid): its edges go onto whole
@@ -1055,11 +1069,48 @@ static void draw_glyph(embi_text *t, embi_frame *f, embi_face *face, uint32_t in
             M[3] = G[3] * r;
             M[4] = G[4] + snapx / fit->m0;
             M[5] = G[5] + snap / fit->m3;
-            embi_frame_fill_text(f, pkey, pe->curves, pe->n, M, color, 0.0f, fit->lcd,
+            embi_frame_fill_text(f, pkey, pe->curves, pe->n, M, color, fit->lcd,
                                  SDL_fabsf(M[3]) * fit->m3 * (float)face->font.metrics.units_per_em, xform, clip);
             return;
         }
     }
+    /* The baseline of an upright glyph of fitted text goes to a pixel row. Round half up with a small tolerance, so that two
+     * layouts that reach the same baseline through different float sums (a reftest and its reference) land on the same row
+     * at an exact .5. */
+    const bool on_rows = fit->on && fit->mode != EMBI_TEXT_HINTING_NONE && !ro->boxy && G[1] == 0.0f && G[3] < 0.0f;
+    float snap = 0.0f;
+    if (on_rows) {
+        const float devy = fit->m3 * G[5] + fit->m5;
+        snap = SDL_floorf(devy + 0.5f + 0.002f) - devy;
+    }
+    if (on_rows && fit->hint) {
+        uint64_t hkey = 0;
+        /* The x fitting needs equal scales and no skew (a synthetic oblique): else the glyph is hinted as in NATURAL. SHARP
+         * stems are on whole columns and take no darkening. */
+        const embi_text_hinting hmode =
+            fit->mode == EMBI_TEXT_HINTING_SHARP && fit->iso && G[2] == 0.0f ? EMBI_TEXT_HINTING_SHARP : EMBI_TEXT_HINTING_NATURAL;
+        const outline_entry *he = hint_get(t, face, inst, gid, ro, -G[3] * fit->m3, strength64,
+                                           hmode == EMBI_TEXT_HINTING_SHARP ? 0u : dark64, hmode, &hkey);
+        if (he != nullptr) {
+            M[5] = G[5] + snap / fit->m3;
+            embi_frame_fill_text(f, hkey, he->curves, he->n, M, color, fit->lcd, -G[3] * fit->m3 * upem, xform, clip);
+            return;
+        }
+    }
+    /* The unhinted curves drawn: the synthetic bold and the darkening together, centred. Each strength is a variant to make
+     * and to keep, and these curves serve every size and every transform (one that changes in each frame too), so the
+     * darkening moves in steps of 1/512 em here. */
+    uint32_t str = strength64;
+    if (dark64 != 0) {
+        const uint32_t q = (uint32_t)(upem / 8.0f) > 0u ? (uint32_t)(upem / 8.0f) : 1u;
+        str += (dark64 + q / 2u) / q * q;
+    }
+    const outline_entry *oe = str != 0 ? bold_get(t, face, inst, gid, str) : ro;
+    if (oe == nullptr || oe->n == 0) {
+        return;
+    }
+    /* The cache key of these curves: the bold variant, or the glyph. */
+    const uint64_t ckey = str != 0 ? variant_key(face->uid, inst, gid, str) : glyph_key(face->uid, inst, gid);
     if (oe->boxy && fit->mode != EMBI_TEXT_HINTING_NONE && xform == 0 && G[1] == 0.0f && G[2] == 0.0f && G[3] < 0.0f &&
         oe->ymax > oe->ymin) {
         /* A glyph made of rectangles has its top and bottom edges on whole px, as the hinting that browsers apply
@@ -1076,37 +1127,18 @@ static void draw_glyph(embi_text *t, embi_frame *f, embi_face *face, uint32_t in
         }
     }
     if (fit->on && (!oe->boxy || fit->mode == EMBI_TEXT_HINTING_NONE)) {
-        /* NONE: the glyph is drawn at its true transform through the same contrast path, with no darkening. */
-        if (fit->mode != EMBI_TEXT_HINTING_NONE && G[1] == 0.0f && G[3] < 0.0f) {
-            /* The baseline of this glyph goes to a pixel row, and the outline is scaled about it. */
-            float devy = fit->m3 * G[5] + fit->m5;
-            /* Round half up with a small tolerance, so that two layouts that reach the same baseline through
-             * different float sums (a reftest and its reference) land on the same row at an exact .5. */
-            float snap = SDL_floorf(devy + 0.5f + 0.002f) - devy;
+        /* NONE: the glyph is drawn at its true transform, with its share of the darkening and the same tone. */
+        if (on_rows) {
+            /* Not hinted: the outline is scaled about its baseline, which is on a row. */
             M[3] = G[3] * fit->k;
             M[5] = G[5] + snap / fit->m3;
-            if (fit->hint) {
-                uint64_t hkey = 0;
-                /* The x fitting needs equal scales and no skew (a synthetic oblique): else the glyph is hinted as in NATURAL. */
-                const embi_text_hinting hmode =
-                    fit->mode == EMBI_TEXT_HINTING_SHARP && fit->iso && G[2] == 0.0f ? EMBI_TEXT_HINTING_SHARP
-                                                                                     : EMBI_TEXT_HINTING_NATURAL;
-                const outline_entry *he = hint_get(t, face, inst, gid, ro, -G[3] * fit->m3, strength64, hmode, &hkey);
-                if (he != nullptr) {
-                    M[3] = G[3];
-                    embi_frame_fill_text(f, hkey, he->curves, he->n, M, color, fit->darken, fit->lcd,
-                                         -G[3] * fit->m3 * (float)face->font.metrics.units_per_em, xform, clip);
-                    return;
-                }
-            }
         }
-        embi_frame_fill_text(f, ckey, oe->curves, oe->n, M, color, fit->darken, fit->lcd,
-                             SDL_fabsf(M[3]) * fit->m3 * (float)face->font.metrics.units_per_em, xform, clip);
+        embi_frame_fill_text(f, ckey, oe->curves, oe->n, M, color, fit->lcd, SDL_fabsf(M[3]) * fit->m3 * upem, xform, clip);
         return;
     }
-    embi_paint paint = embi_paint_solid(color);
-    embi_frame_fill_quads(f, ckey, oe->curves, oe->n, M, &paint,
-                          EMBI_FILL_NONZERO, xform, clip);
+    /* Rotated or animating transforms, glyphs of faces with a colour table and glyphs made of rectangles: not fitted, but
+     * the tone applies as on every outline text. */
+    embi_frame_fill_text(f, ckey, oe->curves, oe->n, M, color, false, 0.0f, xform, clip);
 }
 
 void embi_text_draw(embi_text *t, embi_frame *f, const embi_text_layout *lay,
@@ -1155,16 +1187,24 @@ void embi_text_draw(embi_text *t, embi_frame *f, const embi_text_layout *lay,
             fit.m0 = tt.m[0];
             fit.m4 = tt.m[4];
             fit.iso = SDL_fabsf(tt.m[0] - tt.m[3]) <= 1e-4f * SDL_fabsf(tt.m[3]);
+            fit.dark_scale = SDL_sqrtf(SDL_fabsf(tt.m[0] * tt.m[3]));
+            fit.pixel_unit = face_pixel_unit(t, o, run->face, run->inst);
             if (mode == EMBI_TEXT_HINTING_NONE) {
                 fit.k = 1.0f;
-                fit.darken = 0.0f;
+                fit.dark_px = stem_darkening(size_px) * EMBI_DARKEN_NONE_SHARE;
                 fit.hint = false;
             } else {
                 fit.k = fit_scale(t, run->face, run->inst, size_px);
-                fit.darken = stem_darkening(size_px);
+                fit.dark_px = stem_darkening(size_px);
                 fit.hint = size_px <= EMBI_FIT_MAX_PX;
-                fit.pixel_unit = face_pixel_unit(t, o, run->face, run->inst);
             }
+        } else if (have_target && !run->face->font.metrics.has_colr) {
+            /* A rotated or animating transform: no fit, but the same darkening by the transform's scale, so that the text keeps
+             * its weight. */
+            const float det = SDL_fabsf(tt.m[0] * tt.m[3] - tt.m[1] * tt.m[2]);
+            fit.dark_scale = SDL_sqrtf(det);
+            fit.dark_px = stem_darkening(run->size * fit.dark_scale) * EMBI_DARKEN_NONE_SHARE;
+            fit.pixel_unit = face_pixel_unit(t, o, run->face, run->inst);
         }
         /* Synthetic bold: the outline grows by about size / 24 (Skia's fake bold: a 24th of the em up to 9 px, 32nd from
          * 36 px), emboldened geometrically (embolden.c). Synthetic oblique: a skew of 14 degrees. */

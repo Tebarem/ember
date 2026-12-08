@@ -259,8 +259,9 @@ typedef enum embi_text_aa {
 void embi_frame_set_text_aa(embi_frame *f, embi_text_aa mode, bool transforms_animating);
 
 /* Text hinting of a view (emb_text_hinting, the same values). NATURAL: vertical hinting under 36 px, baseline snap and stem
- * darkening. SHARP: NATURAL plus x fitting and the pen x of each glyph on a whole device px (axis-aligned targets). NONE: no
- * hinting, no fit scale, no baseline snap, no darkening; the contrast curve stays. Default NATURAL after embi_frame_begin. */
+ * darkening of small text. SHARP: NATURAL plus x fitting and the pen x of each glyph on a whole device px (axis-aligned
+ * targets); its fitted stems take no darkening. NONE: no hinting, no fit scale, no baseline snap, half the darkening. The
+ * tone curve applies in every mode. Default NATURAL after embi_frame_begin. */
 typedef enum embi_text_hinting {
     EMBI_TEXT_HINTING_NATURAL = 0,
     EMBI_TEXT_HINTING_SHARP = 1,
@@ -293,15 +294,12 @@ typedef struct embi_text_target {
 [[nodiscard]] bool embi_frame_text_target(const embi_frame *f, uint32_t xform,
                                           embi_text_target *out);
 
-/* embi_frame_fill_quads for a glyph with a solid color: the text path. darken_px is the total
- * stem darkening in device px (0 for none, up to 0.49), applied as a boost of partial coverage (see
- * box.slang). lcd selects LCD antialiasing and is
+/* embi_frame_fill_quads for a glyph with a solid color: the text path. lcd selects LCD antialiasing and is
  * honored only where embi_frame_text_target says lcd for the xform. ppem is the glyph's size in device px per em (0:
  * unknown); gray text under 20 px per em that the glyph cache does not take is measured with more rays per pixel. The
- * text contrast curve applies. */
+ * text tone curve applies (box.slang). */
 void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves, uint32_t n,
-                          const float to_local[6], uint32_t rgba, float darken_px, bool lcd, float ppem,
-                          uint32_t xform, uint32_t clip);
+                          const float to_local[6], uint32_t rgba, bool lcd, float ppem, uint32_t xform, uint32_t clip);
 
 /* Text kept across frames. A text drawing (the glyphs of one run of a display item) records the same prims in every frame
  * that draws it with the same content and the same frame state, so the renderer keeps them: embi_frame_text_key gives the key

@@ -95,7 +95,7 @@ Known gaps (each has failing, tagged tests in `tests/reftest/expectations/`):
   scaling and transforms. Windowed views use LCD subpixel antialiasing where it is safe (`emb_text_aa`).
 - Text hinting is a view setting (`emb_text_hinting`: NATURAL, SHARP, NONE; see `docs/embedding.md`). NATURAL is vertical
   hinting under 36 px, baseline snap and stem darkening. SHARP adds x fitting and whole-px pen positions. NONE is no fitting
-  at all, with the contrast curve kept.
+  at all, with half the stem darkening and the text tone curve kept.
 - `text-rendering` (inherited; the SVG presentation attribute maps to it): `auto`, `optimizeSpeed` and `optimizeLegibility`
   use the view's hinting; `geometricPrecision` draws that text as NONE.
 - `-webkit-text-stroke` strokes the glyph outlines (miter join with limit 4, butt ends) over the fill. Synthetic bold

@@ -2193,11 +2193,10 @@ bool embi_frame_text_target(const embi_frame *f, uint32_t xform, embi_text_targe
 }
 
 /* Bits of the kind word's index field on a solid outline prim (mirrored in box.slang): bit 0 text
- * (contrast curve), bit 1 LCD, bits 2..9 the total stem darkening in 1/512 device px, bit 10 gray text small enough
- * for the sub-sampled coverage (EMBI_TEXT_SMALL_PPEM). */
+ * (tone curve), bit 1 LCD, bit 2 gray text small enough for the sub-sampled coverage (EMBI_TEXT_SMALL_PPEM). */
 #define EMBI_TEXTBIT_TEXT 1u
 #define EMBI_TEXTBIT_LCD 2u
-#define EMBI_TEXTBIT_SMALL 0x400u
+#define EMBI_TEXTBIT_SMALL 4u
 /* Gray text below this many device px per em, when the cache does not take it, is measured with two rays per axis. */
 #define EMBI_TEXT_SMALL_PPEM 20.0f
 
@@ -2281,8 +2280,7 @@ static bool embi_frame_glyph(embi_frame *f, uint64_t key, const embi_qcurve *cur
 }
 
 void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves, uint32_t n,
-                          const float to_local[6], uint32_t rgba, float darken_px, bool lcd, float ppem,
-                          uint32_t xform, uint32_t clip)
+                          const float to_local[6], uint32_t rgba, bool lcd, float ppem, uint32_t xform, uint32_t clip)
 {
     if (f == nullptr) {
         return;
@@ -2290,11 +2288,8 @@ void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves
     embi_text_target tt;
     const bool have_target = embi_frame_text_target(f, xform, &tt);
     const bool use_lcd = lcd && have_target && tt.lcd;
-    float dk = darken_px;
-    dk = dk > 0.0f ? (dk < 0.49f ? dk : 0.49f) : 0.0f;
-    const uint32_t dbits = (uint32_t)(dk * 512.0f + 0.5f) << 2;
     if (!use_lcd && have_target && tt.fit &&
-        embi_frame_glyph(f, key, curves, n, to_local, rgba, EMBI_TEXTBIT_TEXT | dbits, xform, clip)) {
+        embi_frame_glyph(f, key, curves, n, to_local, rgba, EMBI_TEXTBIT_TEXT, xform, clip)) {
         return;
     }
     const uint32_t before = f->prims.len;
@@ -2303,7 +2298,7 @@ void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves
     if (f->prims.len != before + 1u) {
         return;
     }
-    uint32_t bits = EMBI_TEXTBIT_TEXT | (use_lcd ? EMBI_TEXTBIT_LCD : 0u) | dbits;
+    uint32_t bits = EMBI_TEXTBIT_TEXT | (use_lcd ? EMBI_TEXTBIT_LCD : 0u);
     if (!use_lcd && ppem > 0.0f && ppem < EMBI_TEXT_SMALL_PPEM) {
         bits |= EMBI_TEXTBIT_SMALL;
     }
@@ -2701,7 +2696,7 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
         /* The subpixel offset of each channel pass, in device px from the pixel center. */
         const float side = f->text_aa == EMBI_TEXT_AA_LCD_BGR ? -1.0f : 1.0f;
         for (uint32_t c = 0; c < 3u; c++) {
-            const float chan[4] = {side * ((float)c - 1.0f) / 3.0f, 0.0f, 0.0f, 0.0f};
+            const float chan[4] = {side * ((float)c - 1.0f) / 3.0f, (float)c, 0.0f, 0.0f};
             SDL_memcpy(mapped + off_chan + 16u * c, chan, sizeof chan);
         }
     }
@@ -3281,7 +3276,7 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
     {
         const float side = f->text_aa == EMBI_TEXT_AA_LCD_BGR ? -1.0f : 1.0f;
         for (uint32_t c = 0; c < 3u; c++) {
-            const float chan[4] = {side * ((float)c - 1.0f) / 3.0f, 0.0f, 0.0f, 0.0f};
+            const float chan[4] = {side * ((float)c - 1.0f) / 3.0f, (float)c, 0.0f, 0.0f};
             SDL_memcpy(mapped + off_chan + 16u * c, chan, sizeof chan);
         }
     }

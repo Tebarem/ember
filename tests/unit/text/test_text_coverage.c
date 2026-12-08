@@ -5,7 +5,7 @@
  * (a tiny skew in the transform turns the fit and the baseline snap off, as in test_text_crisp_lcd.c). The same outlines
  * go through the CPU box-filter reference (coverage_ref.h) with the same glyph-to-device map. The alpha channel of the
  * target is compared with the reference coverage:
- *   - mean and p99 of |alpha - ref| over the pixels where either is nonzero (the text paths apply the text contrast curve
+ *   - mean and p99 of |alpha - ref| over the pixels where either is nonzero (the text paths apply the text tone curve
  *     to the coverage, so their reference goes through the same curve, text_tone), and the maximum;
  *   - holes: pixels with reference coverage 1 where the GPU is not within 2/255 of 1, leaks: pixels with reference
  *     coverage 0 where the GPU is not within 2/255 of 0.
@@ -119,11 +119,11 @@ EMB_TEST(reference_rect_and_circle)
 
 /* ------------------------------------------------------------------ the comparison */
 
-/* The text path applies the text contrast curve to the coverage (white text, no stem darkening here), so the reference is
+/* The text path applies the text tone curve to the coverage (white text), so the reference is
  * passed through the same curve (coverage_tone.h) before the GPU alpha is compared with it. */
 static float text_tone(float c)
 {
-    return covtone(c, 1.0f, 0.0f);
+    return covtone(c, 1.0f);
 }
 
 static void tone_ref(float *ref, uint32_t n)
@@ -171,8 +171,8 @@ typedef struct scene {
     embi_text *t;
     embi_text_layout lay;
     embi_text_vruns vr;
-    /* 0: the text through embi_text_draw (a plain fill, as the skew turns the grid fit off). 1: the same device outlines
-     * through embi_frame_fill_text, the path of real text, which applies the text contrast curve. 2: as 1, with the size
+    /* 0: the text through embi_text_draw (the plain path, as the skew turns the grid fit off). 1: the same device outlines
+     * through embi_frame_fill_text, the path of real text. Both apply the text tone curve. 2: as 1, with the size
      * given in px per em (the small text path of embi_frame_fill_text). */
     int mode;
     float size;
@@ -188,7 +188,7 @@ static void draw_scene(embi_frame *f, void *user)
     if (s->mode != 0) {
         const float id[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
         embi_frame_fill_text(f, 0x7000u + (uint64_t)s->size, (const embi_qcurve *)s->q, s->nq, id,
-                             RGBA(255, 255, 255, 255), 0.0f, false,
+                             RGBA(255, 255, 255, 255), false,
                              s->mode == 2 ? s->size : 0.0f, 0, 0);
         return;
     }
@@ -238,9 +238,7 @@ static int measure(embi_text *t, const char *family, float size, int mode, stats
     bool ok = ref != nullptr && diff != nullptr && cb.n > 0;
     if (ok) {
         covref_raster((const float (*)[6])cb.q, cb.n, TW, TH, ref);
-        if (mode != 0) {
-            tone_ref(ref, (uint32_t)TW * TH);
-        }
+        tone_ref(ref, (uint32_t)TW * TH);
         uint32_t nd = 0;
         double sum = 0.0;
         for (uint32_t i = 0; i < (uint32_t)TW * TH; i++) {
@@ -311,8 +309,17 @@ EMB_TEST(coverage_against_reference)
                 EMB_CHECK(rc == M_OK);
                 SDL_Log("%s %s %.0fpx mean=%.4f p99=%.4f max=%.4f holes=%u leaks=%u (glyph px %u)", mode_name[mode],
                         fonts[i].label, (double)sizes[k], st.mean, st.p99, st.max, st.holes, st.leaks, st.glyph_px);
-                EMB_CHECK(st.holes + st.leaks <= st.glyph_px / 100u);
-                EMB_CHECK(st.mean <= 0.08);
+                if (mode != 0) {
+                    EMB_CHECK(st.holes + st.leaks <= st.glyph_px / 100u);
+                    EMB_CHECK(st.mean <= 0.08);
+                } else {
+                    /* Text through embi_text_draw: its unfitted path grows small outlines by the stem darkening (a sixteenth
+                     * of a px on each side at most), which the reference's bare outline does not have, so a few pixels at
+                     * the edges have ink where the reference has none. Measured: at most 1.9% of the glyph pixels, and a
+                     * mean of 0.040. */
+                    EMB_CHECK(st.holes + st.leaks <= st.glyph_px * 3u / 100u);
+                    EMB_CHECK(st.mean <= 0.06);
+                }
                 /* Small text the cache does not take is measured with two rays per axis: its error stays well under
                  * that of the same text with one (measured 27% to 35% of it). */
                 if (mode == 1) {
@@ -359,7 +366,7 @@ static void draw_cached(embi_frame *f, void *user)
     for (uint32_t i = 0; i < s->n; i++) {
         const cached_glyph *g = &s->gl[i];
         const float to_local[6] = {1.0f, 0.0f, 0.0f, 1.0f, g->x + s->f, CACHED_Y};
-        embi_frame_fill_text(f, g->key, (const embi_qcurve *)g->cb.q, g->cb.n, to_local, RGBA(255, 255, 255, 255), 0.0f,
+        embi_frame_fill_text(f, g->key, (const embi_qcurve *)g->cb.q, g->cb.n, to_local, RGBA(255, 255, 255, 255),
                              false, 0.0f, 0, 0);
     }
 }
@@ -557,7 +564,9 @@ EMB_TEST(coverage_cached_against_reference)
             EMB_CHECK(st.holes + st.leaks <= st.glyph_px / 100u);
             /* A cell is made with four rays per axis: measured at most 0.0074 mean and 0.052 p99 (8 px). */
             EMB_CHECK(st.mean <= 0.012);
-            EMB_CHECK(st.p99 <= 0.06);
+            /* The tone curve is steep near zero coverage and amplifies the error of the cell's coverage there: measured at
+             * most 0.082 p99 (SourceSans3 8 px). */
+            EMB_CHECK(st.p99 <= 0.09);
         }
     }
     embi_text_destroy(t);

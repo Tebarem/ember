@@ -60,6 +60,9 @@ lists the modules it depends on in `src/<module>/deps.txt`; CMake checks that th
    ubershader pipeline with instancing; text and paths are drawn from their outlines on the GPU rather than from a glyph
    bitmap, so they stay sharp under scale and transforms. The shaders are written in Slang (`shaders/`), compiled by `slangc`
    at build time to SPIR-V, DXIL or MSL, and embedded with `#embed`.
+   The coverage of text goes through a tone curve (`textTone` in `shaders/box.slang`) that gives what a linear-light blend of
+   the text over its assumed background would give, while the target is blended in gamma space, so dark text on a light page
+   and light text on a dark one keep the weight other engines draw them with.
 8. **Present.** A windowed view presents its swapchain; an offscreen view leaves the frame in its own texture
    (`emb_view_texture`) for the host to composite.
 

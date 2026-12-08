@@ -165,8 +165,8 @@ bool draw_frame(SDL_GPUDevice *dev, SDL_Window *win, emb_view *view)
 - Text hinting is chosen per view with `emb_view_desc.text_hinting` (or `emb_view_set_text_hinting`):
   `EMB_TEXT_HINTING_NATURAL` (the default) hints vertically under 36 px, snaps baselines and darkens stems;
   `EMB_TEXT_HINTING_SHARP` does the same and also fits x and rounds the pen x of every glyph to a whole device px, for HUD
-  text and pixel fonts; `EMB_TEXT_HINTING_NONE` does no fitting at all (no hinting, no snap, no darkening, as Chrome's
-  `text-rendering: geometricPrecision`), with the contrast curve kept. A page can draw one element's text as NONE with
+  text and pixel fonts; `EMB_TEXT_HINTING_NONE` does no fitting at all (no hinting, no snap, half the stem
+  darkening of small text, as for `text-rendering: geometricPrecision`), with the text tone curve kept. A page can draw one element's text as NONE with
   `text-rendering: geometricPrecision`. A descriptor without the field (the older size) is NATURAL. Canvas text and the
   text of form controls are drawn NATURAL whatever the mode.
 - Offscreen text uses grayscale antialiasing in `EMB_TEXT_AA_AUTO`, since you may composite the texture over anything.

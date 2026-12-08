@@ -72,18 +72,20 @@ EMB_VS_SSBO(gVsRuns, 5);
 // paint.slang. Every batch binds it, even one without outlines.
 EMB_FS_SSBO(fsSlugData, 19, 118, 6);
 
-// Fragment storage slot 7: one float, the subpixel offset in device px (-1/3, 0, 1/3) of the color
+// Fragment storage slot 7: two floats, the subpixel offset in device px (-1/3, 0, 1/3) and the index (0, 1, 2) of the color
 // channel the current LCD text draw writes (render.c draws LCD text prims three times, with write
 // masks R, G and B, binding a different buffer each time). Unused by every other prim.
 EMB_FS_SSBO(fsChan, 20, 119, 7);
 
 // Text prims (solid outline prims with the text bits in the kind word's index field, mirrored from
-// render.c): bit 0 text, bit 1 LCD, bits 2..9 total stem darkening in 1/512 device px, bit 10 small gray text.
+// render.c): bit 0 text, bit 1 LCD, bit 2 small gray text.
 static const uint TEXT_BIT = 1u;
 static const uint TEXT_LCD_BIT = 2u;
-static const uint TEXT_SMALL_BIT = 0x400u; // gray text of a small size: two rays per axis
-// Coverage boost per device px of stem darkening: 0.25 px of darkening raises partial coverage by 21%.
-static const float DARKEN_BOOST = 0.84;
+static const uint TEXT_SMALL_BIT = 4u; // gray text of a small size: two rays per axis
+// The text tone (textTone): the gamma of the linear-light blend it emulates and the contrast term. Mirrored in
+// tests/unit/text/coverage_tone.h.
+static const float TEXT_GAMMA = 2.5;
+static const float TEXT_CONTRAST = 1.0;
 
 
 // Sampled textures: EMBI_DRAW_TEXS = 12 slots, each a 2D array texture (one layer per shared atlas page; a
@@ -570,18 +572,29 @@ float lcdCoverage(float2 em, float2 foot, Prim p, float chanOff)
     return sum;
 }
 
-// Text contrast: coverage is blended in the gamma space the target holds, so it is reshaped by
-// cov^g. Dark text on light gets a strong curve (g = 0.58, like DirectWrite's enhanced contrast),
-// light text on dark a gentle one (g = 0.9), by the luminance of the text color.
-float textContrast(float cov, float4 col, float boost)
+// Text tone. The target holds gamma-encoded values and blends in that space, which makes dark text on light heavier and
+// light text on dark thinner than the same coverage blended in linear light. This returns the alpha that, blended in the
+// target's space, gives what a linear-light blend of the text over its assumed background (the opposite luminance) gives
+// for coverage a, with a contrast term that fades out for light text. src is the text color's value (its luminance, or
+// the channel's value for LCD text), gamma-encoded.
+float textTone(float a, float srcIn)
 {
-    const float lum = dot(col.rgb, float3(0.2126, 0.7152, 0.0722));
-    // Stem darkening: partial coverage grows by the boost (a fully covered or an empty pixel does not
-    // change, so nothing is added beyond the outline's own antialiasing fringe).
-    const float c = saturate(cov * (1.0 + boost));
-    // The curve fades in over the first half of the coverage range, so faint fringes (the second row
-    // of a thin bar, the far column of a stem) are not lifted into grey smears.
-    return lerp(c, pow(c, lerp(0.58, 0.9, saturate(lum))), saturate(2.0 * c));
+    // A luminance sum can land a hair outside [0, 1], and dst goes under a square root.
+    const float src = saturate(srcIn);
+    const float dst = 1.0 - src;
+    // The gamma is 2.5, so that to linear light is x * x * sqrt(x) and only the way back takes a pow.
+    const float linSrc = src * src * sqrt(src);
+    const float linDst = dst * dst * sqrt(dst);
+    const float a1 = a + (1.0 - a) * (TEXT_CONTRAST * linDst) * a;
+    const float d = src - dst;
+    // Mid-luminance text: the blend and the background coincide and the result tends to a1, so the tone has no jump.
+    const bool mid = abs(d) < 1.0 / 256.0;
+    // A pow of zero is not safe on every target, so it is not taken: linear zero is zero.
+    const float lin = linSrc * a1 + linDst * (1.0 - a1);
+    const float o = lin > 0.0 ? pow(max(lin, 1e-9), 1.0 / TEXT_GAMMA) : 0.0;
+    const float r = saturate(mid ? a1 : (o - dst) / (mid ? 1.0 : d));
+    // An empty pixel stays empty and a full one full, whatever the rounding above.
+    return a <= 0.0 ? 0.0 : (a >= 1.0 ? 1.0 : r);
 }
 
 float4 fsMain(VSOut i) : SV_Target
@@ -606,15 +619,16 @@ float4 fsMain(VSOut i) : SV_Target
     float cov;
     if (outline) {
         if (kind == KIND_FILL && (index & TEXT_BIT) != 0u) {
-            const float boost = float((index >> 2) & 255u) * (DARKEN_BOOST / 512.0);
             const float4 tc = embiUnpackRGBA8(p.color);
             if ((index & TEXT_LCD_BIT) != 0u) {
+                // The channel this pass writes: its subpixel offset, and its index, whose color value is the text's.
                 const float chanOff = asfloat(fsChan().Load(0u));
-                cov = textContrast(lcdCoverage(i.em, i.foot, p, chanOff), tc, boost);
+                const uint chan = uint(asfloat(fsChan().Load(4u)));
+                cov = textTone(lcdCoverage(i.em, i.foot, p, chanOff), tc[chan]);
             } else if ((index & TEXT_SMALL_BIT) != 0u) {
-                cov = textContrast(outlineCoverageRays(i.em, i.foot, p, 2u), tc, boost);
+                cov = textTone(outlineCoverageRays(i.em, i.foot, p, 2u), dot(tc.rgb, float3(0.2126, 0.7152, 0.0722)));
             } else {
-                cov = textContrast(outlineCoverageEx(i.em, i.foot, p, 1.0), tc, boost);
+                cov = textTone(outlineCoverageEx(i.em, i.foot, p, 1.0), dot(tc.rgb, float3(0.2126, 0.7152, 0.0722)));
             }
         } else {
             cov = outlineCoverage(i.em, i.foot, p);
@@ -623,8 +637,7 @@ float4 fsMain(VSOut i) : SV_Target
         // The plane's quad is its whole layer region, transparent at the edge: no edge coverage.
         cov = 1.0;
     } else if (kind == KIND_GLYPH) {
-        const float boost = float((index >> 2) & 255u) * (DARKEN_BOOST / 512.0);
-        cov = textContrast(glyphCoverage(p, fpos), embiUnpackRGBA8(p.color), boost);
+        cov = textTone(glyphCoverage(p, fpos), dot(embiUnpackRGBA8(p.color).rgb, float3(0.2126, 0.7152, 0.0722)));
     } else {
         cov = devCoverage(sdRRectG(pix, p.rect, p.radii), px);
     }

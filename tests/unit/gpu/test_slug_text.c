@@ -2,12 +2,13 @@
 
 #include "render_check.h"
 
+#include "../text/coverage_tone.h"
+
 #include <SDL3/SDL_stdinc.h>
 
-/* The text path of the renderer (W4h): embi_frame_fill_text. A one px stem, wound counter-clockwise
- * and clockwise, at 10.5 .. 11.5: the two columns it touches are half covered. Stem darkening of
- * 0.25 px raises partial coverage by 21% (a boost, not a geometric growth: pixels the outline does
- * not touch stay empty), whichever way the outline is wound. */
+/* The text path of the renderer: embi_frame_fill_text. A one px stem, wound counter-clockwise
+ * and clockwise, at 10.5 .. 11.5: the two columns it touches are half covered, and the tone curve (coverage_tone.h) reshapes
+ * that coverage, whichever way the outline is wound. */
 
 #define W 48
 #define H 32
@@ -24,7 +25,7 @@ static void rect_curves(embi_qcurve out[4], float x0, float y0, float x1, float 
 }
 
 typedef struct stem_case {
-    float darken;
+    uint32_t color;
     bool ccw;
     bool lcd_requested;
 } stem_case;
@@ -35,8 +36,7 @@ static void scene_stem(embi_frame *f, void *user)
     embi_qcurve q[4];
     rect_curves(q, 10.5f, 8.0f, 11.5f, 24.0f, c->ccw);
     const float id[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-    embi_frame_fill_text(f, c->ccw ? 0x1001u : 0x1002u, q, 4, id, RGBA(0, 0, 0, 255), c->darken,
-                         c->lcd_requested, 0.0f, 0, 0);
+    embi_frame_fill_text(f, c->ccw ? 0x1001u : 0x1002u, q, 4, id, c->color, c->lcd_requested, 0.0f, 0, 0);
 }
 
 static int alpha_at(const uint8_t *px, int x, int y)
@@ -44,31 +44,28 @@ static int alpha_at(const uint8_t *px, int x, int y)
     return px[((size_t)y * W + (size_t)x) * 4u + 3u];
 }
 
-EMB_TEST(text_stem_darkening_boosts_both_windings)
+EMB_TEST(text_tone_reshapes_half_coverage_for_both_windings_and_colors)
 {
-    for (int w = 0; w < 2; w++) {
-        stem_case plain = {0.0f, w == 0, false};
-        stem_case dark = {0.25f, w == 0, false};
-        uint8_t *a = emb_test_render(W, H, scene_stem, &plain);
-        EMB_RENDER_OR_SKIP(a);
-        uint8_t *b = emb_test_render(W, H, scene_stem, &dark);
-        EMB_REQUIRE(b != nullptr);
-        const int a10 = alpha_at(a, 10, 16), a11 = alpha_at(a, 11, 16);
-        const int b10 = alpha_at(b, 10, 16), b11 = alpha_at(b, 11, 16);
-        /* Both columns are half covered, then the contrast curve lifts them a little. */
-        EMB_CHECK(a10 > 110 && a10 < 200);
-        EMB_CHECK(a11 > 110 && a11 < 200);
-        /* Darkening raises the half coverage of each column. */
-        EMB_CHECK(b10 > a10 + 15);
-        EMB_CHECK(b11 > a11 + 15);
-        /* The neighbors outside stay empty. */
-        EMB_CHECK_EQ_INT(alpha_at(b, 9, 16), 0);
-        EMB_CHECK_EQ_INT(alpha_at(b, 12, 16), 0);
-        /* So do the rows beyond the ends of the stem. */
-        EMB_CHECK_EQ_INT(alpha_at(b, 10, 7), 0);
-        EMB_CHECK_EQ_INT(alpha_at(b, 10, 24), 0);
-        SDL_free(a);
-        SDL_free(b);
+    static const uint32_t colors[3] = {RGBA(0, 0, 0, 255), RGBA(255, 255, 255, 255), RGBA(29, 29, 29, 255)};
+    for (int k = 0; k < 3; k++) {
+        for (int w = 0; w < 2; w++) {
+            stem_case c = {colors[k], w == 0, false};
+            uint8_t *a = emb_test_render(W, H, scene_stem, &c);
+            EMB_RENDER_OR_SKIP(a);
+            /* The tone of the color, as covtone says: lighter text lifts half coverage, darker text lowers it. */
+            const int want = (int)(255.0f * covtone(0.5f, covtone_lum(colors[k])) + 0.5f);
+            SDL_Log("tone: color %d, half coverage gives alpha %d, want %d", k, alpha_at(a, 10, 16), want);
+            EMB_CHECK(want > 90 && want < 220);
+            EMB_CHECK(SDL_abs(alpha_at(a, 10, 16) - want) <= 3);
+            EMB_CHECK(SDL_abs(alpha_at(a, 11, 16) - want) <= 3);
+            /* The neighbors outside stay empty. */
+            EMB_CHECK_EQ_INT(alpha_at(a, 9, 16), 0);
+            EMB_CHECK_EQ_INT(alpha_at(a, 12, 16), 0);
+            /* So do the rows beyond the ends of the stem. */
+            EMB_CHECK_EQ_INT(alpha_at(a, 10, 7), 0);
+            EMB_CHECK_EQ_INT(alpha_at(a, 10, 24), 0);
+            SDL_free(a);
+        }
     }
 }
 
@@ -76,8 +73,8 @@ EMB_TEST(text_stem_darkening_boosts_both_windings)
  * frame) a request for LCD draws the gray result. */
 EMB_TEST(text_lcd_request_without_backdrop_is_gray)
 {
-    stem_case gray = {0.0f, true, false};
-    stem_case lcd = {0.0f, true, true};
+    stem_case gray = {RGBA(0, 0, 0, 255), true, false};
+    stem_case lcd = {RGBA(0, 0, 0, 255), true, true};
     uint8_t *a = emb_test_render(W, H, scene_stem, &gray);
     EMB_RENDER_OR_SKIP(a);
     uint8_t *b = emb_test_render(W, H, scene_stem, &lcd);
@@ -88,6 +85,47 @@ EMB_TEST(text_lcd_request_without_backdrop_is_gray)
     }
     SDL_free(a);
     SDL_free(b);
+}
+
+/* LCD text takes the tone curve per color channel, with that channel's own value. A wide bar whose top edge runs through
+ * the middle of a pixel row covers half of every channel in that row, whatever the filter along x; over a mid gray
+ * backdrop each channel then lands where covtone says for its value, on RGB and BGR panels alike. */
+static void scene_lcd_bar(embi_frame *f, void *user)
+{
+    const embi_text_aa *aa = user;
+    const float square[4] = {0, 0, 0, 0};
+    const float page[4] = {0, 0, (float)W, (float)H};
+    embi_frame_fill(f, page, square, RGBA(128, 128, 128, 255), 0, 0);
+    embi_frame_set_text_aa(f, *aa, false);
+    embi_frame_set_opaque_backdrop(f, true);
+    embi_qcurve q[4];
+    rect_curves(q, 10.0f, 8.5f, 34.0f, 24.0f, true);
+    const float id[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    embi_frame_fill_text(f, 0x1003u, q, 4, id, RGBA(255, 128, 0, 255), true, 0.0f, 0, 0);
+}
+
+EMB_TEST(text_lcd_tone_is_per_channel)
+{
+    static const embi_text_aa orders[2] = {EMBI_TEXT_AA_LCD_RGB, EMBI_TEXT_AA_LCD_BGR};
+    static const int text[3] = {255, 128, 0};
+    for (int k = 0; k < 2; k++) {
+        embi_text_aa aa = orders[k];
+        uint8_t *a = emb_test_render(W, H, scene_lcd_bar, &aa);
+        EMB_RENDER_OR_SKIP(a);
+        const uint8_t *half = a + ((size_t)8 * W + 22u) * 4u, *full = a + ((size_t)16 * W + 22u) * 4u;
+        int want[3];
+        for (int c = 0; c < 3; c++) {
+            const float t = covtone(0.5f, (float)text[c] / 255.0f);
+            want[c] = (int)(128.0f + ((float)text[c] - 128.0f) * t + 0.5f);
+            EMB_CHECK(SDL_abs((int)half[c] - want[c]) <= 3);
+            EMB_CHECK(SDL_abs((int)full[c] - text[c]) <= 1);
+        }
+        SDL_Log("lcd tone, order %d: half covered row gives %d %d %d, want %d %d %d", k, half[0], half[1], half[2], want[0],
+                want[1], want[2]);
+        /* Red is lifted and blue lowered by different amounts: a channel toned with another's value would miss by tens. */
+        EMB_CHECK(want[0] - 128 > 128 - want[2] + 20);
+        SDL_free(a);
+    }
 }
 
 /* embi_frame_text_target: the device matrix, and fit and lcd flags per transform. */

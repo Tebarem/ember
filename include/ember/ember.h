@@ -220,8 +220,8 @@ typedef enum emb_text_aa {
 
 /* Text hinting, per view (emb_view_desc.text_hinting) and per element (text-rendering: geometricPrecision draws NONE).
  * NATURAL (default): vertical hinting under 36 px, baseline snap and stem darkening. SHARP: NATURAL plus x fitting of the
- * hinter and the pen x of every glyph on a whole device px. NONE: no fitting at all (no hinting, no baseline snap, no
- * darkening); the contrast curve stays. */
+ * hinter and the pen x of every glyph on a whole device px. NONE: no fitting at all (no hinting, no baseline snap, half
+ * the stem darkening); the text tone curve stays. */
 typedef enum emb_text_hinting {
     EMB_TEXT_HINTING_NATURAL = 0,
     EMB_TEXT_HINTING_SHARP,

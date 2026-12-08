@@ -186,6 +186,12 @@ static void pair_close(pair *p)
     host_close(&p->b);
 }
 
+/* The same picture: the two views reach a pixel center through different float sums, and where a ray meets a curved edge
+ * of a glyph near a tangent the coverage moves by a level for that. So a byte may differ by up to SAME_LEVELS in at most
+ * SAME_BYTES bytes of a view; a group composited at a place between pixels differs by tens of levels in hundreds. */
+#define SAME_LEVELS 2
+#define SAME_BYTES 96u
+
 /* Runs js in both views, renders both, and requires the same pixels. Returns whether the frame changed the cached view. */
 static bool pair_step(pair *p, const char *js)
 {
@@ -204,19 +210,22 @@ static bool pair_step(pair *p, const char *js)
         return false;
     }
     const size_t n = (size_t)((float)VW * p->a.v->scale + 0.5f) * (size_t)((float)VH * p->a.v->scale + 0.5f) * 4u;
-    size_t bad = 0, first = 0;
+    size_t bad = 0, near = 0, first = 0;
     for (size_t i = 0; i < n; i++) {
-        if (pa[i] != pb[i]) {
+        const int d = SDL_abs((int)pa[i] - (int)pb[i]);
+        near += d != 0 ? 1u : 0u;
+        if (d > SAME_LEVELS) {
             if (bad++ == 0) {
                 first = i;
             }
         }
     }
-    if (bad != 0) {
-        SDL_Log("pair_step: %u bytes differ, first at x %u, y %u", (unsigned)bad, (unsigned)((first / 4) % VW),
-                (unsigned)((first / 4) / VW));
+    if (bad != 0 || near > SAME_BYTES) {
+        SDL_Log("pair_step: %u bytes differ, %u of them by more than %d, the first of those at x %u, y %u", (unsigned)near,
+                (unsigned)bad, SAME_LEVELS, (unsigned)((first / 4) % VW), (unsigned)((first / 4) / VW));
     }
     EMB_CHECK_EQ_INT((int)bad, 0);
+    EMB_CHECK(near <= SAME_BYTES);
     SDL_free(pa);
     SDL_free(pb);
     return ca;
@@ -541,24 +550,27 @@ static void move_both(pair *p, const char *id1, const char *x1, const char *id2,
     (void)render_now(&p->b);
 }
 
-/* The number of bytes that differ between the two views' pixels in the columns x0..x1 (all rows). */
+/* The number of bytes that differ by more than SAME_LEVELS between the two views' pixels in the columns x0..x1 (all rows),
+ * or the number that differ at all when those are more than SAME_BYTES. */
 static size_t columns_differ(pair *p, uint32_t x0, uint32_t x1)
 {
     uint8_t *pa = readback(&p->a), *pb = readback(&p->b);
     EMB_CHECK(pa != nullptr && pb != nullptr);
-    size_t bad = 0;
+    size_t bad = 0, near = 0;
     if (pa != nullptr && pb != nullptr) {
         for (uint32_t y = 0; y < VH; y++) {
             for (uint32_t x = x0; x < x1; x++) {
                 for (uint32_t c = 0; c < 4; c++) {
-                    bad += pa[((size_t)y * VW + x) * 4u + c] != pb[((size_t)y * VW + x) * 4u + c] ? 1u : 0u;
+                    const int d = SDL_abs((int)pa[((size_t)y * VW + x) * 4u + c] - (int)pb[((size_t)y * VW + x) * 4u + c]);
+                    near += d != 0 ? 1u : 0u;
+                    bad += d > SAME_LEVELS ? 1u : 0u;
                 }
             }
         }
     }
     SDL_free(pa);
     SDL_free(pb);
-    return bad;
+    return near > SAME_BYTES ? near : bad;
 }
 
 EMB_TEST(a_group_that_stopped_is_drawn_exactly_while_another_keeps_moving)
