@@ -39,7 +39,8 @@ static inline uint32_t sysfx_find(const embi_fontdb *db, const char *name)
     return n >= 1 ? ids[0] : UINT32_MAX;
 }
 
-/* The number of faces whose family is name (typographic, then legacy, then localized). */
+/* The number of faces whose family is name: the faces of the typographic family (a face without a typographic name counts
+ * by its legacy name); else the legacy name; else a localized name. */
 static inline uint32_t sysfx_family_count(const embi_fontdb *db, const char *name)
 {
     uint32_t ids[32];

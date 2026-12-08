@@ -1359,7 +1359,10 @@ bool embi_doc_update(embi_doc *d, embi_doc_times *t)
         if (d->font_fallback) {
             d->layout_dirty = true;
             if (d->dom != nullptr) {
-                embi_layout_invalidate_all(d->eng, d->dom); /* no style changed: the incremental layout would keep the fragments */
+                /* No style changed, so the incremental layout would keep the fragments; the shaped runs are cached by
+                 * style, not by face, so they too would keep the fallback face. Flushing them shapes the text again
+                 * with the system faces. */
+                embi_layout_flush_text(d->eng, d->dom);
             }
             d->font_fallback = false;
         }

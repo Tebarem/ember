@@ -2135,26 +2135,34 @@ bool embi_sys_block(const embi_sysindex *x, uint32_t i, uint32_t cp)
     return (x->ents[i].cover[b >> 3] >> (b & 7u)) & 1u;
 }
 
+/* The entries one pass of the family lookup finds. Pass 0: faces whose typographic family is name, and faces with no
+ * typographic family whose legacy family is name. Pass 1: any face whose legacy family is name. Pass 2: a localized
+ * family name. */
+static uint32_t family_pass(const embi_sysindex *x, uint64_t h, embi_str name, uint32_t pass, uint32_t *out,
+                            uint32_t cap)
+{
+    uint32_t cnt = 0;
+    for (uint32_t i = lower_bound(x->rows, x->nrows, h); i < x->nrows && x->rows[i].hash == h; i++) {
+        const sysrow *r = &x->rows[i];
+        const sysent *e = &x->ents[r->ent];
+        bool want = pass == 0 ? (r->tier == 0 || (r->tier == 1 && e->typo == nullptr)) : r->tier == pass;
+        const char *s = want ? family_row_name(e, r->tier, r->idx) : nullptr;
+        if (s != nullptr && ascii_ieq(s, SDL_strlen(s), name.ptr, name.len)) {
+            cnt = add_unique(out, cnt, cap, r->ent);
+        }
+    }
+    return cnt;
+}
+
 uint32_t embi_sys_family(const embi_sysindex *x, embi_str name, uint32_t *out, uint32_t cap)
 {
     if (!x_ready(x) || out == nullptr || name.len == 0 || x->nrows == 0) {
         return 0;
     }
     uint64_t h = fold_hash(name.ptr, name.len);
-    uint32_t best = 0xFFFFFFFFu, cnt = 0;
-    for (uint32_t i = lower_bound(x->rows, x->nrows, h); i < x->nrows && x->rows[i].hash == h; i++) {
-        const sysrow *r = &x->rows[i];
-        const char *s = family_row_name(&x->ents[r->ent], r->tier, r->idx);
-        if (s == nullptr || !ascii_ieq(s, SDL_strlen(s), name.ptr, name.len)) {
-            continue;
-        }
-        if (r->tier < best) {
-            best = r->tier;
-            cnt = 0;
-        }
-        if (r->tier == best) {
-            cnt = add_unique(out, cnt, cap, r->ent);
-        }
+    uint32_t cnt = 0;
+    for (uint32_t pass = 0; pass < 3 && cnt == 0; pass++) {
+        cnt = family_pass(x, h, name, pass, out, cap);
     }
     return cnt;
 }

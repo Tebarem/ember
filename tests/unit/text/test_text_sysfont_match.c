@@ -1,5 +1,7 @@
 #include "sysfont_fixture.h"
 
+#include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_iostream.h>
 #include <SDL3/SDL_platform.h>
 #include <SDL3/SDL_timer.h>
 
@@ -86,6 +88,180 @@ EMB_TEST(family_resolves_by_typographic_legacy_and_localized_name)
     embi_text_layout_free(&lay);
     embi_text_destroy(t);
     EMB_CHECK_EQ_INT(embi_mem_live(), base);
+}
+
+/* ------------------------------------------------------------------ families of mixed naming */
+
+typedef struct name_rec {
+    uint16_t id;
+    const char *text;
+} name_rec;
+
+static void put16(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    put16(p, v >> 16);
+    put16(p + 2, v & 0xFFFFu);
+}
+
+/* Writes a copy of the font src to dst with the weight class of its OS/2 table set to weight and its name table replaced
+ * by the given English names (Windows, Unicode BMP, UTF-16BE). The new table is appended to the file. */
+static bool write_named_font(const char *src, const char *dst, uint16_t weight, const name_rec *recs, uint32_t nrec)
+{
+    size_t n = 0;
+    uint8_t *f = SDL_LoadFile(src, &n);
+    if (f == nullptr || n < 12) {
+        SDL_free(f);
+        return false;
+    }
+    uint32_t ntab = ((uint32_t)f[4] << 8) | f[5];
+    uint32_t name_dir = 0;
+    for (uint32_t i = 0; i < ntab; i++) {
+        uint8_t *d = f + 12 + 16u * i;
+        uint32_t off = ((uint32_t)d[8] << 24) | ((uint32_t)d[9] << 16) | ((uint32_t)d[10] << 8) | d[11];
+        if (SDL_memcmp(d, "OS/2", 4) == 0 && off + 6 <= n) {
+            put16(f + off + 4, weight);
+        } else if (SDL_memcmp(d, "name", 4) == 0) {
+            name_dir = 12 + 16u * i;
+        }
+    }
+    uint32_t slen = 0;
+    for (uint32_t i = 0; i < nrec; i++) {
+        slen += 2u * (uint32_t)SDL_strlen(recs[i].text);
+    }
+    uint32_t tlen = 6 + 12u * nrec + slen;
+    size_t at = (n + 3u) & ~(size_t)3u;
+    uint8_t *out = SDL_calloc(1, at + tlen);
+    if (out == nullptr || name_dir == 0) {
+        SDL_free(f);
+        SDL_free(out);
+        return false;
+    }
+    SDL_memcpy(out, f, n);
+    uint8_t *t = out + at;
+    put16(t + 2, nrec);
+    put16(t + 4, 6 + 12u * nrec);
+    uint32_t so = 0;
+    for (uint32_t i = 0; i < nrec; i++) {
+        uint8_t *r = t + 6 + 12u * i;
+        uint32_t len = (uint32_t)SDL_strlen(recs[i].text);
+        put16(r, 3);
+        put16(r + 2, 1);
+        put16(r + 4, 0x0409);
+        put16(r + 6, recs[i].id);
+        put16(r + 8, 2 * len);
+        put16(r + 10, so);
+        for (uint32_t k = 0; k < len; k++) {
+            put16(t + 6 + 12u * nrec + so + 2u * k, (uint8_t)recs[i].text[k]);
+        }
+        so += 2 * len;
+    }
+    put32(out + name_dir + 8, (uint32_t)at);
+    put32(out + name_dir + 12, tlen);
+    bool ok = SDL_SaveFile(dst, out, at + tlen);
+    SDL_free(f);
+    SDL_free(out);
+    return ok;
+}
+
+/* A directory with the faces of "Ember Wedge", named the way Windows names a family that grew past four faces: the 400
+ * and 700 faces carry only the legacy family "Ember Wedge"; the 300 and 900 faces carry the typographic family
+ * "Ember Wedge" and a legacy family of their own. */
+static const char *const wedge_files[] = {"regular.ttf", "bold.ttf", "light.ttf", "black.ttf"};
+
+/* Removes the scratch fonts and then the directory. */
+static void wedge_cleanup(const char *dir)
+{
+    for (uint32_t i = 0; i < sizeof wedge_files / sizeof wedge_files[0]; i++) {
+        char path[640];
+        SDL_snprintf(path, sizeof path, "%s/%s", dir, wedge_files[i]);
+        SDL_RemovePath(path);
+    }
+    SDL_RemovePath(dir);
+}
+
+static bool make_wedge_dir(char *dir, size_t cap)
+{
+    char *pref = SDL_GetPrefPath("ember", "w4i-test");
+    if (pref == nullptr) {
+        return false;
+    }
+    SDL_snprintf(dir, cap, "%swedge", pref);
+    SDL_free(pref);
+    wedge_cleanup(dir);
+    if (!SDL_CreateDirectory(dir)) {
+        return false;
+    }
+    static const struct {
+        uint16_t weight;
+        name_rec recs[4];
+        uint32_t n;
+    } faces[] = {
+        {400, {{1, "Ember Wedge"}, {4, "Ember Wedge Regular"}, {6, "EmberWedge-Regular"}}, 3},
+        {700, {{1, "Ember Wedge"}, {4, "Ember Wedge Bold"}, {6, "EmberWedge-Bold"}}, 3},
+        {300,
+         {{1, "Ember Wedge Light"}, {4, "Ember Wedge Light"}, {6, "EmberWedge-Light"}, {16, "Ember Wedge"}}, 4},
+        {900,
+         {{1, "Ember Wedge Black"}, {4, "Ember Wedge Black"}, {6, "EmberWedge-Black"}, {16, "Ember Wedge"}}, 4},
+    };
+    for (uint32_t i = 0; i < sizeof faces / sizeof faces[0]; i++) {
+        char path[640];
+        SDL_snprintf(path, sizeof path, "%s/%s", dir, wedge_files[i]);
+        if (!write_named_font(SYSFX_DIR "/sans/EmberSans-Regular.ttf", path, faces[i].weight, faces[i].recs,
+                              faces[i].n)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The weight of the face a family name and weight resolve to, or -1. */
+static int wedge_weight(embi_text *t, const char *family, float weight)
+{
+    const char *fams[] = {family};
+    embi_text_layout lay;
+    if (!shape_with(t, fams, 1, "AB", "", weight, EMBI_STYLE_NORMAL, &lay)) {
+        return -1;
+    }
+    int w = lay.runs.len > 0 && lay.runs.data[0].face->sys_ent1 != 0 ? (int)lay.runs.data[0].face->weight_min : -1;
+    embi_text_layout_free(&lay);
+    return w;
+}
+
+EMB_TEST(family_holds_the_typographic_faces_and_the_legacy_only_ones)
+{
+    char dir[512] = "";
+    if (!make_wedge_dir(dir, sizeof dir)) {
+        if (dir[0] != '\0') {
+            wedge_cleanup(dir);
+        }
+        EMB_SKIP("no writable preference path");
+    }
+    const char *dirs[] = {dir};
+    embi_text *t = text_with_index(dirs, 1);
+    EMB_REQUIRE(t != nullptr);
+    /* The family has four faces, not only the two that carry it as the typographic name. */
+    EMB_CHECK_EQ_INT(sysfx_family_count(embi_text_fonts(t), "Ember Wedge"), 4);
+    EMB_CHECK_EQ_INT(wedge_weight(t, "Ember Wedge", 400), 400);
+    EMB_CHECK_EQ_INT(wedge_weight(t, "Ember Wedge", 700), 700);
+    EMB_CHECK_EQ_INT(wedge_weight(t, "Ember Wedge", 300), 300);
+    EMB_CHECK_EQ_INT(wedge_weight(t, "Ember Wedge", 900), 900);
+    /* CSS Fonts 4 section 5.2: 500, then lighter, then heavier */
+    EMB_CHECK_EQ_INT(wedge_weight(t, "Ember Wedge", 500), 400);
+    EMB_CHECK_EQ_INT(wedge_weight(t, "Ember Wedge", 600), 700);
+    EMB_CHECK_EQ_INT(wedge_weight(t, "Ember Wedge", 800), 900);
+    EMB_CHECK_EQ_INT(wedge_weight(t, "Ember Wedge", 200), 300);
+    /* A legacy family name that no face has as its typographic name still finds exactly its face. */
+    EMB_CHECK_EQ_INT(sysfx_family_count(embi_text_fonts(t), "Ember Wedge Black"), 1);
+    EMB_CHECK_EQ_INT(wedge_weight(t, "Ember Wedge Black", 400), 900);
+    EMB_CHECK_EQ_INT(wedge_weight(t, "ember wedge light", 700), 300);
+    embi_text_destroy(t);
+    wedge_cleanup(dir);
 }
 
 EMB_TEST(registered_face_wins_over_a_system_face)

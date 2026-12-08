@@ -183,8 +183,9 @@ uint32_t embi_sys_count(const embi_sysindex *x);
 bool embi_sys_meta(const embi_sysindex *x, uint32_t i, embi_fmeta *m, bool *color);
 /* True when the 256-code-point block of cp has its bit set: a superset of the faces that cover cp. */
 bool embi_sys_block(const embi_sysindex *x, uint32_t i, uint32_t cp);
-/* Entries whose typographic family, then legacy family, then localized family equals name (the first tier with a
- * match wins). Writes up to cap entries, returns the count. */
+/* Entries whose family is name, the first of three groups that has a match: faces whose typographic family is name
+ * together with faces that have no typographic family and whose legacy family is name; then any face whose legacy
+ * family is name; then localized family names. Writes up to cap entries, returns the count. */
 uint32_t embi_sys_family(const embi_sysindex *x, embi_str name, uint32_t *out, uint32_t cap);
 /* Entries whose full name or PostScript name equals name (ASCII case-insensitive). */
 uint32_t embi_sys_local(const embi_sysindex *x, embi_str name, uint32_t *out, uint32_t cap);

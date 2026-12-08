@@ -22,6 +22,41 @@ static void remove_cache(const char *name)
     }
 }
 
+/* The weight of the system face a family name and weight resolve to on this machine, or -1 when the family has no face. */
+static int real_weight(embi_fontdb *db, const char *family, float weight)
+{
+    embi_str fam = tx_s(family);
+    embi_style_match m = {&fam, 1, weight, EMBI_STYLE_NORMAL, 100.0f};
+    embi_face *f = embi_fontdb_resolve_family(db, fam, &m);
+    return f != nullptr && f->sys_ent1 != 0 ? (int)f->weight_min : -1;
+}
+
+EMB_TEST(regular_weight_of_the_windows_families)
+{
+    if (SDL_strcmp(SDL_GetPlatform(), "Windows") != 0) {
+        EMB_SKIP("the families are Windows fonts");
+    }
+    embi_fontdb *db = embi_fontdb_create();
+    embi_sys_opts o;
+    SDL_memset(&o, 0, sizeof o);
+    o.sync = true;
+    EMB_REQUIRE(embi_sys_start(db, &o));
+    bool any = false;
+    static const char *const names[] = {"Arial", "Segoe UI"};
+    for (uint32_t i = 0; i < 2; i++) {
+        if (sysfx_family_count(db, names[i]) == 0) {
+            continue; /* not installed */
+        }
+        any = true;
+        EMB_CHECK_EQ_INT(real_weight(db, names[i], 400), 400);
+        EMB_CHECK_EQ_INT(real_weight(db, names[i], 700), 700);
+    }
+    embi_fontdb_destroy(db);
+    if (!any) {
+        EMB_SKIP("neither Arial nor Segoe UI is installed");
+    }
+}
+
 EMB_TEST(index_the_platform_font_directories)
 {
     static const char *const name = "w4i-test-real.bin";

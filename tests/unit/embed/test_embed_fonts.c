@@ -11,6 +11,8 @@
 #include "embed/netload.h"
 #include "embed/script_int.h"
 #include "gpu/gpu.h"
+#include "layout/fragment.h"
+#include "layout/layout.h"
 
 #include <string.h>
 
@@ -265,6 +267,51 @@ EMB_TEST(layout_that_used_a_fallback_restyles_when_the_index_arrives)
     EMB_CHECK_EQ_INT(s.system_faces_loaded, 1);
     EMB_CHECK(s.system_font_bytes > 1000);
     EMB_CHECK(!relayout(&e)); /* and only once */
+    teardown(&e);
+}
+
+/* The width of the first text fragment under f, or -1. */
+static float first_text_width(const embi_frag *f)
+{
+    if (f->kind == EMBI_FK_TEXT) {
+        return f->w;
+    }
+    for (const embi_frag *c = embi_frag_first(f); c != nullptr; c = c->next) {
+        float w = first_text_width(c);
+        if (w >= 0.0f) {
+            return w;
+        }
+    }
+    return -1.0f;
+}
+
+/* The width of the first text of the view's document. */
+static float text_width(env *e)
+{
+    const embi_frag *root = embi_layout_root(embi_doc_layout_engine(e->v->doc), embi_doc_dom(e->v->doc));
+    return root != nullptr ? first_text_width(root) : -1.0f;
+}
+
+EMB_TEST(text_shaped_before_the_index_is_shaped_again_with_the_system_face)
+{
+    env e;
+    if (!setup(&e, 0, 800)) {
+        return;
+    }
+    /* Every glyph of the fixture face is 600 units wide at 1000 per em: four of them at 20 px are 48 px. The bundled
+     * face is narrower for an "i". */
+    load(&e, "<p style=\"font-family:'Ember Sans';font-size:20px;margin:0\">iiii</p>");
+    (void)relayout(&e);
+    if (stats_of(e.rt).system_index_ready != 0) {
+        teardown(&e);
+        EMB_SKIP("machine too slow for the timing");
+    }
+    float before = text_width(&e);
+    EMB_CHECK(before > 0.0f && before < 40.0f);
+    EMB_REQUIRE(wait_ready(e.rt));
+    EMB_CHECK(relayout(&e));
+    float after = text_width(&e);
+    EMB_CHECK(after > 47.5f && after < 48.5f); /* the shaped runs were made again: not the old width */
     teardown(&e);
 }
 
