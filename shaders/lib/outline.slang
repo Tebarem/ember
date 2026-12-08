@@ -144,10 +144,14 @@ float slugCover(float s, bool evenOdd)
 // Slug coverage of the outline whose blob is at byte offset blob of sb, at em point em, with foot the device px per em
 // unit along em x and y. bands is the band word (bits 0..4 horizontal band count, 5..9 vertical, bit 10 even-odd) and
 // box the blob's em box (x0, y0, x1, y1). Returns the coverage in [0, 1]. widthScale narrows the horizontal footprint of
-// the pixel to 1 / widthScale px (the three LCD subpixels use 3). The box ubershader (box.slang) and the glyph coverage
-// cache (glyph.slang) both call it, so a cached glyph holds the coverage the ubershader would compute.
-float outlineCoverageBlob(ByteAddressBuffer sb, uint blob, uint bands, float4 box, float2 em, float2 foot,
-                          float widthScale)
+// the pixel to 1 / widthScale px (the three LCD subpixels use 3). rays is the number of rays per axis: each horizontal ray
+// is exact along itself but a point sample across, so rays horizontal rays at y offsets ((i + 0.5) / rays - 0.5) px (and
+// as many vertical rays at the same x offsets) sample the pixel's extent across as well. Each ray picks its own band. The
+// coverages and the weights are averaged per axis and the two axes mixed by weight; one ray is the pixel center alone.
+// The box ubershader (box.slang) and the glyph coverage cache (glyph.slang) both call it, so a cached glyph holds the
+// coverage the ubershader would compute.
+float outlineCoverageBlobN(ByteAddressBuffer sb, uint blob, uint bands, float4 box, float2 em, float2 foot,
+                           float widthScale, uint rays)
 {
     const uint nh = bands & 31u;
     const uint nv = (bands >> 5) & 31u;
@@ -156,13 +160,34 @@ float outlineCoverageBlob(ByteAddressBuffer sb, uint blob, uint bands, float4 bo
 
     const float2 bmin = box.xy;
     const float2 ext = max(box.zw - box.xy, float2(1e-9, 1e-9));
-    const uint jh = (uint)clamp(floor((em.y - bmin.y) / ext.y * float(nh)), 0.0, float(nh - 1u));
-    const uint jv = (uint)clamp(floor((em.x - bmin.x) / ext.x * float(nv)), 0.0, float(nv - 1u));
+    const float invRays = 1.0 / float(rays);
+    float ch = 0.0;
+    float cv = 0.0;
+    float hw = 0.0;
+    float vw = 0.0;
+    for (uint i = 0u; i < rays; i++) {
+        const float off = (float(i) + 0.5) * invRays - 0.5;
+        const float2 eh = float2(em.x, em.y + off / foot.y);
+        const float2 ev = float2(em.x + off / foot.x, em.y);
+        const uint jh = (uint)clamp(floor((eh.y - bmin.y) / ext.y * float(nh)), 0.0, float(nh - 1u));
+        const uint jv = (uint)clamp(floor((ev.x - bmin.x) / ext.x * float(nv)), 0.0, float(nv - 1u));
+        const SlugRay h = slugCastRay(sb, blob, 16u + 8u * jh, curveBase, eh, foot.x * widthScale, true);
+        const SlugRay v = slugCastRay(sb, blob, 16u + 8u * (nh + jv), curveBase, ev, foot.y, false);
+        ch += slugCover(h.sum, evenOdd);
+        cv += slugCover(v.sum, evenOdd);
+        hw += h.weight;
+        vw += v.weight;
+    }
+    ch *= invRays;
+    cv *= invRays;
+    hw *= invRays;
+    vw *= invRays;
+    const float wsum = hw + vw;
+    return clamp((wsum > 1e-4) ? (hw * ch + vw * cv) / wsum : 0.5 * (ch + cv), 0.0, 1.0);
+}
 
-    const SlugRay h = slugCastRay(sb, blob, 16u + 8u * jh, curveBase, em, foot.x * widthScale, true);
-    const SlugRay v = slugCastRay(sb, blob, 16u + 8u * (nh + jv), curveBase, em, foot.y, false);
-    const float ch = slugCover(h.sum, evenOdd);
-    const float cv = slugCover(v.sum, evenOdd);
-    const float wsum = h.weight + v.weight;
-    return clamp((wsum > 1e-4) ? (h.weight * ch + v.weight * cv) / wsum : 0.5 * (ch + cv), 0.0, 1.0);
+float outlineCoverageBlob(ByteAddressBuffer sb, uint blob, uint bands, float4 box, float2 em, float2 foot,
+                          float widthScale)
+{
+    return outlineCoverageBlobN(sb, blob, bands, box, em, foot, widthScale, 1u);
 }

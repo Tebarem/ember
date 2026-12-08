@@ -7,9 +7,9 @@
 // texels along x are GLYPH_SUBPX to a device px (lib/types.slang): texel j of a row holds the coverage of the device
 // pixel whose center is j / GLYPH_SUBPX px right of the row's first center. The fragment shader maps its texel center
 // back to em space (em = (pos - base) / scale, so scale.x is GLYPH_SUBPX times the device px per em unit) and evaluates
-// the same coverage function as the box ubershader (outlineCoverageBlob, lib/outline.slang), with the same device px
-// footprint. Centers outside the em box grown by half a device px are zero: the ubershader's quad of the glyph covers
-// exactly that box, so it never draws them.
+// the coverage function of the box ubershader (outlineCoverageBlobN, lib/outline.slang), with the same device px
+// footprint and GLYPH_RAYS rays per axis. Centers outside the em box grown by half a device px are zero: the
+// ubershader's quad of the glyph covers exactly that box, so it never draws them.
 //
 // Cell record (48 bytes + 16, see embi_glyph_cell_rec in src/gpu/glyph.c):
 //   float4 dst    the cell's texel rect in the atlas (x, y, w, h)
@@ -30,6 +30,10 @@
 EMB_VS_SSBO(gVsCells, 0);
 EMB_FS_SSBO(fsCells, 0, 100, 0);
 EMB_FS_SSBO(fsSlug, 1, 101, 1);
+
+// Rays per axis of a cell's coverage (outlineCoverageBlobN): a cell is made once and drawn many times, so it takes
+// the cost of sampling the pixel across as well as along.
+static const uint GLYPH_RAYS = 4u;
 
 struct VSOut {
     float4 pos : SV_Position;
@@ -66,6 +70,6 @@ float4 fsMain(VSOut i) : SV_Target
     if (em.x < box.x - pad.x || em.x > box.z + pad.x || em.y < box.y - pad.y || em.y > box.w + pad.y) {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
-    const float cov = outlineCoverageBlob(fsSlug(), words.x, words.y, box, em, foot, 1.0);
+    const float cov = outlineCoverageBlobN(fsSlug(), words.x, words.y, box, em, foot, 1.0, GLYPH_RAYS);
     return float4(cov, cov, cov, cov);
 }

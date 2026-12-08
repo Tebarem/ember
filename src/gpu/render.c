@@ -2193,9 +2193,13 @@ bool embi_frame_text_target(const embi_frame *f, uint32_t xform, embi_text_targe
 }
 
 /* Bits of the kind word's index field on a solid outline prim (mirrored in box.slang): bit 0 text
- * (contrast curve), bit 1 LCD, bits 2..9 the total stem darkening in 1/512 device px. */
+ * (contrast curve), bit 1 LCD, bits 2..9 the total stem darkening in 1/512 device px, bit 10 gray text small enough
+ * for the sub-sampled coverage (EMBI_TEXT_SMALL_PPEM). */
 #define EMBI_TEXTBIT_TEXT 1u
 #define EMBI_TEXTBIT_LCD 2u
+#define EMBI_TEXTBIT_SMALL 0x400u
+/* Gray text below this many device px per em, when the cache does not take it, is measured with two rays per axis. */
+#define EMBI_TEXT_SMALL_PPEM 20.0f
 
 /* Region frames only: whether a glyph prim at the device px rect r misses the damage grown by 2 px (and is not recorded). */
 static bool embi_glyph_culled(const embi_frame *f, const float r[4])
@@ -2277,7 +2281,7 @@ static bool embi_frame_glyph(embi_frame *f, uint64_t key, const embi_qcurve *cur
 }
 
 void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves, uint32_t n,
-                          const float to_local[6], uint32_t rgba, float darken_px, bool lcd,
+                          const float to_local[6], uint32_t rgba, float darken_px, bool lcd, float ppem,
                           uint32_t xform, uint32_t clip)
 {
     if (f == nullptr) {
@@ -2300,6 +2304,9 @@ void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves
         return;
     }
     uint32_t bits = EMBI_TEXTBIT_TEXT | (use_lcd ? EMBI_TEXTBIT_LCD : 0u) | dbits;
+    if (!use_lcd && ppem > 0.0f && ppem < EMBI_TEXT_SMALL_PPEM) {
+        bits |= EMBI_TEXTBIT_SMALL;
+    }
     embi_prim *p = &embi_vec_at(&f->prims, before);
     p->kind |= bits << 8;
     if (use_lcd) {

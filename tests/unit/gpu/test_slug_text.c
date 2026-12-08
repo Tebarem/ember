@@ -36,7 +36,7 @@ static void scene_stem(embi_frame *f, void *user)
     rect_curves(q, 10.5f, 8.0f, 11.5f, 24.0f, c->ccw);
     const float id[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     embi_frame_fill_text(f, c->ccw ? 0x1001u : 0x1002u, q, 4, id, RGBA(0, 0, 0, 255), c->darken,
-                         c->lcd_requested, 0, 0);
+                         c->lcd_requested, 0.0f, 0, 0);
 }
 
 static int alpha_at(const uint8_t *px, int x, int y)

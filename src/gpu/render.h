@@ -296,10 +296,11 @@ typedef struct embi_text_target {
 /* embi_frame_fill_quads for a glyph with a solid color: the text path. darken_px is the total
  * stem darkening in device px (0 for none, up to 0.49), applied as a boost of partial coverage (see
  * box.slang). lcd selects LCD antialiasing and is
- * honored only where embi_frame_text_target says lcd for the xform. The text contrast curve
- * applies. */
+ * honored only where embi_frame_text_target says lcd for the xform. ppem is the glyph's size in device px per em (0:
+ * unknown); gray text under 20 px per em that the glyph cache does not take is measured with more rays per pixel. The
+ * text contrast curve applies. */
 void embi_frame_fill_text(embi_frame *f, uint64_t key, const embi_qcurve *curves, uint32_t n,
-                          const float to_local[6], uint32_t rgba, float darken_px, bool lcd,
+                          const float to_local[6], uint32_t rgba, float darken_px, bool lcd, float ppem,
                           uint32_t xform, uint32_t clip);
 
 /* Text kept across frames. A text drawing (the glyphs of one run of a display item) records the same prims in every frame

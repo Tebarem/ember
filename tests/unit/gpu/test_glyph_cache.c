@@ -1,5 +1,7 @@
 #include "emb_render_test.h"
 
+#include "../text/coverage_ref.h"
+#include "../text/coverage_tone.h"
 #include "render_check.h"
 #include "slug_rig.h"
 
@@ -73,14 +75,121 @@ static uint32_t glyph_curves(int g, embi_qcurve *out)
     return n;
 }
 
+/* The exact reference of a scene: while ref_rec is set, draw_glyph draws nothing and records each glyph's outline in device
+ * px (the frame's scale applied), with its color and darkening. ref_alpha then rasterizes each glyph with the exact area
+ * coverage (coverage_ref.h), passes it through the text contrast curve (coverage_tone.h) and composites the glyphs in order
+ * into an alpha image, which is what the alpha channel of the scene drawn on a transparent target should hold. */
+typedef struct ref_glyph {
+    float (*q)[6];
+    uint32_t n;
+    uint32_t color;
+    float darken;
+} ref_glyph;
+
+typedef struct ref_rec {
+    ref_glyph *g;
+    uint32_t n, cap;
+    float scale;
+} ref_rec;
+
+static ref_rec *g_ref_rec;
+
+static void ref_record(int g, float size, float x, float y, uint32_t c, float darken)
+{
+    ref_rec *r = g_ref_rec;
+    embi_qcurve q[32];
+    const uint32_t n = glyph_curves(g, q);
+    const float s = size / UPEM;
+    if (r->n == r->cap) {
+        r->cap = r->cap ? r->cap * 2u : 64u;
+        r->g = SDL_realloc(r->g, (size_t)r->cap * sizeof *r->g);
+    }
+    ref_glyph *o = &r->g[r->n++];
+    o->q = SDL_malloc((size_t)n * sizeof *o->q);
+    o->n = n;
+    o->color = c;
+    o->darken = darken;
+    for (uint32_t i = 0; i < n; i++) {
+        float p[6];
+        SDL_memcpy(p, &q[i], sizeof p);
+        for (int k = 0; k < 6; k += 2) {
+            o->q[i][k] = r->scale * (s * p[k] + x);
+            o->q[i][k + 1] = r->scale * (-s * p[k + 1] + y);
+        }
+    }
+}
+
 /* One glyph of the text path at pen (x, y), size px (CSS px per em), color c. */
 static void draw_glyph(embi_frame *f, int g, float size, float x, float y, uint32_t c, float darken, uint32_t xform)
 {
+    if (g_ref_rec != nullptr) {
+        ref_record(g, size, x, y, c, darken);
+        return;
+    }
     embi_qcurve q[32];
     const uint32_t n = glyph_curves(g, q);
     const float s = size / UPEM;
     const float m[6] = {s, 0.0f, 0.0f, -s, x, y};
-    embi_frame_fill_text(f, 0x6100u + (uint64_t)g, q, n, m, c, darken, false, xform, 0);
+    /* size stands for the device px per em: exact at a device scale of 1 (the frame's scale is not known here). */
+    embi_frame_fill_text(f, 0x6100u + (uint64_t)g, q, n, m, c, darken, false, size, xform, 0);
+}
+
+/* The reference alpha (0 to 1, W x H) of scene at device scale scale. */
+static float *ref_alpha(emb_test_scene_fn scene, void *user, float scale)
+{
+    ref_rec rec = {nullptr, 0, 0, scale};
+    g_ref_rec = &rec;
+    scene(nullptr, user);
+    g_ref_rec = nullptr;
+    float *out = SDL_calloc((size_t)W * H, sizeof(float));
+    float *cov = SDL_calloc((size_t)W * H, sizeof(float));
+    if (out == nullptr || cov == nullptr) {
+        SDL_free(out);
+        SDL_free(cov);
+        return nullptr;
+    }
+    for (uint32_t k = 0; k < rec.n; k++) {
+        covref_raster((const float (*)[6])rec.g[k].q, rec.g[k].n, W, H, cov);
+        const float lum = covtone_lum(rec.g[k].color);
+        const float boost = covtone_boost(rec.g[k].darken);
+        for (uint32_t i = 0; i < (uint32_t)W * H; i++) {
+            const float a = covtone(cov[i], lum, boost);
+            out[i] = a + out[i] * (1.0f - a);
+        }
+        SDL_free(rec.g[k].q);
+    }
+    SDL_free(rec.g);
+    SDL_free(cov);
+    return out;
+}
+
+/* The alpha channel of scene drawn on a transparent target (the cache on or off). */
+static uint8_t *render_alpha(slug_rig *rg, emb_test_scene_fn scene, void *user, float scale, bool cache)
+{
+    embi_glyph_set_enabled(embi_renderer_glyphs(rg->r), cache);
+    (void)slug_rig_frame(rg, scale, scene, user, true, RGBA(0, 0, 0, 0));
+    return slug_rig_read(rg);
+}
+
+/* The pixels of the first rows (y < rows) of an image against the reference: the largest difference in levels of 255, the
+ * pixels off by more than tol levels, and the pixels with ink in either. */
+typedef struct rcmp {
+    int max;
+    uint32_t over;
+    uint32_t ink;
+} rcmp;
+
+static rcmp compare_ref(const uint8_t *px, const float *ref, uint32_t rows, int tol)
+{
+    rcmp c = {0, 0, 0};
+    for (uint32_t i = 0; i < rows * W; i++) {
+        const int want = (int)SDL_roundf(ref[i] * 255.0f);
+        const int d = SDL_abs((int)px[i * 4u + 3u] - want);
+        c.max = d > c.max ? d : c.max;
+        c.over += d > tol ? 1u : 0u;
+        c.ink += (ref[i] > 0.002f || px[i * 4u + 3u] != 0) ? 1u : 0u;
+    }
+    return c;
 }
 
 /* A line of glyphs: sizes from 9 to 44 px, at pen positions with every kind of subpixel offset along x, on two rows: the
@@ -144,21 +253,12 @@ static cmp compare(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h, i
     return c;
 }
 
-/* The same frame with the cache off (Slug) and on. Returns both images (SDL_free them). */
-static bool render_both(slug_rig *rg, emb_test_scene_fn scene, void *user, float scale, uint8_t **slug, uint8_t **cache)
-{
-    embi_glyph_cache *gc = embi_renderer_glyphs(rg->r);
-    embi_glyph_set_enabled(gc, false);
-    (void)slug_rig_frame(rg, scale, scene, user, true, BG);
-    *slug = slug_rig_read(rg);
-    embi_glyph_set_enabled(gc, true);
-    (void)slug_rig_frame(rg, scale, scene, user, true, BG);
-    *cache = slug_rig_read(rg);
-    return *slug != nullptr && *cache != nullptr;
-}
+/* Cached glyphs at offsets on the cells' samples hold the exact area coverage of the glyph (through the text contrast
+ * curve), up to the error of the cell's rays. Only the first row is compared: the second is drawn by Slug (one ray per axis
+ * unless the glyph is small), whose error against the exact coverage is not the cache's. */
+#define CACHED_ROWS 50u
 
-/* Cached glyphs at offsets on the cells' samples are the Slug glyphs, to the rounding of the 8-bit coverage. */
-EMB_TEST(glyph_cache_matches_slug_on_its_samples)
+EMB_TEST(glyph_cache_matches_exact_on_its_samples)
 {
     slug_rig rg;
     if (!slug_rig_open(&rg, W, H)) {
@@ -167,9 +267,9 @@ EMB_TEST(glyph_cache_matches_slug_on_its_samples)
     }
     EMB_REQUIRE(embi_glyph_prepare(embi_renderer_glyphs(rg.r)));
     line_case lc = {true, 1.0f};
-    uint8_t *a = nullptr;
-    uint8_t *b = nullptr;
-    EMB_REQUIRE(render_both(&rg, scene_line, &lc, 1.0f, &a, &b));
+    uint8_t *a = render_alpha(&rg, scene_line, &lc, 1.0f, true);
+    float *ref = ref_alpha(scene_line, &lc, 1.0f);
+    EMB_REQUIRE(a != nullptr && ref != nullptr);
     const embi_glyph_stats st = embi_glyph_get_stats(embi_renderer_glyphs(rg.r));
     /* Every glyph on a whole px went through the cache: a cell per glyph and size, which every offset along x shares (the
      * 24 of the first row, and hits for the 6 of the second row's sizes 9 and 20, on a whole px too). The other 18 of the
@@ -177,21 +277,21 @@ EMB_TEST(glyph_cache_matches_slug_on_its_samples)
     EMB_CHECK_EQ_INT((int)st.cells, 24);
     EMB_CHECK_EQ_INT((int)st.hits, 6);
     EMB_CHECK_EQ_INT((int)st.refused, 18);
-    const cmp c = compare(a, b, W, H, 2);
-    SDL_Log("glyph cache vs Slug on the samples: max %d, %u of %u ink pixels over 2", c.max, c.over, c.ink);
-    EMB_CHECK(c.ink > 2000u);
-    EMB_CHECK(c.max <= 4);
-    EMB_CHECK(c.over * 200u <= c.ink); /* at most 0.5% of the ink off by more than 2 */
+    const rcmp c = compare_ref(a, ref, CACHED_ROWS, 8);
+    SDL_Log("glyph cache vs exact on the samples: max %d, %u of %u ink pixels over 8", c.max, c.over, c.ink);
+    EMB_CHECK(c.ink > 1000u);
+    EMB_CHECK(c.max <= 23);            /* measured 15 */
+    EMB_CHECK(c.over * 200u <= c.ink); /* measured 7 of 2191 (0.32%): at most 0.5% off by more than 8 */
     SDL_free(a);
-    SDL_free(b);
+    SDL_free(ref);
     slug_rig_close(&rg);
 }
 
 /* Between the samples a pixel blends the two samples around it (a sixteenth of a px apart). Where the coverage is
- * straight along x that is exact; the error is where it bends (the ends of an edge's ramp) or jumps (Slug's ray along y
- * crossing a vertical edge as the pixel center does, at a corner), and is held to the text goldens' tolerance but for
- * a few pixels. */
-EMB_TEST(glyph_cache_matches_slug_between_samples)
+ * straight along x that is exact; the error is where it bends (the ends of an edge's ramp) or jumps (a ray along y
+ * crossing a vertical edge as the pixel center does, at a corner), and is held to the exact coverage with a few pixels
+ * off by more than 8 levels. */
+EMB_TEST(glyph_cache_matches_exact_between_samples)
 {
     slug_rig rg;
     if (!slug_rig_open(&rg, W, H)) {
@@ -199,37 +299,35 @@ EMB_TEST(glyph_cache_matches_slug_between_samples)
         EMB_SKIP("no GPU device");
     }
     line_case lc = {false, 1.0f};
-    uint8_t *a = nullptr;
-    uint8_t *b = nullptr;
-    EMB_REQUIRE(render_both(&rg, scene_line, &lc, 1.0f, &a, &b));
-    const cmp c = compare(a, b, W, H, 8);
-    SDL_Log("glyph cache vs Slug between the samples: max %d, %u / %u of %u ink pixels over 3 / 8", c.max, c.over3,
-            c.over, c.ink);
-    EMB_CHECK(c.ink > 2000u);
-    EMB_CHECK(c.max <= 48);
-    EMB_CHECK(c.over3 * 200u <= c.ink); /* at most 0.5% of the ink off by more than 3 */
-    EMB_CHECK(c.over * 400u <= c.ink); /* at most 0.25% of the ink off by more than 8 */
+    uint8_t *a = render_alpha(&rg, scene_line, &lc, 1.0f, true);
+    float *ref = ref_alpha(scene_line, &lc, 1.0f);
+    EMB_REQUIRE(a != nullptr && ref != nullptr);
+    const rcmp c = compare_ref(a, ref, CACHED_ROWS, 8);
+    SDL_Log("glyph cache vs exact between the samples: max %d, %u of %u ink pixels over 8", c.max, c.over, c.ink);
+    EMB_CHECK(c.ink > 1000u);
+    EMB_CHECK(c.max <= 20);            /* measured 13 */
+    EMB_CHECK(c.over * 200u <= c.ink); /* measured 7 of 2232 (0.31%) */
     /* A device scale of 2 (a HiDPI view) goes through the cache too, with the same bounds. */
     SDL_free(a);
-    SDL_free(b);
-    EMB_REQUIRE(render_both(&rg, scene_line, &lc, 2.0f, &a, &b));
-    const cmp c2 = compare(a, b, W, H, 8);
-    SDL_Log("glyph cache vs Slug at scale 2: max %d, %u / %u of %u ink pixels over 3 / 8", c2.max, c2.over3, c2.over,
-            c2.ink);
-    EMB_CHECK(c2.ink > 2000u);
-    EMB_CHECK(c2.max <= 48);
-    EMB_CHECK(c2.over3 * 200u <= c2.ink);
-    EMB_CHECK(c2.over * 400u <= c2.ink);
+    SDL_free(ref);
+    a = render_alpha(&rg, scene_line, &lc, 2.0f, true);
+    ref = ref_alpha(scene_line, &lc, 2.0f);
+    EMB_REQUIRE(a != nullptr && ref != nullptr);
+    const rcmp c2 = compare_ref(a, ref, H, 8);
+    SDL_Log("glyph cache vs exact at scale 2: max %d, %u of %u ink pixels over 8", c2.max, c2.over, c2.ink);
+    EMB_CHECK(c2.ink > 1000u);
+    EMB_CHECK(c2.max <= 24);             /* measured 16 */
+    EMB_CHECK(c2.over * 500u <= c2.ink); /* measured 3 of 2525 (0.12%): at most 0.2% */
     SDL_free(a);
-    SDL_free(b);
+    SDL_free(ref);
     slug_rig_close(&rg);
 }
 
-/* Where Slug leaves a pixel untouched (past the foot of an edge's ramp, or outside the glyph's quad), so does the cache:
+/* Where the exact coverage is zero (past the foot of an edge's ramp, or outside the glyph's quad), the cache draws nothing:
  * text clipped at a glyph's edge then looks the same as text that is not (a fringe would show on one side only). Stems,
- * bowls and caps at offsets across a px, at several sizes, side by side. Where Slug's own coverage jumps along x (its
- * ray along y leaving a curve's end, at a cap) a pixel can keep a trace of a few levels. Both the cut at the quad's span
- * and the kink reconstruction (box.slang) keep the feet of edges clean; either alone does for this scene. */
+ * bowls and caps at offsets across a px, at several sizes, side by side. Pixels whose exact coverage is below FRINGE_ZERO
+ * count as zero. */
+#define FRINGE_ZERO 1e-6f
 typedef struct fringe_case {
     float size;
 } fringe_case;
@@ -250,43 +348,37 @@ EMB_TEST(glyph_cache_leaves_no_fringe)
         slug_rig_close(&rg);
         EMB_SKIP("no GPU device");
     }
-    static const uint8_t bg[4] = {255, 255, 255, 255};
     embi_glyph_cache *gc = embi_renderer_glyphs(rg.r);
-    uint32_t fringe = 0; /* off the background by more than 4 */
-    uint32_t trace = 0;  /* by 1 to 4 */
+    uint32_t fringe = 0; /* alpha above 4 where the exact coverage is zero */
+    uint32_t trace = 0;  /* alpha 1 to 4 there */
     uint32_t blank = 0;
+    int worst = 0;       /* the largest alpha there */
     for (int size = 9; size <= 18; size += 3) {
         fringe_case fc = {(float)size};
-        /* Black on white, as in a reftest. */
-        embi_glyph_set_enabled(gc, false);
-        (void)slug_rig_frame(&rg, 1.0f, scene_fringe, &fc, true, RGBA(255, 255, 255, 255));
-        uint8_t *a = slug_rig_read(&rg);
-        embi_glyph_set_enabled(gc, true);
-        (void)slug_rig_frame(&rg, 1.0f, scene_fringe, &fc, true, RGBA(255, 255, 255, 255));
-        uint8_t *b = slug_rig_read(&rg);
-        EMB_REQUIRE(a != nullptr && b != nullptr);
+        uint8_t *b = render_alpha(&rg, scene_fringe, &fc, 1.0f, true);
+        float *ref = ref_alpha(scene_fringe, &fc, 1.0f);
+        EMB_REQUIRE(b != nullptr && ref != nullptr);
         EMB_CHECK_EQ_INT((int)embi_glyph_get_stats(gc).refused, 0);
         for (uint32_t i = 0; i < W * H; i++) {
-            if (SDL_memcmp(a + i * 4u, bg, 4) != 0) {
+            if (ref[i] >= FRINGE_ZERO) {
                 continue;
             }
             blank++;
-            int d = 0;
-            for (int ch = 0; ch < 4; ch++) {
-                const int e = (int)b[i * 4u + ch] - (int)bg[ch];
-                d = e < 0 ? (-e > d ? -e : d) : (e > d ? e : d);
-            }
+            const int d = b[i * 4u + 3u];
+            worst = d > worst ? d : worst;
             fringe += d > 4 ? 1u : 0u;
             trace += d > 0 && d <= 4 ? 1u : 0u;
         }
-        SDL_free(a);
+        SDL_free(ref);
         SDL_free(b);
     }
-    SDL_Log("glyph cache: %u pixels with ink and %u with a trace where Slug left the background (of %u)", fringe, trace,
-            blank);
+    SDL_Log("glyph cache: %u pixels with alpha above 4 and %u with 1 to 4 where the exact coverage is zero (of %u), largest "
+            "alpha %d",
+            fringe, trace, blank, worst);
     EMB_CHECK(blank > 10000u);
     EMB_CHECK_EQ_INT((int)fringe, 0);
-    EMB_CHECK(trace <= 8u);
+    EMB_CHECK_EQ_INT(worst, 0); /* measured: no pixel at all, of 116464 with zero exact coverage */
+    EMB_CHECK_EQ_INT((int)trace, 0);
     slug_rig_close(&rg);
 }
 
@@ -376,7 +468,7 @@ static void scene_refuse(embi_frame *f, void *user)
         embi_qcurve q[32];
         const uint32_t n = glyph_curves(2, q);
         const float m[6] = {0.016f, 0.0f, 0.0032f, -0.016f, 10.0f, 40.0f};
-        embi_frame_fill_text(f, 0x6102u, q, n, m, RGBA(0, 0, 0, 255), 0.0f, false, 0, 0);
+        embi_frame_fill_text(f, 0x6102u, q, n, m, RGBA(0, 0, 0, 255), 0.0f, false, 0.0f, 0, 0);
     } else if (rc->which == 6) {
         draw_glyph(f, 0, 110.0f, 10.0f, 85.0f, RGBA(0, 0, 0, 255), 0.0f, 0);
     } else {
@@ -385,7 +477,7 @@ static void scene_refuse(embi_frame *f, void *user)
         embi_qcurve q[32];
         const uint32_t n = glyph_curves(0, q);
         const float m[6] = {0.016f, 0.0f, 0.0f, -0.016f, 10.0f, 40.0f};
-        embi_frame_fill_text(f, 0x6100u, q, n, m, RGBA(0, 0, 0, 255), 0.0f, true, 0, 0);
+        embi_frame_fill_text(f, 0x6100u, q, n, m, RGBA(0, 0, 0, 255), 0.0f, true, 0.0f, 0, 0);
     }
 }
 
@@ -508,19 +600,22 @@ EMB_TEST(glyph_cache_pressure_resets_and_falls_back)
     embi_glyph_set_limits(gc, 512u, 3u);
     embi_glyph_reset(gc); /* the limits apply from here */
     many_case mc = {0, 120};
-    uint8_t *slug = nullptr;
-    uint8_t *cache = nullptr;
-    EMB_REQUIRE(render_both(&rg, scene_many, &mc, 1.0f, &slug, &cache));
+    uint8_t *cache = render_alpha(&rg, scene_many, &mc, 1.0f, true);
+    float *ref = ref_alpha(scene_many, &mc, 1.0f);
+    EMB_REQUIRE(cache != nullptr && ref != nullptr);
     embi_glyph_stats s = embi_glyph_get_stats(gc);
     EMB_CHECK(s.full > 0u); /* the 512 px atlas could not take them all */
     EMB_CHECK(s.cells > 10u);
     EMB_CHECK_EQ_INT((int)s.side, 512);
     EMB_CHECK_EQ_INT((int)s.resets, 0);
-    /* Every glyph is drawn: the overflow by Slug. */
-    const cmp c = compare(slug, cache, W, H, 8);
+    /* Every glyph is drawn: the overflow by Slug (one ray per axis for glyphs of 20 px and more, whose error against the
+     * exact coverage is larger than a cell's). */
+    const rcmp c = compare_ref(cache, ref, H, 8);
+    SDL_Log("glyph cache under pressure vs exact: max %d, %u of %u ink pixels over 8", c.max, c.over, c.ink);
     EMB_CHECK(c.ink > 2000u);
-    EMB_CHECK(c.over * 200u <= c.ink);
-    SDL_free(slug);
+    EMB_CHECK(c.max <= 141);               /* measured 94 */
+    EMB_CHECK(c.over * 20u <= c.ink * 3u); /* measured 811 of 8287 (9.8%): at most 15% */
+    SDL_free(ref);
     SDL_free(cache);
     /* The next frame starts with a reset. */
     many_case other = {1, 4};
@@ -663,14 +758,16 @@ EMB_TEST(glyph_cache_failed_flush_draws_no_stale_cells)
         EMB_CHECK_EQ_INT(compare(good, again, W, H, 0).max, 0);
         SDL_free(again);
     }
-    /* The frames drawn after a failure are the cached frames: the same glyphs with the cache off are within the bounds
-     * of the sample comparison. */
-    embi_glyph_set_enabled(gc, false);
-    (void)slug_rig_frame(&rg, 1.0f, scene_line, &lc, true, RGBA(255, 255, 255, 255));
-    uint8_t *slug = slug_rig_read(&rg);
-    EMB_REQUIRE(slug != nullptr);
-    EMB_CHECK(compare(good, slug, W, H, 2).max <= 4);
-    SDL_free(slug);
+    /* The frames drawn after a failure are the cached frames: the cells hold the glyphs' exact coverage, within the bounds
+     * of the sample comparison (the transparent frame reads the alpha). */
+    uint8_t *alpha = render_alpha(&rg, scene_line, &lc, 1.0f, true);
+    float *ref = ref_alpha(scene_line, &lc, 1.0f);
+    EMB_REQUIRE(alpha != nullptr && ref != nullptr);
+    const rcmp c = compare_ref(alpha, ref, CACHED_ROWS, 8);
+    SDL_Log("glyph cache after failed flushes vs exact: max %d, %u of %u ink pixels over 8", c.max, c.over, c.ink);
+    EMB_CHECK(c.max <= 23); /* measured 15, as on the samples */
+    SDL_free(alpha);
+    SDL_free(ref);
     SDL_free(good);
     slug_rig_close(&rg);
 }
@@ -692,7 +789,7 @@ static void scene_keyed(embi_frame *f, void *user)
         const uint32_t n = glyph_curves(g, q);
         const float s = (10.0f + 0.25f * (float)k) / UPEM;
         const float m[6] = {s, 0.0f, 0.0f, -s, 4.0f + (float)(i % 12u) * 26.0f, 30.0f + (float)(i / 12u % 3u) * 30.0f};
-        embi_frame_fill_text(f, kc->key + (uint64_t)g, q, n, m, RGBA(0, 0, 0, 255), 0.0f, false, 0, 0);
+        embi_frame_fill_text(f, kc->key + (uint64_t)g, q, n, m, RGBA(0, 0, 0, 255), 0.0f, false, 0.0f, 0, 0);
     }
 }
 

@@ -78,9 +78,10 @@ EMB_FS_SSBO(fsSlugData, 19, 118, 6);
 EMB_FS_SSBO(fsChan, 20, 119, 7);
 
 // Text prims (solid outline prims with the text bits in the kind word's index field, mirrored from
-// render.c): bit 0 text, bit 1 LCD, bits 2..9 total stem darkening in 1/512 device px.
+// render.c): bit 0 text, bit 1 LCD, bits 2..9 total stem darkening in 1/512 device px, bit 10 small gray text.
 static const uint TEXT_BIT = 1u;
 static const uint TEXT_LCD_BIT = 2u;
+static const uint TEXT_SMALL_BIT = 0x400u; // gray text of a small size: two rays per axis
 // Coverage boost per device px of stem darkening: 0.25 px of darkening raises partial coverage by 21%.
 static const float DARKEN_BOOST = 0.84;
 
@@ -542,6 +543,13 @@ float outlineCoverageEx(float2 em, float2 foot, Prim p, float widthScale)
     return outlineCoverageBlob(fsSlugData(), p.extraBits.z, p.extraBits.w, p.rect, em, foot, widthScale);
 }
 
+// The same with rays rays per axis (outlineCoverageBlobN). Pass a constant: a count chosen per pixel keeps the loop in
+// the shader, which measured 4% slower over a whole frame, cached glyphs included.
+float outlineCoverageRays(float2 em, float2 foot, Prim p, uint rays)
+{
+    return outlineCoverageBlobN(fsSlugData(), p.extraBits.z, p.extraBits.w, p.rect, em, foot, 1.0, rays);
+}
+
 float outlineCoverage(float2 em, float2 foot, Prim p)
 {
     return outlineCoverageEx(em, foot, p, 1.0);
@@ -603,6 +611,8 @@ float4 fsMain(VSOut i) : SV_Target
             if ((index & TEXT_LCD_BIT) != 0u) {
                 const float chanOff = asfloat(fsChan().Load(0u));
                 cov = textContrast(lcdCoverage(i.em, i.foot, p, chanOff), tc, boost);
+            } else if ((index & TEXT_SMALL_BIT) != 0u) {
+                cov = textContrast(outlineCoverageRays(i.em, i.foot, p, 2u), tc, boost);
             } else {
                 cov = textContrast(outlineCoverageEx(i.em, i.foot, p, 1.0), tc, boost);
             }

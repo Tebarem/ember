@@ -5,8 +5,8 @@
  * (a tiny skew in the transform turns the fit and the baseline snap off, as in test_text_crisp_lcd.c). The same outlines
  * go through the CPU box-filter reference (coverage_ref.h) with the same glyph-to-device map. The alpha channel of the
  * target is compared with the reference coverage:
- *   - mean and p99 of |alpha - ref| over the pixels where either is nonzero (raw: the GPU alpha is the text contrast
- *     curve applied to the coverage, nothing is undone), and the maximum;
+ *   - mean and p99 of |alpha - ref| over the pixels where either is nonzero (the text paths apply the text contrast curve
+ *     to the coverage, so their reference goes through the same curve, text_tone), and the maximum;
  *   - holes: pixels with reference coverage 1 where the GPU is not within 2/255 of 1, leaks: pixels with reference
  *     coverage 0 where the GPU is not within 2/255 of 0.
  * One line per font and size is printed. The assertions are loose on purpose: they are the baseline, and the printed
@@ -15,6 +15,7 @@
 #include "text_fixture.h"
 
 #include "coverage_ref.h"
+#include "coverage_tone.h"
 #include "emb_gold.h"
 #include "emb_render_test.h"
 
@@ -118,6 +119,20 @@ EMB_TEST(reference_rect_and_circle)
 
 /* ------------------------------------------------------------------ the comparison */
 
+/* The text path applies the text contrast curve to the coverage (white text, no stem darkening here), so the reference is
+ * passed through the same curve (coverage_tone.h) before the GPU alpha is compared with it. */
+static float text_tone(float c)
+{
+    return covtone(c, 1.0f, 0.0f);
+}
+
+static void tone_ref(float *ref, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        ref[i] = text_tone(ref[i] < 0.0f ? 0.0f : (ref[i] > 1.0f ? 1.0f : ref[i]));
+    }
+}
+
 typedef struct curve_buf {
     float (*q)[6];
     uint32_t n, cap;
@@ -157,7 +172,8 @@ typedef struct scene {
     embi_text_layout lay;
     embi_text_vruns vr;
     /* 0: the text through embi_text_draw (a plain fill, as the skew turns the grid fit off). 1: the same device outlines
-     * through embi_frame_fill_text, the path of real text, which applies the text contrast curve. */
+     * through embi_frame_fill_text, the path of real text, which applies the text contrast curve. 2: as 1, with the size
+     * given in px per em (the small text path of embi_frame_fill_text). */
     int mode;
     float size;
     const float (*q)[6];
@@ -172,7 +188,8 @@ static void draw_scene(embi_frame *f, void *user)
     if (s->mode != 0) {
         const float id[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
         embi_frame_fill_text(f, 0x7000u + (uint64_t)s->size, (const embi_qcurve *)s->q, s->nq, id,
-                             RGBA(255, 255, 255, 255), 0.0f, false, 0, 0);
+                             RGBA(255, 255, 255, 255), 0.0f, false,
+                             s->mode == 2 ? s->size : 0.0f, 0, 0);
         return;
     }
     embi_text_draw(s->t, f, &s->lay, &s->vr, TEXT_X, TEXT_Y, RGBA(255, 255, 255, 255), embi_frame_xform(f, xf), 0);
@@ -221,6 +238,9 @@ static int measure(embi_text *t, const char *family, float size, int mode, stats
     bool ok = ref != nullptr && diff != nullptr && cb.n > 0;
     if (ok) {
         covref_raster((const float (*)[6])cb.q, cb.n, TW, TH, ref);
+        if (mode != 0) {
+            tone_ref(ref, (uint32_t)TW * TH);
+        }
         uint32_t nd = 0;
         double sum = 0.0;
         for (uint32_t i = 0; i < (uint32_t)TW * TH; i++) {
@@ -279,8 +299,9 @@ EMB_TEST(coverage_against_reference)
     }
     for (uint32_t i = 0; i < 2; i++) {
         for (uint32_t k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
-            static const char *const mode_name[2] = {"coverage", "coverage_text"};
-            for (int mode = 0; mode < 2; mode++) {
+            static const char *const mode_name[3] = {"coverage", "coverage_text", "coverage-uncached-ss"};
+            double text_mean = 0.0;
+            for (int mode = 0; mode < 3; mode++) {
                 stats st;
                 const int rc = measure(t, fonts[i].family, sizes[k], mode, &st);
                 if (rc == M_NO_GPU) {
@@ -292,6 +313,13 @@ EMB_TEST(coverage_against_reference)
                         fonts[i].label, (double)sizes[k], st.mean, st.p99, st.max, st.holes, st.leaks, st.glyph_px);
                 EMB_CHECK(st.holes + st.leaks <= st.glyph_px / 100u);
                 EMB_CHECK(st.mean <= 0.08);
+                /* Small text the cache does not take is measured with two rays per axis: its error stays well under
+                 * that of the same text with one (measured 27% to 35% of it). */
+                if (mode == 1) {
+                    text_mean = st.mean;
+                } else if (mode == 2 && sizes[k] < 20.0f) {
+                    EMB_CHECK(st.mean <= 0.6 * text_mean);
+                }
             }
         }
     }
@@ -332,7 +360,7 @@ static void draw_cached(embi_frame *f, void *user)
         const cached_glyph *g = &s->gl[i];
         const float to_local[6] = {1.0f, 0.0f, 0.0f, 1.0f, g->x + s->f, CACHED_Y};
         embi_frame_fill_text(f, g->key, (const embi_qcurve *)g->cb.q, g->cb.n, to_local, RGBA(255, 255, 255, 255), 0.0f,
-                             false, 0, 0);
+                             false, 0.0f, 0, 0);
     }
 }
 
@@ -455,6 +483,7 @@ static int measure_cached(embi_text *t, const char *family, float size, stats *s
             ok = rb.n > 0;
             if (ok) {
                 covref_raster((const float (*)[6])rb.q, rb.n, TW, TH, ref);
+                tone_ref(ref, (uint32_t)TW * TH);
             }
             SDL_free(rb.q);
 
@@ -526,7 +555,9 @@ EMB_TEST(coverage_cached_against_reference)
             SDL_Log("coverage-cached %s %.0fpx mean=%.4f p99=%.4f max=%.4f holes=%u leaks=%u (glyph px %u)",
                     fonts[i].label, (double)sizes[k], st.mean, st.p99, st.max, st.holes, st.leaks, st.glyph_px);
             EMB_CHECK(st.holes + st.leaks <= st.glyph_px / 100u);
-            EMB_CHECK(st.mean <= 0.08);
+            /* A cell is made with four rays per axis: measured at most 0.0074 mean and 0.052 p99 (8 px). */
+            EMB_CHECK(st.mean <= 0.012);
+            EMB_CHECK(st.p99 <= 0.06);
         }
     }
     embi_text_destroy(t);

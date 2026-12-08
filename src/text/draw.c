@@ -1055,7 +1055,8 @@ static void draw_glyph(embi_text *t, embi_frame *f, embi_face *face, uint32_t in
             M[3] = G[3] * r;
             M[4] = G[4] + snapx / fit->m0;
             M[5] = G[5] + snap / fit->m3;
-            embi_frame_fill_text(f, pkey, pe->curves, pe->n, M, color, 0.0f, fit->lcd, xform, clip);
+            embi_frame_fill_text(f, pkey, pe->curves, pe->n, M, color, 0.0f, fit->lcd,
+                                 SDL_fabsf(M[3]) * fit->m3 * (float)face->font.metrics.units_per_em, xform, clip);
             return;
         }
     }
@@ -1093,13 +1094,14 @@ static void draw_glyph(embi_text *t, embi_frame *f, embi_face *face, uint32_t in
                 const outline_entry *he = hint_get(t, face, inst, gid, ro, -G[3] * fit->m3, strength64, hmode, &hkey);
                 if (he != nullptr) {
                     M[3] = G[3];
-                    embi_frame_fill_text(f, hkey, he->curves, he->n, M, color, fit->darken, fit->lcd, xform, clip);
+                    embi_frame_fill_text(f, hkey, he->curves, he->n, M, color, fit->darken, fit->lcd,
+                                         -G[3] * fit->m3 * (float)face->font.metrics.units_per_em, xform, clip);
                     return;
                 }
             }
         }
-        embi_frame_fill_text(f, ckey, oe->curves, oe->n, M, color,
-                             fit->darken, fit->lcd, xform, clip);
+        embi_frame_fill_text(f, ckey, oe->curves, oe->n, M, color, fit->darken, fit->lcd,
+                             SDL_fabsf(M[3]) * fit->m3 * (float)face->font.metrics.units_per_em, xform, clip);
         return;
     }
     embi_paint paint = embi_paint_solid(color);
