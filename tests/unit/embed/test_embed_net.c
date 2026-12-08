@@ -54,6 +54,7 @@ typedef struct site {
     int img_delay, font_delay, css_delay;
     int js_delay; /* /sj.js (N1f) */
     SDL_AtomicInt img_done, font_done;
+    SDL_AtomicInt live, peak;      /* the /dl sheet requests in flight now, and the most at once */
     int other_port;                /* a second server, for the cross-host page */
     char local_script[600];        /* the URL of a local script that /local.html includes */
 } site;
@@ -234,8 +235,18 @@ static void handler(ts_conn *c, const ts_req *req, void *user)
         }
         SDL_SetAtomicInt(&s->font_done, 1);
     } else if (strcmp(path, "/dl1.css") == 0 || strcmp(path, "/dl2.css") == 0 || strcmp(path, "/dl3.css") == 0) {
+        /* Count the requests in flight, so the test can tell parallel fetches from one after another. */
+        const int now = SDL_AddAtomicInt(&s->live, 1) + 1;
+        int peak = SDL_GetAtomicInt(&s->peak);
+        while (now > peak) {
+            if (SDL_CompareAndSwapAtomicInt(&s->peak, peak, now)) {
+                break;
+            }
+            peak = SDL_GetAtomicInt(&s->peak);
+        }
         SDL_Delay(300);
         ts_respond_str(c, 200, "Content-Type: text/css\r\n", "p{margin:0}");
+        SDL_AddAtomicInt(&s->live, -1);
     } else if (strcmp(path, "/dl.html") == 0) {
         ts_respond_str(c, 200, html,
                        "<!doctype html><title>DL</title><link rel=stylesheet href=\"/dl1.css\">"
@@ -952,12 +963,15 @@ EMB_TEST(link_stylesheets_download_in_parallel)
     if (env_open(&e, allow, false)) {
         char url[200];
         site_url(&g_site, url, sizeof url, "/dl.html");
+        SDL_SetAtomicInt(&g_site.live, 0);
+        SDL_SetAtomicInt(&g_site.peak, 0);
         uint64_t t0 = SDL_GetTicks();
         EMB_REQUIRE(emb_view_load_url(e.v, url));
         EMB_REQUIRE(wait_title(&e, "DL", 20000));
         uint64_t took = SDL_GetTicks() - t0;
         EMB_CHECK(took >= 280);
-        EMB_CHECK(took < 850); /* three sheets of 300 ms each in parallel; one after the other is 900 and more */
+        /* The server saw the sheets fetched at the same time (one after another would never have two in flight). */
+        EMB_CHECK(SDL_GetAtomicInt(&g_site.peak) >= 2);
         env_close(&e);
     }
     site_close(&g_site);

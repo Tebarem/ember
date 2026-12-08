@@ -16,11 +16,17 @@
 
 #include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_init.h>
+#include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_timer.h>
 
 #define VW 160
 #define VH 120
+
+/* The largest level difference a byte may show on WARP (see pair_step). */
+#define WARP_LEVELS 2
+/* The most bytes that may differ at all on WARP: CI showed up to about 500; a faint wrong layer over an area shows more. */
+#define WARP_BYTES 2000u
 
 typedef struct host {
     embi_gpu *g;
@@ -164,7 +170,19 @@ static embi_gfx_gcache_info cache_of(host *h)
 /* A pair of views fed the same steps: a is the cached group layers, b the old path. */
 typedef struct pair {
     host a, b;
+    bool warp; /* the device is WARP, computed once per pair */
 } pair;
+
+/* Whether the device is the Microsoft Basic Render Driver (WARP), the software rasterizer Direct3D 12 uses on a host without a
+ * GPU. Null-safe. */
+static bool device_is_warp(SDL_GPUDevice *dev)
+{
+    if (dev == nullptr) {
+        return false;
+    }
+    const char *name = SDL_GetStringProperty(SDL_GetGPUDeviceProperties(dev), SDL_PROP_GPU_DEVICE_NAME_STRING, nullptr);
+    return name != nullptr && SDL_strstr(name, "Microsoft Basic Render Driver") != nullptr;
+}
 
 static bool pair_open(pair *p, const char *html, float scale)
 {
@@ -178,6 +196,7 @@ static bool pair_open(pair *p, const char *html, float scale)
         host_close(&p->b);
         return false;
     }
+    p->warp = device_is_warp(p->a.dev);
     return true;
 }
 
@@ -205,19 +224,34 @@ static bool pair_step(pair *p, const char *js)
         return false;
     }
     const size_t n = (size_t)((float)VW * p->a.v->scale + 0.5f) * (size_t)((float)VH * p->a.v->scale + 0.5f) * 4u;
-    size_t bad = 0, first = 0;
+    /* On WARP the layer sampling rounds differently from the hardware path, so a byte may differ by up to WARP_LEVELS. A
+     * misplaced or wrong layer differs by far more, and those bytes still fail on every device. Elsewhere every byte must be
+     * equal. */
+    const int allowed = p->warp ? WARP_LEVELS : 0;
+    size_t bad = 0, differ = 0, first = 0;
+    int worst = 0;
     for (size_t i = 0; i < n; i++) {
-        if (pa[i] != pb[i]) {
+        const int d = SDL_abs((int)pa[i] - (int)pb[i]);
+        if (d != 0) {
+            differ++;
+            if (d > worst) {
+                worst = d;
+            }
+        }
+        if (d > allowed) {
             if (bad++ == 0) {
                 first = i;
             }
         }
     }
-    if (bad != 0) {
-        SDL_Log("pair_step: %u bytes differ, first at x %u, y %u", (unsigned)bad, (unsigned)((first / 4) % VW),
-                (unsigned)((first / 4) / VW));
+    if (differ != 0) {
+        SDL_Log("pair_step: %u bytes differ, largest difference %d levels, %u of them by more than %d, first at x %u, y %u",
+                (unsigned)differ, worst, (unsigned)bad, allowed, (unsigned)((first / 4) % VW), (unsigned)((first / 4) / VW));
     }
     EMB_CHECK_EQ_INT((int)bad, 0);
+    if (p->warp) {
+        EMB_CHECK(differ <= WARP_BYTES);
+    }
     SDL_free(pa);
     SDL_free(pb);
     return ca;

@@ -15,6 +15,7 @@
 
 #include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_init.h>
+#include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_timer.h>
 
@@ -160,9 +161,21 @@ static embi_gfx_gcache_info cache_of(host *h)
     return ci;
 }
 
-/* A pair of views fed the same steps: a is the cached group layers, b the old path. */
+/* Whether the device is the Microsoft Basic Render Driver (WARP), the software rasterizer Direct3D 12 uses on a host without a
+ * GPU. Null-safe. */
+static bool device_is_warp(SDL_GPUDevice *dev)
+{
+    if (dev == nullptr) {
+        return false;
+    }
+    const char *name = SDL_GetStringProperty(SDL_GetGPUDeviceProperties(dev), SDL_PROP_GPU_DEVICE_NAME_STRING, nullptr);
+    return name != nullptr && SDL_strstr(name, "Microsoft Basic Render Driver") != nullptr;
+}
+
+/* A pair of views fed the same steps: a is the cached group layers, b the old path. warp is computed once per pair. */
 typedef struct pair {
     host a, b;
+    bool warp;
 } pair;
 
 static bool pair_open(pair *p, const char *html, float scale)
@@ -177,6 +190,7 @@ static bool pair_open(pair *p, const char *html, float scale)
         host_close(&p->b);
         return false;
     }
+    p->warp = device_is_warp(p->a.dev);
     return true;
 }
 
@@ -191,6 +205,9 @@ static void pair_close(pair *p)
  * SAME_BYTES bytes of a view; a group composited at a place between pixels differs by tens of levels in hundreds. */
 #define SAME_LEVELS 2
 #define SAME_BYTES 96u
+/* On WARP the layer sampling also rounds differently from the hardware path (see pair_step), so more bytes may differ by up
+ * to SAME_LEVELS there: CI showed up to about 500; a faint wrong layer over an area shows more. */
+#define WARP_BYTES 2000u
 
 /* Runs js in both views, renders both, and requires the same pixels. Returns whether the frame changed the cached view. */
 static bool pair_step(pair *p, const char *js)
@@ -220,12 +237,15 @@ static bool pair_step(pair *p, const char *js)
             }
         }
     }
-    if (bad != 0 || near > SAME_BYTES) {
+    /* On WARP the layer sampling rounds differently from the hardware path, so a few hundred bytes differ by a level or two.
+     * A misplaced or wrong layer differs by far more, and those bytes still fail on every device. */
+    const size_t limit = p->warp ? WARP_BYTES : SAME_BYTES;
+    if (bad != 0 || near > limit) {
         SDL_Log("pair_step: %u bytes differ, %u of them by more than %d, the first of those at x %u, y %u", (unsigned)near,
                 (unsigned)bad, SAME_LEVELS, (unsigned)((first / 4) % VW), (unsigned)((first / 4) / VW));
     }
     EMB_CHECK_EQ_INT((int)bad, 0);
-    EMB_CHECK(near <= SAME_BYTES);
+    EMB_CHECK(near <= limit);
     SDL_free(pa);
     SDL_free(pb);
     return ca;
@@ -570,7 +590,8 @@ static size_t columns_differ(pair *p, uint32_t x0, uint32_t x1)
     }
     SDL_free(pa);
     SDL_free(pb);
-    return near > SAME_BYTES ? near : bad;
+    /* On WARP more small differences are the rasterizer's rounding (see pair_step): up to WARP_BYTES of them are allowed. */
+    return near > (p->warp ? WARP_BYTES : SAME_BYTES) ? near : bad;
 }
 
 EMB_TEST(a_group_that_stopped_is_drawn_exactly_while_another_keeps_moving)
