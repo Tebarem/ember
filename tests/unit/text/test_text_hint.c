@@ -1045,6 +1045,108 @@ EMB_TEST(hint_pixel_snap_edges)
     EMB_CHECK(SDL_fabsf(o[0].y0 * sn + 3.0f) < 1.0f / 64.0f && SDL_fabsf(o[1].y0 * sn - 10.0f) < 1.0f / 64.0f);
 }
 
+/* ------------------------------------------------------------------ figures zone */
+
+/* The extents (upem 2048) of the glyphs of a face, in the order of the list below. */
+typedef struct fig_ext {
+    uint32_t cp;
+    float lo, hi;
+} fig_ext;
+
+#define FIG_N 13
+
+/* Face A: the 1 has a flag above the other digits. */
+static fig_ext fig_a[FIG_N] = {
+    {'x', 0.0f, 1024.0f},    {'o', -24.0f, 1048.0f},  {'H', 0.0f, 1434.0f},   {'O', -24.0f, 1458.0f},
+    {'d', -24.0f, 1516.0f},  {'l', 0.0f, 1516.0f},    {'b', -24.0f, 1516.0f},  {'p', -471.0f, 1048.0f},
+    {'g', -482.0f, 1048.0f}, {'1', 0.0f, 1466.0f},    {'4', 0.0f, 1434.0f},    {'7', 0.0f, 1434.0f},
+    {'0', -25.0f, 1458.0f},
+};
+
+/* Face B: the 7 is short, below the 4 and the 0. */
+static fig_ext fig_b[FIG_N] = {
+    {'x', 0.0f, 1062.0f},    {'o', -24.0f, 1086.0f},  {'H', 0.0f, 1466.0f},   {'O', -24.0f, 1491.0f},
+    {'d', -24.0f, 1466.0f},  {'l', 0.0f, 1466.0f},    {'b', -24.0f, 1466.0f},  {'p', -407.0f, 1086.0f},
+    {'g', -431.0f, 1086.0f}, {'1', 0.0f, 1472.0f},    {'4', 0.0f, 1466.0f},    {'7', 0.0f, 1447.0f},
+    {'0', -25.0f, 1472.0f},
+};
+
+/* The extents of a glyph of a table passed as user. */
+static bool figure_extent_cb(void *user, uint32_t cp, float *ymin, float *ymax)
+{
+    const fig_ext *tab = user;
+    for (uint32_t i = 0; i < FIG_N; i++) {
+        if (tab[i].cp == cp) {
+            *ymin = tab[i].lo;
+            *ymax = tab[i].hi;
+            return true;
+        }
+    }
+    return false;
+}
+
+static float fig_hi(const fig_ext *tab, uint32_t cp)
+{
+    for (uint32_t i = 0; i < FIG_N; i++) {
+        if (tab[i].cp == cp) {
+            return tab[i].hi;
+        }
+    }
+    return 0.0f;
+}
+
+/* The one, the seven and a flat-topped stem of a table's figure heights, hinted at 9 to 18 px: their tops share one row, the row
+ * of the capitals. */
+static void check_figure_table(fig_ext *tab, const char *name)
+{
+    const float upem = 2048.0f;
+    embi_hint_zones z;
+    embi_hint_zones_measure(&z, upem, 0.0f, figure_extent_cb, tab);
+    EMB_REQUIRE((z.n_valid_mask & (1u << EMBI_HINT_FIGURES)) != 0u);
+    const float t1 = fig_hi(tab, '1'), t7 = fig_hi(tab, '7'), t4 = fig_hi(tab, '4'), h_top = fig_hi(tab, 'H');
+    /* Clockwise, as the H above. */
+    const float one[7][2] = {{724, 0}, {560, 0}, {560, t1 - 227}, {228, t1 - 397}, {228, t1 - 231}, {662, t1}, {724, t1}};
+    const float seven[7][2] = {{98, t7}, {1010, t7}, {1010, t7 - 94}, {500, 0}, {330, 0}, {820, t7 - 144}, {98, t7 - 144}};
+    const float four[4][2] = {{700, 0}, {700, t4}, {880, t4}, {880, 0}};
+    embi_qcurve c_one[7], c_seven[7], c_four[4];
+    poly(c_one, one, 7);
+    poly(c_seven, seven, 7);
+    poly(c_four, four, 4);
+    const embi_qcurve *in[3] = {c_one, c_seven, c_four};
+    const uint32_t nin[3] = {7, 7, 4};
+    for (int px = 9; px <= 18; px++) {
+        const float s = (float)px / upem;
+        const float row = SDL_floorf(h_top * s + 0.5f);
+        float lo_s[3], hi_s[3];
+        for (uint32_t g = 0; g < 3; g++) {
+            embi_qcurve out[14];
+            const uint32_t m = embi_hint_glyph(&z, upem, s, in[g], nin[g], out);
+            EMB_REQUIRE(m > 0u);
+            float lo, hi;
+            embi_hint_extent(out, m, &lo, &hi);
+            lo_s[g] = lo * s;
+            hi_s[g] = hi * s;
+        }
+        bool good = true;
+        for (uint32_t g = 0; g < 3; g++) {
+            good = good && SDL_fabsf(lo_s[g]) < 0.01f && frac_off(hi_s[g]) < 0.01f;
+            good = good && SDL_fabsf(hi_s[g] - row) < 0.01f;
+        }
+        if (!good) {
+            SDL_Log("figures %s %dpx: one %.3f seven %.3f four %.3f row %.0f (H %.3f) bottoms %.3f %.3f %.3f", name, px,
+                    (double)hi_s[0], (double)hi_s[1], (double)hi_s[2], (double)row, (double)(h_top * s), (double)lo_s[0],
+                    (double)lo_s[1], (double)lo_s[2]);
+        }
+        EMB_CHECK(good);
+    }
+}
+
+EMB_TEST(hint_figures_share_a_row)
+{
+    check_figure_table(fig_a, "A");
+    check_figure_table(fig_b, "B");
+}
+
 int main(void)
 {
     const bool video = SDL_Init(SDL_INIT_VIDEO);

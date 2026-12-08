@@ -35,8 +35,9 @@ typedef struct embi_hint_zones {
 /* The vertical extent (font units, curve extrema included) of the glyph of code point cp; false when the face has none. */
 typedef bool (*embi_hint_extent_fn)(void *user, uint32_t cp, float *ymin, float *ymax);
 
-/* Measures the zones of a face from the extents of x, o, H, O, d, l, b, p, g, 1, 4 and 0. os2_xheight (0 when unknown) stands
- * in for x. Zones whose glyphs are missing, or whose overshoot is 0.05 em or more, stay invalid. */
+/* Measures the zones of a face from the extents of x, o, H, O, d, l, b, p, g, 1, 4, 7 and 0. os2_xheight (0 when unknown) stands
+ * in for x. The flat value of the figures is the middle of the tops of 1, 4 and 7. Zones whose glyphs are missing, or whose
+ * overshoot is 0.05 em or more, stay invalid. */
 void embi_hint_zones_measure(embi_hint_zones *out, float upem, float os2_xheight, embi_hint_extent_fn fn, void *user);
 
 /* True when the zones are good enough to hint text (an x-height or a cap height is known). */

@@ -83,23 +83,37 @@ void embi_hint_zones_measure(embi_hint_zones *out, float upem, float os2_xheight
         out->z[EMBI_HINT_BASELINE].over = lo;
     }
 
-    /* The top zones: a flat glyph and a round one. */
+    /* The top zones: the flat value from flat glyphs and the overshoot from a round one. The figures take the middle of the tops
+     * of 1, 4 and 7: one of them often stands apart (a flag on the 1 that passes the other digits, a 7 that stops short of them),
+     * and a zone measured from it alone rounds to another row than the rest at some sizes. */
     static const struct {
         int zone;
-        uint32_t flat_cp[2], round_cp;
+        uint32_t flat_cp[3], round_cp;
     } top[] = {
-        {EMBI_HINT_XHEIGHT, {'x', 0}, 'o'},
-        {EMBI_HINT_CAP, {'H', 0}, 'O'},
-        {EMBI_HINT_FIGURES, {'1', '4'}, '0'},
+        {EMBI_HINT_XHEIGHT, {'x', 0, 0}, 'o'},
+        {EMBI_HINT_CAP, {'H', 0, 0}, 'O'},
+        {EMBI_HINT_FIGURES, {'1', '4', '7'}, '0'},
     };
     for (uint32_t i = 0; i < sizeof top / sizeof top[0]; i++) {
         float flat = 0.0f;
-        bool have = false;
-        for (uint32_t k = 0; k < 2 && !have; k++) {
+        float tops[3];
+        uint32_t nt = 0;
+        for (uint32_t k = 0; k < 3; k++) {
             if (top[i].flat_cp[k] != 0 && fn(user, top[i].flat_cp[k], &lo, &hi)) {
-                have = true;
-                flat = hi;
+                tops[nt++] = hi;
             }
+        }
+        /* A few compare-and-swaps put the tops in order. */
+        for (uint32_t a = 1; a < nt; a++) {
+            for (uint32_t b = a; b > 0 && tops[b - 1] > tops[b]; b--) {
+                const float t = tops[b - 1];
+                tops[b - 1] = tops[b];
+                tops[b] = t;
+            }
+        }
+        bool have = nt > 0;
+        if (have) {
+            flat = tops[nt == 3u ? 1u : 0u];
         }
         if (!have && top[i].zone == EMBI_HINT_XHEIGHT && os2_xheight > 0.0f) {
             have = true;
