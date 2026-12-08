@@ -6,6 +6,7 @@
 #include "input_rig.h"
 
 #include "anim/frame.h"
+#include "base/clock.h"
 #include "embed/frames.h"
 #include "embed/frame.h"
 #include "dom/dom.h"
@@ -42,16 +43,26 @@ static void counters_get(emb_view *v, counters *c)
     c->builds = li.tree_builds;
 }
 
+/* Waits ms: moves the fake clock when a test runs on it (timing that a slow machine cannot stretch), sleeps otherwise. */
+static void wait_ms(uint32_t ms)
+{
+    if (embi_clock_is_fake()) {
+        embi_clock_advance_fake((uint64_t)ms * 1000000ull);
+    } else {
+        SDL_Delay(ms);
+    }
+}
+
 static void frame_after(emb_view *v, uint32_t ms)
 {
-    SDL_Delay(ms);
+    wait_ms(ms);
     (void)embi_view_update(v);
 }
 
 /* A frame the way a host makes it: the update and the draw (a frame whose picture was drawn is not changed any more). */
 static void render_after(emb_view *v, uint32_t ms)
 {
-    SDL_Delay(ms);
+    wait_ms(ms);
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(v->dev);
     EMB_REQUIRE(cmd != nullptr);
     (void)emb_view_render(v, cmd);
@@ -90,6 +101,7 @@ static bool has_layer(emb_view *v)
 static emb_view *open_page(emb_runtime *rt, embi_gpu **g, const char *html)
 {
     embi_incr_set_verify(1); /* every in-place update is compared with a full build by the engine itself */
+    embi_clock_set_fake(false, 0); /* (the real clock, whatever a test that stopped early left) */
     emb_view *v = rig_open(rt, g, html);
     if (v != nullptr) {
         for (int i = 0; i < 6; i++) {
@@ -344,6 +356,7 @@ EMB_TEST(an_intersection_observer_sees_a_translate_that_crosses_the_viewport_edg
                  "<style>body{margin:0} #a{position:absolute;left:10px;top:10px;width:40px;height:30px;background:#36c;"
                  "transform:translateX(0);transition:transform 1000ms linear} .go #a{transform:translateX(600px)}</style>"
                  "<div id=a>a</div>");
+    embi_clock_set_fake(true, embi_clock_ns()); /* the frames below take 40 ms each, however slow the machine */
     (void)run(v, "window.io = []; new IntersectionObserver(function (es) { es.forEach(function (e) {"
                  "io.push(e.isIntersecting ? 'in' : 'out'); }); }).observe(document.getElementById('a')); true");
     for (int i = 0; i < 4; i++) {
@@ -361,6 +374,7 @@ EMB_TEST(an_intersection_observer_sees_a_translate_that_crosses_the_viewport_edg
     }
     EMB_CHECK(embi_doc_comp_patches(v->doc) - patches0 >= 8);
     EMB_CHECK_EQ_STR(run(v, "io.join(',')"), "in,out");
+    embi_clock_set_fake(false, 0);
     rig_close(v, g, rt);
 }
 
@@ -374,6 +388,7 @@ EMB_TEST(an_animated_iframe_falls_back_to_a_restyle_and_its_content_box_follows_
                  "<style>body{margin:0} #f{position:absolute;left:10px;top:10px;width:100px;height:60px;border:0;"
                  "transform:translateX(0);transition:transform 1000ms linear} .go #f{transform:translateX(150px)}</style>"
                  "<iframe id=f srcdoc=\"<body style='margin:0;background:#0f0'>\"></iframe>");
+    embi_clock_set_fake(true, embi_clock_ns()); /* the frames below take the time they wait, however slow the machine */
     for (int i = 0; i < 12; i++) {
         render_after(v, 5);
     }
@@ -391,7 +406,7 @@ EMB_TEST(an_animated_iframe_falls_back_to_a_restyle_and_its_content_box_follows_
     counters_get(v, &c0);
     float prev = 90.0f;
     for (int i = 0; i < 6; i++) {
-        SDL_Delay(40);
+        wait_ms(40);
         /* the animation is sampled and nothing has read a style yet: the geometry the frames take from the box (where the
          * iframe's content is, what a click on it reaches) is the live transform's, not the style's */
         embi_doc_frame(v->doc);
@@ -420,6 +435,7 @@ EMB_TEST(an_animated_iframe_falls_back_to_a_restyle_and_its_content_box_follows_
     float hx = 0, hy = 0;
     EMB_CHECK(embi_frames_at(v, 10.0f + (float)tx + 50.0f, 40.0f, &hx, &hy) == kid);
     EMB_CHECK(embi_frames_at(v, 15.0f, 40.0f, &hx, &hy) == nullptr);
+    embi_clock_set_fake(false, 0);
     rig_close(v, g, rt);
 }
 

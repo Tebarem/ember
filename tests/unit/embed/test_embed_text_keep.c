@@ -206,7 +206,7 @@ static void step(pair *p, const char *what)
     render_now(p->dev, p->b.v);
     const size_t bad = differ(p->dev, emb_view_texture(p->a.v), emb_view_texture(p->b.v), p->a.v->dev_w, p->a.v->dev_h);
     if (bad != 0) {
-        SDL_Log("step '%s': %zu bytes differ", what, bad);
+        SDL_Log("step '%s': %llu bytes differ", what, (unsigned long long)bad);
     }
     EMB_CHECK(bad == 0);
 }
@@ -355,7 +355,7 @@ EMB_TEST(kept_text_in_a_host_texture_at_an_offset)
         render_to_now(p.dev, p.b.v, tb, TW, TH, OX, OY);
         const size_t bad = differ(p.dev, ta, tb, TW, TH);
         if (bad != 0) {
-            SDL_Log("host texture draw %d: %zu bytes differ", i, bad);
+            SDL_Log("host texture draw %d: %llu bytes differ", i, (unsigned long long)bad);
         }
         EMB_CHECK(bad == 0);
     }
@@ -424,7 +424,7 @@ static void synth_step(pair *p, const char *js, const char *css, const char *wha
     render_now(p->dev, fresh.v);
     const size_t bad = differ(p->dev, emb_view_texture(p->a.v), emb_view_texture(fresh.v), p->a.v->dev_w, p->a.v->dev_h);
     if (bad != 0) {
-        SDL_Log("step '%s': %zu bytes differ from a view loaded in that state", what, bad);
+        SDL_Log("step '%s': %llu bytes differ from a view loaded in that state", what, (unsigned long long)bad);
     }
     EMB_CHECK(bad == 0);
     host_close(&fresh);

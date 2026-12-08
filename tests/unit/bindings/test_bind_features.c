@@ -2102,19 +2102,29 @@ EMB_TEST(bind_tag_interface_cache_matches_the_table)
         }
     }
     EMB_CHECK_EQ_INT(embi_bind_iface_for_tag_cached(EMBI_NS_HTML, EMBI_ATOM_div), EMBI_IF_HTMLDivElement);
+#if EMBER_SVG
     EMB_CHECK_EQ_INT(embi_bind_iface_for_tag_cached(EMBI_NS_SVG, EMBI_ATOM_svg), EMBI_IF_SVGSVGElement);
+#else
+    EMB_CHECK_EQ_INT(embi_bind_iface_for_tag_cached(EMBI_NS_SVG, EMBI_ATOM_svg), EMBI_IF_SVGElement); /* (no SVG interfaces) */
+#endif
     EMB_CHECK_EQ_INT(embi_bind_iface_for_tag_cached(EMBI_NS_SVG, EMBI_ATOM_div), EMBI_IF_SVGElement);
     EMB_CHECK_EQ_INT(embi_bind_iface_for_tag_cached(EMBI_NS_HTML, EMBI_ATOM_div), EMBI_IF_HTMLDivElement);
     /* through the bindings */
+#if EMBER_SVG
+#define SVG_SVG_IFACE "SVGSVGElement"
+#else
+#define SVG_SVG_IFACE "SVGElement"
+#endif
     env e;
     env_init(&e, false);
     EMB_CHECK(js_true(&e, "var ok = true; for (var i = 0; i < 3; i++) {"
                           " ok = ok && document.createElement('div') instanceof HTMLDivElement"
                           " && document.createElementNS('http://www.w3.org/2000/svg', 'div') instanceof SVGElement"
                           " && !(document.createElementNS('http://www.w3.org/2000/svg', 'div') instanceof HTMLElement)"
-                          " && document.createElementNS('http://www.w3.org/2000/svg', 'svg') instanceof SVGSVGElement"
+                          " && document.createElementNS('http://www.w3.org/2000/svg', 'svg') instanceof " SVG_SVG_IFACE
                           " && document.createElementNS(null, 'div').constructor === Element"
                           " && document.createElement('zunknown') instanceof HTMLUnknownElement; } ok"));
+#undef SVG_SVG_IFACE
     env_done(&e);
 }
 

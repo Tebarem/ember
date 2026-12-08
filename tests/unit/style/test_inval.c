@@ -595,9 +595,9 @@ EMB_TEST(custom_property_drag_frees_the_maps_it_leaves)
     }
     embi_style_stats b;
     embi_style_engine_stats(f.eng, &b);
-    SDL_Log("custom maps %u -> %u, map bytes %zu -> %zu, arena %zu -> %zu (%.0f bytes per value)", a.custom_maps,
-            b.custom_maps, a.bytes, b.bytes, a.arena_bytes, b.arena_bytes,
-            (double)(b.arena_bytes - a.arena_bytes) / n);
+    SDL_Log("custom maps %u -> %u, map bytes %llu -> %llu, arena %llu -> %llu (%.0f bytes per value)", a.custom_maps,
+            b.custom_maps, (unsigned long long)a.bytes, (unsigned long long)b.bytes, (unsigned long long)a.arena_bytes,
+            (unsigned long long)b.arena_bytes, (double)(b.arena_bytes - a.arena_bytes) / n);
     EMB_CHECK(b.custom_maps <= a.custom_maps);
     EMB_CHECK(b.bytes <= a.bytes + 1024);
     EMB_CHECK(embi_incr_verify_failures() == base_fail);
@@ -674,8 +674,9 @@ EMB_TEST(custom_property_drag_keeps_the_engine_memory_bounded)
         arena2 = arena;
     }
     kept2 = drag_kept(&f, &maps2);
-    SDL_Log("arena %zu -> %zu -> %zu (%.0f bytes per value), kept %zu -> %zu, custom maps kept %u -> %u", arena0, arena1, arena2,
-            (double)(arena2 - arena0) / (2 * n - 64), kept1, kept2, maps1, maps2);
+    SDL_Log("arena %llu -> %llu -> %llu (%.0f bytes per value), kept %llu -> %llu, custom maps kept %u -> %u",
+            (unsigned long long)arena0, (unsigned long long)arena1, (unsigned long long)arena2,
+            (double)(arena2 - arena0) / (2 * n - 64), (unsigned long long)kept1, (unsigned long long)kept2, maps1, maps2);
     EMB_CHECK(arena1 == arena0); /* 7 KB per value before VARMEM */
     EMB_CHECK(arena2 == arena0);
     EMB_CHECK(kept2 <= kept1 + 1024);

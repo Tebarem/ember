@@ -306,6 +306,9 @@ static outcome run(bool retained, const int32_t (*r)[4], uint32_t n, bool raw)
 static void check_sparse(bool retained, const int32_t (*r)[4])
 {
     const outcome o = run(retained, r, 2, false);
+    if (emb_test_cur_skip != nullptr) {
+        return; /* no GPU device */
+    }
     EMB_CHECK_EQ_INT((int)o.rects, 2);
     EMB_CHECK_EQ_INT((int)o.inside_differs, 0);
     EMB_CHECK_EQ_INT((int)o.outside_differs, 0);
@@ -331,6 +334,9 @@ EMB_TEST(three_sparse_rects_cost_three_draws_per_batch)
 {
     static const int32_t R[3][4] = {{4, 4, 60, 50}, {170, 100, 236, 150}, {170, 4, 236, 30}};
     const outcome o = run(false, R, 3, false);
+    if (emb_test_cur_skip != nullptr) {
+        return; /* no GPU device */
+    }
     EMB_CHECK_EQ_INT((int)o.rects, 3);
     EMB_CHECK_EQ_INT((int)o.inside_differs, 0);
     EMB_CHECK_EQ_INT((int)o.outside_differs, 0);
@@ -343,6 +349,9 @@ EMB_TEST(sparse_rects_that_save_few_pixels_are_drawn_over_the_box)
     /* The rects leave out little of their box (under a quarter of the view): one draw per batch is cheaper than a draw per rect. */
     static const int32_t R[2][4] = {{4, 4, 20, 20}, {40, 30, 56, 46}};
     const outcome o = run(false, R, 2, true);
+    if (emb_test_cur_skip != nullptr) {
+        return; /* no GPU device */
+    }
     EMB_CHECK_EQ_INT((int)o.inside_differs, 0);
     EMB_CHECK_EQ_INT((int)o.outside_differs, 0);
     EMB_CHECK_EQ_INT((int)o.got.draw_calls, (int)o.got.batches);
@@ -353,6 +362,9 @@ EMB_TEST(rects_that_cover_most_of_their_box_are_drawn_over_the_box)
     /* Two rects side by side with a 2 px gap: 98% of the box. */
     static const int32_t R[2][4] = {{4, 4, 100, 100}, {102, 4, 200, 100}};
     const outcome o = run(false, R, 2, true);
+    if (emb_test_cur_skip != nullptr) {
+        return; /* no GPU device */
+    }
     EMB_CHECK_EQ_INT((int)o.rects, 2);
     EMB_CHECK_EQ_INT((int)o.inside_differs, 0);
     EMB_CHECK_EQ_INT((int)o.outside_differs, 0);
@@ -370,6 +382,9 @@ EMB_TEST(more_rects_than_the_renderer_takes_are_drawn_over_the_box)
         r[i][3] = r[i][1] + 6;
     }
     const outcome o = run(false, r, 12, true);
+    if (emb_test_cur_skip != nullptr) {
+        return; /* no GPU device */
+    }
     EMB_CHECK_EQ_INT((int)o.rects, 12);
     EMB_CHECK_EQ_INT((int)o.inside_differs, 0);
     EMB_CHECK_EQ_INT((int)o.outside_differs, 0);
@@ -382,6 +397,9 @@ EMB_TEST(overlapping_rects_are_joined_and_not_drawn_twice)
      * separately, the block would be blended twice. The two are joined: two rects, two draws per batch. */
     static const int32_t R[3][4] = {{0, 100, 80, 150}, {40, 120, 120, 160}, {200, 2, 236, 30}};
     const outcome o = run(false, R, 3, true);
+    if (emb_test_cur_skip != nullptr) {
+        return; /* no GPU device */
+    }
     EMB_CHECK_EQ_INT((int)o.inside_differs, 0);
     EMB_CHECK_EQ_INT((int)o.outside_differs, 0);
     EMB_CHECK_EQ_INT((int)o.got.draw_calls, (int)(2 * o.got.batches));

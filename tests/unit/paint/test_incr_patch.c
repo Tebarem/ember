@@ -67,9 +67,7 @@ static bool equals_full(ph *h, const embi_dl *got, uint32_t len)
     embi_dl_init(&fresh);
     embi_paint_document(&fresh, h->eng, h->doc, &cfg);
     /* got may carry items after its page (the caller's scrollbars): compare the page */
-    embi_dl page;
-    embi_dl_init(&page);
-    page = *got;
+    embi_dl page = *got; /* (a view of got: not initialised, which would allocate its sentinels, and not freed) */
     page.items.len = len;
     bool eq = fresh.own_runs.len > 0 ? same_loose(&page, len, &fresh) : embi_dl_equal(&page, &fresh);
     embi_dl_free(&fresh);
