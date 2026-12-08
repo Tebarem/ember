@@ -296,14 +296,20 @@ EMB_TEST(transitionend_still_fires_after_frames_without_a_restyle)
     emb_view *v = nullptr;
     OPEN_OR_SKIP(v, rt, g,
                  "<style>body{margin:0} #a{position:absolute;left:10px;top:10px;width:60px;height:30px;background:#36c;"
-                 "opacity:1;transform:translateX(0);transition:transform 300ms linear,opacity 300ms linear}"
+                 "opacity:1;transform:translateX(0);transition:transform 1500ms linear,opacity 1500ms linear}"
                  " .go #a{opacity:.5;transform:translateX(100px)}</style><div id=a>a</div>");
     (void)run(v, "window.ev = []; ['transitionrun','transitionstart','transitionend'].forEach(function (t) {"
                  "document.addEventListener(t, function (e) { ev.push(t + ':' + e.propertyName); }); }); true");
     EMB_CHECK(strcmp(run(v, "document.body.className = 'go'; true"), "true") == 0);
     const uint32_t patches0 = embi_doc_comp_patches(v->doc);
-    for (int i = 0; i < 30; i++) {
+    /* Step frames until both transitionend events have arrived, with a cap; the count is read every few frames. Real sleeps
+     * can run long on a slow host, so the transitions are long enough that the frames still cover them. */
+    bool ended = false;
+    for (int i = 0; i < 400 && !ended; i++) {
         frame_after(v, 20);
+        if (i % 4 == 3) {
+            ended = strcmp(run(v, "ev.filter(function (e) { return e.indexOf('transitionend') === 0; }).length"), "2") == 0;
+        }
     }
     EMB_CHECK(embi_doc_comp_patches(v->doc) - patches0 >= 3);
     const char *ev = run(v, "ev.filter(function (e) { return e.indexOf('transitionend') === 0; }).sort().join(' ')");

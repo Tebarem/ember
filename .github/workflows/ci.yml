@@ -23,7 +23,8 @@ jobs:
   build-and-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # The ASan test step takes 35 to 70 minutes on hosted runners, so that entry gets a longer limit (its matrix `timeout`).
+    timeout-minutes: ${{ matrix.timeout || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -54,6 +55,7 @@ jobs:
             cc: clang-19
             build_type: Debug
             sanitize: ON
+            timeout: 120
             shell: bash
             slang_asset: slang-2026.10.2-linux-x86_64.tar.gz
           - name: macos-15-llvm-clang
