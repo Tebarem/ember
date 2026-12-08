@@ -37,6 +37,7 @@ typedef struct embi_cimage embi_cimage;
 typedef struct embi_cgrad embi_cgrad;
 typedef struct embi_cpattern embi_cpattern;
 typedef struct embi_canvas_gpu embi_canvas_gpu;
+typedef struct embi_rec embi_rec; /* gpu/rec.h */
 typedef struct embi_text embi_text;
 
 #if !EMBER_CANVAS
@@ -67,6 +68,11 @@ static inline void embi_canvas_gpu_flush(embi_canvas_gpu *g, void *cmd)
 {
     (void)g;
     (void)cmd;
+}
+static inline void embi_canvas_gpu_flush_rec(embi_canvas_gpu *g, embi_rec *rec)
+{
+    (void)g;
+    (void)rec;
 }
 static inline void embi_canvas_gpu_trim(embi_canvas_gpu *g, uint64_t now_ms)
 {
@@ -329,6 +335,9 @@ void embi_canvas_flush(embi_canvas *cv);
 void embi_canvas_gpu_destroy(embi_canvas_gpu *g);
 /* Draws the pending commands of every canvas into their textures, recording into cmd (an SDL_GPUCommandBuffer). */
 void embi_canvas_gpu_flush(embi_canvas_gpu *g, void *cmd);
+/* The same, recording into a recording (gpu/rec.h): the passes reserve their descriptors, so an owned recording moves to a new
+ * command buffer when the one it holds is full. */
+void embi_canvas_gpu_flush_rec(embi_canvas_gpu *g, embi_rec *rec);
 /* The backing texture of the canvas (SDL_GPUTexture *) and its size, for drawing it as an image; nullptr when none. */
 void *embi_canvas_gpu_texture(embi_canvas_gpu *g, const void *key, uint32_t *w, uint32_t *h);
 /* Bytes of the canvases' textures (the spare ones included). */

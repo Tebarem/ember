@@ -25,6 +25,7 @@
 
 #include "gpu/atlas.h"
 #include "gpu/gpu.h"
+#include "gpu/rec.h"
 #include "gpu/render_types.h"
 
 typedef struct embi_renderer embi_renderer;
@@ -337,6 +338,11 @@ void embi_renderer_text_keep_stats(const embi_renderer *r, embi_text_keep_stats 
  * cap is logged and drawn with nothing in it (it is still cleared when clear is true). */
 void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target, bool clear,
                     uint32_t clear_rgba);
+/* The same, recording into a recording (gpu/rec.h), which is what to use where the frame can be large: the descriptors the
+ * frame's draws take are reserved first, and when they do not fit the command buffer of an owned recording on a device with
+ * a budget per command buffer, the frame continues in a new one (its render pass is split, the clear is applied once).
+ * embi_frame_end records into a command buffer of the caller as it is, without a split. */
+void embi_frame_end_rec(embi_frame *f, embi_rec *rec, SDL_GPUTexture *target, bool clear, uint32_t clear_rgba);
 
 /* Blending of the prims recorded from now on (R4c, the composite of a mask layer). EMBI_BLEND_OVER is the premultiplied
  * source-over of every other prim. EMBI_BLEND_DSTIN multiplies what is in the target by the alpha of the prim (out = dst *

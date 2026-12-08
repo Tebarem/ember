@@ -53,6 +53,13 @@ typedef struct embi_gpu_counters {
     uint32_t draws;
     uint32_t blits;
     uint64_t upload_bytes; /* written into transfer buffers for upload */
+    uint32_t pipeline_binds; /* graphics pipelines bound (the blit's included) */
+    uint32_t sampler_tables; /* tables of fragment samplers a descriptor-heap backend writes for the draws */
+    uint32_t sampler_descs;  /* descriptors those tables take in the sampler heap */
+    uint32_t view_descs;     /* descriptors the draws take in the view heap (sampled textures and storage buffers) */
+    uint32_t cmds;           /* command buffers a recording submitted on its own (see rec.h) */
+    uint32_t peak_sampler_descs; /* the most sampler descriptors one command buffer took */
+    uint32_t peak_view_descs;    /* the most view descriptors one command buffer took */
 } embi_gpu_counters;
 
 extern embi_gpu_counters embi_gpu_ctr_;
@@ -65,13 +72,13 @@ static inline SDL_GPURenderPass *embi_gpu_begin_render_pass(SDL_GPUCommandBuffer
                                                             const SDL_GPUColorTargetInfo *ct, Uint32 n,
                                                             const SDL_GPUDepthStencilTargetInfo *ds)
 {
-    SDL_GPURenderPass *p = SDL_BeginGPURenderPass(cmd, ct, n, ds);
+    SDL_GPURenderPass *p = cmd != nullptr ? SDL_BeginGPURenderPass(cmd, ct, n, ds) : nullptr;
     embi_gpu_ctr_.render_passes += p != nullptr;
     return p;
 }
 static inline SDL_GPUCopyPass *embi_gpu_begin_copy_pass(SDL_GPUCommandBuffer *cmd)
 {
-    SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUCopyPass *p = cmd != nullptr ? SDL_BeginGPUCopyPass(cmd) : nullptr;
     embi_gpu_ctr_.copy_passes += p != nullptr;
     return p;
 }
@@ -92,6 +99,10 @@ static inline void embi_gpu_blit(SDL_GPUCommandBuffer *cmd, const SDL_GPUBlitInf
 {
     SDL_BlitGPUTexture(cmd, info);
     embi_gpu_ctr_.blits++;
+    embi_gpu_ctr_.pipeline_binds++;
+    embi_gpu_ctr_.sampler_tables++;
+    embi_gpu_ctr_.sampler_descs++;
+    embi_gpu_ctr_.view_descs++;
 }
 static inline void embi_gpu_count_upload(size_t bytes)
 {

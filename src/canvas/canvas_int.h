@@ -299,6 +299,8 @@ void cgpu_attach(embi_canvas *cv);
 void cgpu_detach(embi_canvas *cv);
 /* Draws the pending commands (cmd: an SDL_GPUCommandBuffer, or nullptr to record into one of its own and wait). */
 void cgpu_flush_canvas(embi_canvas *cv, void *cmd);
+/* The same into a recording (an embi_rec *, gpu/rec.h), or into one of its own (submitted) when rec is nullptr. */
+void cgpu_flush_canvas_rec(embi_canvas *cv, embi_rec *rec);
 bool cgpu_read(embi_canvas *cv, int32_t x, int32_t y, uint32_t w, uint32_t h, uint8_t *out);
 void cgpu_release_image(embi_cimage *im);
 

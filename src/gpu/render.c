@@ -9,6 +9,7 @@
 
 #include "gpu/atlas.h"
 #include "gpu/glyph.h"
+#include "gpu/rec.h"
 #include "gpu/scene.h"
 #include "gpu/slug.h"
 
@@ -2565,15 +2566,92 @@ static SDL_GPUTexture *embi_batch_texture(const embi_renderer *r, uint32_t slot)
     return tex != nullptr ? tex : r->blank;
 }
 
-static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target, bool clear,
+static void embi_frame_end_scene(embi_frame *f, embi_rec *rec, SDL_GPUTexture *target, bool clear,
                                  uint32_t clear_rgba);
+
+/* What the draw of one batch pass takes at most in the descriptor heaps of a Direct3D 12 command buffer: the main pipeline's
+ * samplers (and their textures) and its vertex and fragment storage buffers, all written again. */
+#define EMBI_PASS_SAMPLERS (EMBI_DRAW_TEXS + 1u)
+#define EMBI_PASS_VSBUFS 6u
+#define EMBI_PASS_FSBUFS 8u
+#define EMBI_PASS_VIEWS (EMBI_PASS_SAMPLERS + EMBI_PASS_VSBUFS + EMBI_PASS_FSBUFS)
+
+/* The pipeline passes of the batches: an LCD batch is drawn once per color channel. An upper bound: the three-pass pipelines
+ * may not exist (then the batch takes one). */
+static uint32_t embi_batch_passes(const embi_batch *b)
+{
+    return b->pipe == EMBI_PIPE_LCD ? 3u : 1u;
+}
+
+/* Reserves the descriptors of the frame's batches on the recording (with no pass open). Returns true when the frame is
+ * recorded as it is, and false when it is larger than a command buffer of the recording and must be drawn in pieces, with
+ * *split telling whether the recording can do that (an owned one; a host command buffer records on past the budget). */
+static bool embi_frame_reserve(const embi_renderer *r, embi_rec *rec, bool *split)
+{
+    *split = false;
+    if (!embi_rec_limited(rec)) {
+        return true;
+    }
+    uint32_t passes = 0;
+    for (uint32_t i = 0; i < r->batches.len; i++) {
+        passes += embi_batch_passes(&r->batches.data[i]);
+    }
+    if (embi_rec_reserve(rec, passes * EMBI_PASS_SAMPLERS, passes * EMBI_PASS_VIEWS)) {
+        return true;
+    }
+    *split = embi_rec_can_split(rec);
+    return false;
+}
+
+/* Begins the render pass of a frame on the recording, with the viewport and scissor of the frame. */
+static SDL_GPURenderPass *embi_frame_pass_begin(const embi_frame *f, embi_rec *rec, const SDL_GPUColorTargetInfo *color,
+                                                bool whole)
+{
+    SDL_GPURenderPass *pass = embi_rec_begin_render_pass(rec, color, 1, nullptr);
+    if (pass == nullptr) {
+        embi_log_error("render: SDL_BeginGPURenderPass failed: %s", SDL_GetError());
+        return nullptr;
+    }
+    if (!whole) {
+        const SDL_GPUViewport vp = {(float)f->tx, (float)f->ty, (float)f->w, (float)f->h, 0.0f, 1.0f};
+        SDL_SetGPUViewport(pass, &vp);
+    }
+    if (f->region) {
+        const SDL_Rect sr = {f->tx + f->damage.x, f->ty + f->damage.y, f->damage.w, f->damage.h};
+        SDL_SetGPUScissor(pass, &sr);
+    } else if (!whole) {
+        const SDL_Rect sr = {f->tx, f->ty, (int)f->w, (int)f->h};
+        SDL_SetGPUScissor(pass, &sr);
+    }
+    return pass;
+}
+
+/* A frame larger than a command buffer goes on in a new one: the pass ends, the recording submits and starts again, and the
+ * pass begins over what was drawn (loaded, never cleared again) with the viewport and scissor of the frame. Every binding
+ * of the pass is gone; the caller binds again. nullptr when the pass could not begin. */
+static SDL_GPURenderPass *embi_frame_pass_continue(const embi_frame *f, embi_rec *rec, SDL_GPURenderPass *pass,
+                                                   SDL_GPUColorTargetInfo *color, bool whole, uint32_t samplers,
+                                                   uint32_t views)
+{
+    embi_rec_end_render_pass(rec, pass);
+    (void)embi_rec_reserve(rec, samplers, views);
+    color->load_op = SDL_GPU_LOADOP_LOAD;
+    return embi_frame_pass_begin(f, rec, color, whole);
+}
 
 void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target, bool clear,
                     uint32_t clear_rgba)
 {
+    embi_rec rec;
+    embi_rec_host(&rec, f->r->dev, cmd);
+    embi_frame_end_rec(f, &rec, target, clear, clear_rgba);
+}
+
+void embi_frame_end_rec(embi_frame *f, embi_rec *rec, SDL_GPUTexture *target, bool clear, uint32_t clear_rgba)
+{
     embi_renderer *r = f->r;
     if (f->scene != nullptr) {
-        embi_frame_end_scene(f, cmd, target, clear, clear_rgba);
+        embi_frame_end_scene(f, rec, target, clear, clear_rgba);
         return;
     }
     embi_renderer_warm_wait(r); /* the buffers below are the thread's until it is done */
@@ -2589,7 +2667,7 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
         r->last_draws = 0;
         return;
     }
-    if (!r->frame_open || cmd == nullptr || target == nullptr) {
+    if (!r->frame_open || (rec->cmd == nullptr && !rec->owned) || target == nullptr) {
         embi_log_error("render: embi_frame_end: no open frame, or no command buffer or target");
         r->frame_open = false;
         return;
@@ -2611,8 +2689,8 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
     /* Slug blobs built this frame go up even when nothing is drawn, so the cache never names a
      * blob that did not reach the GPU. */
     if (f->region && (f->damage.w <= 0 || f->damage.h <= 0)) {
-        if (embi_slug_upload(r->slug, cmd)) {
-            (void)embi_glyph_flush(r->glyphs, cmd, embi_slug_buffer(r->slug)); /* the cells go up with their blobs */
+        if (embi_slug_upload(r->slug, embi_rec_cmd(rec))) {
+            (void)embi_glyph_flush_rec(r->glyphs, rec, embi_slug_buffer(r->slug)); /* the cells go up with their blobs */
         } else {
             embi_glyph_reset(r->glyphs); /* the new cells' blobs did not go up */
         }
@@ -2631,18 +2709,22 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
 
     /* The blobs go up first, in their own copy pass, so the outline prims know whether they can
      * draw. Growth of the slug buffer happens here too. */
-    const bool slug_ok = embi_slug_upload(r->slug, cmd);
+    const bool slug_ok = embi_slug_upload(r->slug, embi_rec_cmd(rec));
     if (!slug_ok) {
         embi_frame_hide_outlines(f, false);
         /* The blobs of the cells added this frame did not go up either: the cache drops its cells, and so must the
          * frame. */
         embi_glyph_reset(r->glyphs);
         embi_frame_hide_outlines(f, true);
-    } else if (!embi_glyph_flush(r->glyphs, cmd, embi_slug_buffer(r->slug))) {
+    } else if (!embi_glyph_flush_rec(r->glyphs, rec, embi_slug_buffer(r->slug))) {
         embi_frame_hide_outlines(f, true); /* the cache dropped its cells (logged) */
     }
 
     embi_build_batches(r);
+    /* From here to the end of the frame's render pass, only this frame records. When what it can draw does not fit the
+     * command buffer, an owned recording continues in a new one and the pass is split (see the draw loop). */
+    bool split;
+    (void)embi_frame_reserve(r, rec, &split);
     const uint32_t nb = r->batches.len;
     const uint32_t np = f->prims.len;
     const uint32_t nx = f->xforms.len;
@@ -2762,11 +2844,11 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
      * draws. */
     for (uint32_t i = 0; i < f->texs.len; i++) {
         const embi_tex_ref *t = &embi_vec_at(&f->texs, i);
-        if (t->owner != nullptr && !embi_atlas_flush(t->owner, cmd)) {
+        if (t->owner != nullptr && !embi_atlas_flush(t->owner, embi_rec_cmd(rec))) {
             embi_log_error("render: embi_frame_end: an atlas upload or growth copy failed");
         }
     }
-    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(embi_rec_cmd(rec));
     if (cp == nullptr) {
         embi_log_error("render: SDL_BeginGPUCopyPass failed: %s", SDL_GetError());
         r->last_draws = 0;
@@ -2855,7 +2937,7 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
         }
     }
     const float a = (float)((clear_rgba >> 24) & 255u) / 255.0f;
-    const SDL_GPUColorTargetInfo color = {
+    SDL_GPUColorTargetInfo color = {
         .texture = target,
         .clear_color =
             {
@@ -2868,22 +2950,10 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
         .load_op = (clear && !f->region && whole) ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
         .store_op = SDL_GPU_STOREOP_STORE,
     };
-    SDL_GPURenderPass *pass = embi_gpu_begin_render_pass(cmd, &color, 1, nullptr);
+    SDL_GPURenderPass *pass = embi_frame_pass_begin(f, rec, &color, whole);
     if (pass == nullptr) {
-        embi_log_error("render: SDL_BeginGPURenderPass failed: %s", SDL_GetError());
         r->last_draws = 0;
         return;
-    }
-    if (!whole) {
-        const SDL_GPUViewport vp = {(float)f->tx, (float)f->ty, (float)f->w, (float)f->h, 0.0f, 1.0f};
-        SDL_SetGPUViewport(pass, &vp);
-    }
-    if (f->region) {
-        const SDL_Rect sr = {f->tx + f->damage.x, f->ty + f->damage.y, f->damage.w, f->damage.h};
-        SDL_SetGPUScissor(pass, &sr);
-    } else if (!whole) {
-        const SDL_Rect sr = {f->tx, f->ty, (int)f->w, (int)f->h};
-        SDL_SetGPUScissor(pass, &sr);
     }
     const uint32_t nscissor = f->region && f->nrects >= 2u ? f->nrects : 1u; /* the draws of each batch */
     /* The slug buffer is bound in every batch. Until a blob exists the dummy stands in for it. */
@@ -2899,6 +2969,18 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
     SDL_GPUGraphicsPipeline *bound = nullptr;
     for (uint32_t i = 0; i < nb; i++) {
         const embi_batch *b = &embi_vec_at(&r->batches, i);
+        /* An LCD batch is drawn once per color channel; the others once. */
+        const bool lcd = b->pipe == EMBI_PIPE_LCD;
+        const bool three = lcd && r->lcd_pipeline[0] != nullptr;
+        const uint32_t passes = three ? 3u : 1u;
+        if (split && !embi_rec_fits(rec, passes * EMBI_PASS_SAMPLERS, passes * EMBI_PASS_VIEWS)) {
+            pass = embi_frame_pass_continue(f, rec, pass, &color, whole, passes * EMBI_PASS_SAMPLERS,
+                                            passes * EMBI_PASS_VIEWS);
+            if (pass == nullptr) {
+                break;
+            }
+            bound = nullptr;
+        }
         /* The window's textures at slots 0..ntex-1, the blank array in the others (never sampled), and the glyph cache's
          * atlas after them. */
         SDL_GPUTextureSamplerBinding ts[EMBI_DRAW_TEXS + 1];
@@ -2908,21 +2990,17 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
         }
         ts[EMBI_DRAW_TEXS].texture = glyph_tex;
         ts[EMBI_DRAW_TEXS].sampler = r->sampler;
-        SDL_BindGPUFragmentSamplers(pass, 0, ts, EMBI_DRAW_TEXS + 1);
+        embi_rec_bind_fragment_samplers(rec, pass, ts, EMBI_PASS_SAMPLERS);
         SDL_GPUBuffer *vs_bufs[6] = {r->prim_bufs.data[i].buf, r->xform_buf.buf, r->frame_buf.buf,
                                      r->lut_bufs.data[i].buf, r->border_buf.buf, r->slug_dummy.buf};
-        SDL_BindGPUVertexStorageBuffers(pass, 0, vs_bufs, 6);
-        /* An LCD batch is drawn once per color channel; the others once. */
-        const bool lcd = b->pipe == EMBI_PIPE_LCD;
-        const bool three = lcd && r->lcd_pipeline[0] != nullptr;
-        const uint32_t passes = three ? 3u : 1u;
+        embi_rec_bind_vertex_buffers(rec, pass, vs_bufs, EMBI_PASS_VSBUFS);
         for (uint32_t c = 0; c < passes; c++) {
             SDL_GPUGraphicsPipeline *pl = b->pipe == EMBI_PIPE_CLEAR ? r->clear_pipeline
                                           : three                   ? r->lcd_pipeline[c]
                                           : b->pipe == EMBI_PIPE_DSTIN && r->dstin_pipeline != nullptr ? r->dstin_pipeline
                                                                     : r->pipeline;
             if (pl != bound) {
-                SDL_BindGPUGraphicsPipeline(pass, pl);
+                embi_rec_bind_pipeline(rec, pass, pl, EMBI_PASS_SAMPLERS, EMBI_PASS_VSBUFS, EMBI_PASS_FSBUFS);
                 bound = pl;
             }
             /* Slot 0 on every backend. The shader numbers the buffers per target (bind.slang). */
@@ -2930,18 +3008,20 @@ void embi_frame_end(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *ta
                                          r->clip_buf.buf,          r->border_buf.buf,
                                          r->gradient_buf.buf,      r->stop_buf.buf,
                                          slug_buf,                 r->chan_buf[three ? c : 1].buf};
-            SDL_BindGPUFragmentStorageBuffers(pass, 0, fs_bufs, 8);
+            embi_rec_bind_fragment_buffers(rec, pass, fs_bufs, EMBI_PASS_FSBUFS);
             for (uint32_t k = 0; k < nscissor; k++) {
                 if (nscissor > 1u) {
                     const SDL_Rect sr = {f->tx + f->rects[k].x, f->ty + f->rects[k].y, f->rects[k].w, f->rects[k].h};
                     SDL_SetGPUScissor(pass, &sr);
                 }
-                embi_gpu_draw(pass, 6, b->count, 0, 0);
+                embi_rec_draw(rec, pass, 6, b->count, 0, 0);
                 draws++;
             }
         }
     }
-    SDL_EndGPURenderPass(pass);
+    if (pass != nullptr) {
+        embi_rec_end_render_pass(rec, pass);
+    }
     r->last_draws = draws;
     r->last_batches = r->batches.len;
     r->last_prims = f->prims.len;
@@ -3198,7 +3278,7 @@ static void embi_scene_build_batches(embi_renderer *r, const embi_frame *f)
     }
 }
 
-static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target, bool clear,
+static void embi_frame_end_scene(embi_frame *f, embi_rec *rec, SDL_GPUTexture *target, bool clear,
                                  uint32_t clear_rgba)
 {
     embi_renderer *r = f->r;
@@ -3216,7 +3296,7 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         embi_vec_clear(&f->order);
         return;
     }
-    if (!embi_aux_make(r) || cmd == nullptr || target == nullptr) {
+    if (!embi_aux_make(r) || (rec->cmd == nullptr && !rec->owned) || target == nullptr) {
         embi_log_error("render: embi_frame_end: no command buffer, target, sampler or blank texture");
         return;
     }
@@ -3228,7 +3308,8 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         embi_vec_clear(&f->order); /* an empty frame rather than a partial one (still cleared when asked) */
     }
     if (f->region && (f->damage.w <= 0 || f->damage.h <= 0)) {
-        if (!embi_slug_upload(r->slug, cmd) || !embi_glyph_flush(r->glyphs, cmd, embi_slug_buffer(r->slug))) {
+        if (!embi_slug_upload(r->slug, embi_rec_cmd(rec)) ||
+            !embi_glyph_flush_rec(r->glyphs, rec, embi_slug_buffer(r->slug))) {
             /* Cells whose blobs or coverage never reached the GPU: no chunk may keep them. */
             embi_glyph_reset(r->glyphs);
             embi_scene_clear(sc);
@@ -3263,7 +3344,7 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         f->order.data[0] = id;
     }
 
-    if (!embi_slug_upload(r->slug, cmd)) {
+    if (!embi_slug_upload(r->slug, embi_rec_cmd(rec))) {
         /* The blobs did not reach the GPU, so the chunks' outline prims cannot draw: nothing is drawn, and the scene is
          * rebuilt so that no chunk keeps prims that point at blobs that were never written. */
         embi_log_error("render: outline upload failed; the scene frame is dropped");
@@ -3272,7 +3353,7 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         r->scene_failed = true;
         return;
     }
-    if (!embi_glyph_flush(r->glyphs, cmd, embi_slug_buffer(r->slug))) {
+    if (!embi_glyph_flush_rec(r->glyphs, rec, embi_slug_buffer(r->slug))) {
         /* The cache dropped its cells (logged): the chunks that name them go too, and the caller draws the frame again
          * without the scene. */
         embi_scene_clear(sc);
@@ -3280,6 +3361,9 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         return;
     }
     embi_scene_build_batches(r, f);
+    /* As in embi_frame_end_rec: what the draws take is reserved before anything of the frame is recorded. */
+    bool split;
+    (void)embi_frame_reserve(r, rec, &split);
     const uint32_t nb = r->batches.len;
     uint32_t pipes = 0;
     for (uint32_t i = 0; i < nb; i++) {
@@ -3355,12 +3439,12 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         const embi_batch *b = &r->batches.data[i];
         for (uint32_t k = 0; k < b->ntex; k++) {
             const embi_tex_ref *t = embi_scene_texture(sc, b->texs[k]);
-            if (t != nullptr && t->owner != nullptr && !embi_atlas_flush(t->owner, cmd)) {
+            if (t != nullptr && t->owner != nullptr && !embi_atlas_flush(t->owner, embi_rec_cmd(rec))) {
                 embi_log_error("render: embi_frame_end: an atlas upload or growth copy failed");
             }
         }
     }
-    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(embi_rec_cmd(rec));
     if (cp == nullptr) {
         embi_log_error("render: SDL_BeginGPUCopyPass failed: %s", SDL_GetError());
         embi_scene_dirty_all(sc); /* the writes above never reach the GPU */
@@ -3416,7 +3500,7 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
     /* A frame that covers the whole target has no offset; any other frame draws into a rectangle of it (as embi_frame_end). */
     const bool whole = f->tx == 0 && f->ty == 0 && f->tex_w == f->w && f->tex_h == f->h;
     const float a = (float)((clear_rgba >> 24) & 255u) / 255.0f;
-    const SDL_GPUColorTargetInfo color = {
+    SDL_GPUColorTargetInfo color = {
         .texture = target,
         .clear_color = {.r = (float)(clear_rgba & 255u) / 255.0f * a,
                         .g = (float)((clear_rgba >> 8) & 255u) / 255.0f * a,
@@ -3425,21 +3509,9 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         .load_op = (clear && !f->region && whole) ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
         .store_op = SDL_GPU_STOREOP_STORE,
     };
-    SDL_GPURenderPass *pass = embi_gpu_begin_render_pass(cmd, &color, 1, nullptr);
+    SDL_GPURenderPass *pass = embi_frame_pass_begin(f, rec, &color, whole);
     if (pass == nullptr) {
-        embi_log_error("render: SDL_BeginGPURenderPass failed: %s", SDL_GetError());
         return;
-    }
-    if (!whole) {
-        const SDL_GPUViewport vp = {(float)f->tx, (float)f->ty, (float)f->w, (float)f->h, 0.0f, 1.0f};
-        SDL_SetGPUViewport(pass, &vp);
-    }
-    if (f->region) {
-        const SDL_Rect sr = {f->tx + f->damage.x, f->ty + f->damage.y, f->damage.w, f->damage.h};
-        SDL_SetGPUScissor(pass, &sr);
-    } else if (!whole) {
-        const SDL_Rect sr = {f->tx, f->ty, (int)f->w, (int)f->h};
-        SDL_SetGPUScissor(pass, &sr);
     }
     const uint32_t nscissor = f->region && f->nrects >= 2u ? f->nrects : 1u; /* the draws of each batch */
     SDL_GPUBuffer *slug_buf = embi_slug_buffer(r->slug);
@@ -3458,6 +3530,16 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
     SDL_GPUGraphicsPipeline *bound = nullptr;
     for (uint32_t i = 0; i < nb; i++) {
         const embi_batch *b = &r->batches.data[i];
+        const bool three = b->pipe == EMBI_PIPE_LCD && r->lcd_pipeline[0] != nullptr;
+        const uint32_t passes = three ? 3u : 1u;
+        if (split && !embi_rec_fits(rec, passes * EMBI_PASS_SAMPLERS, passes * EMBI_PASS_VIEWS)) {
+            pass = embi_frame_pass_continue(f, rec, pass, &color, whole, passes * EMBI_PASS_SAMPLERS,
+                                            passes * EMBI_PASS_VIEWS);
+            if (pass == nullptr) {
+                break;
+            }
+            bound = nullptr;
+        }
         SDL_GPUTextureSamplerBinding ts[EMBI_DRAW_TEXS + 1];
         for (uint32_t k = 0; k < EMBI_DRAW_TEXS; k++) {
             ts[k].texture = embi_scene_batch_texture(r, k < b->ntex ? b->texs[k] : EMBI_NO_TEX);
@@ -3465,18 +3547,16 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
         }
         ts[EMBI_DRAW_TEXS].texture = glyph_tex;
         ts[EMBI_DRAW_TEXS].sampler = r->sampler;
-        SDL_BindGPUFragmentSamplers(pass, 0, ts, EMBI_DRAW_TEXS + 1);
+        embi_rec_bind_fragment_samplers(rec, pass, ts, EMBI_PASS_SAMPLERS);
         SDL_GPUBuffer *vs_bufs[6] = {sprims, sxf, r->frame_buf.buf, r->lut_bufs.data[i].buf, sbd, r->run_buf.buf};
-        SDL_BindGPUVertexStorageBuffers(pass, 0, vs_bufs, 6);
-        const bool three = b->pipe == EMBI_PIPE_LCD && r->lcd_pipeline[0] != nullptr;
-        const uint32_t passes = three ? 3u : 1u;
+        embi_rec_bind_vertex_buffers(rec, pass, vs_bufs, EMBI_PASS_VSBUFS);
         for (uint32_t c = 0; c < passes; c++) {
             SDL_GPUGraphicsPipeline *pl = b->pipe == EMBI_PIPE_CLEAR ? r->clear_pipeline
                                           : three                   ? r->lcd_pipeline[c]
                                           : b->pipe == EMBI_PIPE_DSTIN && r->dstin_pipeline != nullptr ? r->dstin_pipeline
                                                                     : r->pipeline;
             if (pl != bound) {
-                SDL_BindGPUGraphicsPipeline(pass, pl);
+                embi_rec_bind_pipeline(rec, pass, pl, EMBI_PASS_SAMPLERS, EMBI_PASS_VSBUFS, EMBI_PASS_FSBUFS);
                 bound = pl;
             }
             SDL_GPUBuffer *fs_bufs[8] = {sprims,
@@ -3487,19 +3567,21 @@ static void embi_frame_end_scene(embi_frame *f, SDL_GPUCommandBuffer *cmd, SDL_G
                                          embi_scene_buffer(sc, EMBI_SB_STOPS),
                                          slug_buf,
                                          r->chan_buf[three ? c : 1].buf};
-            SDL_BindGPUFragmentStorageBuffers(pass, 0, fs_bufs, 8);
+            embi_rec_bind_fragment_buffers(rec, pass, fs_bufs, EMBI_PASS_FSBUFS);
             for (uint32_t k = 0; k < nscissor; k++) {
                 if (nscissor > 1u) {
                     const SDL_Rect sr = {f->tx + f->rects[k].x, f->ty + f->rects[k].y, f->rects[k].w, f->rects[k].h};
                     SDL_SetGPUScissor(pass, &sr);
                 }
-                embi_gpu_draw(pass, 6, b->count, 0, 0);
+                embi_rec_draw(rec, pass, 6, b->count, 0, 0);
                 draws++;
             }
         }
         prims += b->count;
     }
-    SDL_EndGPURenderPass(pass);
+    if (pass != nullptr) {
+        embi_rec_end_render_pass(rec, pass);
+    }
     r->last_draws = draws;
     r->last_batches = nb;
     r->last_prims = prims;

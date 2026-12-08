@@ -113,7 +113,9 @@ static embi_gfx_stats draw_full(host *h)
     embi_damage_set_full(&dm, v->dev_w, v->dev_h, 1);
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(h->dev);
     if (cmd != nullptr) {
-        EMB_CHECK(embi_gfx_draw(v->gfx, cmd, &t, &v->dl[v->cur], &dm, embi_doc_group_mode, &gs));
+        embi_rec rec;
+        embi_rec_host(&rec, h->dev, cmd);
+        EMB_CHECK(embi_gfx_draw(v->gfx, &rec, &t, &v->dl[v->cur], &dm, embi_doc_group_mode, &gs));
         submit_wait(h, cmd);
     }
     embi_damage_free(&dm);
@@ -139,7 +141,9 @@ static embi_gfx_stats draw_rect(host *h, const float r[4])
     embi_damage_set_page_rects(&dm, rr, 1, v->scale, v->dev_w, v->dev_h);
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(h->dev);
     if (cmd != nullptr) {
-        EMB_CHECK(embi_gfx_draw(v->gfx, cmd, &t, &v->dl[v->cur], &dm, embi_doc_group_mode, &gs));
+        embi_rec rec;
+        embi_rec_host(&rec, h->dev, cmd);
+        EMB_CHECK(embi_gfx_draw(v->gfx, &rec, &t, &v->dl[v->cur], &dm, embi_doc_group_mode, &gs));
         submit_wait(h, cmd);
     }
     embi_damage_free(&dm);

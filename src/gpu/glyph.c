@@ -511,12 +511,16 @@ static bool embi_glyph_bufs_ensure(embi_glyph_cache *c, uint32_t n)
     return true;
 }
 
-static bool embi_glyph_flush_do(embi_glyph_cache *c, SDL_GPUCommandBuffer *cmd, SDL_GPUBuffer *slug_buf)
+static bool embi_glyph_flush_do(embi_glyph_cache *c, embi_rec *rec, SDL_GPUBuffer *slug_buf)
 {
     const uint32_t n = c->pending.len;
     if (n == 0 && (c->tex == nullptr || c->tex_side >= c->side)) {
         return true;
     }
+    /* The cell pass writes three view descriptors (its storage buffers); an owned recording moves to a new command buffer
+     * first when this one is full. */
+    (void)embi_rec_reserve(rec, 0, 3);
+    SDL_GPUCommandBuffer *cmd = embi_rec_cmd(rec);
     if (cmd == nullptr || (n > 0 && (slug_buf == nullptr || c->pipe == nullptr))) {
         return false;
     }
@@ -571,19 +575,34 @@ static bool embi_glyph_flush_do(embi_glyph_cache *c, SDL_GPUCommandBuffer *cmd, 
         .load_op = SDL_GPU_LOADOP_LOAD,
         .store_op = SDL_GPU_STOREOP_STORE,
     };
-    SDL_GPURenderPass *pass = c->fault == 3 ? nullptr : embi_gpu_begin_render_pass(cmd, &ct, 1, nullptr);
+    SDL_GPURenderPass *pass = c->fault == 3 ? nullptr : embi_rec_begin_render_pass(rec, &ct, 1, nullptr);
     if (pass == nullptr) {
         return false;
     }
-    SDL_BindGPUGraphicsPipeline(pass, c->pipe);
-    SDL_BindGPUVertexStorageBuffers(pass, 0, &c->buf, 1);
+    embi_rec_bind_pipeline(rec, pass, c->pipe, 0, 1, 2);
+    embi_rec_bind_vertex_buffers(rec, pass, &c->buf, 1);
     SDL_GPUBuffer *fs[2] = {c->buf, slug_buf};
-    SDL_BindGPUFragmentStorageBuffers(pass, 0, fs, 2);
-    embi_gpu_draw(pass, 6, n, 0, 0);
-    SDL_EndGPURenderPass(pass);
+    embi_rec_bind_fragment_buffers(rec, pass, fs, 2);
+    embi_rec_draw(rec, pass, 6, n, 0, 0);
+    embi_rec_end_render_pass(rec, pass);
     c->st.rendered = n;
     embi_vec_clear(&c->pending);
     return true;
+}
+
+bool embi_glyph_flush_rec(embi_glyph_cache *c, embi_rec *rec, SDL_GPUBuffer *slug_buf)
+{
+    if (c == nullptr) {
+        return true;
+    }
+    c->st.rendered = 0;
+    const bool ok = embi_glyph_flush_do(c, rec, slug_buf);
+    c->fault = 0;
+    if (!ok) {
+        embi_log_error("render: the glyph cache could not render its cells; they are dropped");
+        embi_glyph_reset(c);
+    }
+    return ok;
 }
 
 bool embi_glyph_flush(embi_glyph_cache *c, SDL_GPUCommandBuffer *cmd, SDL_GPUBuffer *slug_buf)
@@ -591,14 +610,9 @@ bool embi_glyph_flush(embi_glyph_cache *c, SDL_GPUCommandBuffer *cmd, SDL_GPUBuf
     if (c == nullptr) {
         return true;
     }
-    c->st.rendered = 0;
-    const bool ok = embi_glyph_flush_do(c, cmd, slug_buf);
-    c->fault = 0;
-    if (!ok) {
-        embi_log_error("render: the glyph cache could not render its cells; they are dropped");
-        embi_glyph_reset(c);
-    }
-    return ok;
+    embi_rec rec;
+    embi_rec_host(&rec, c->dev, cmd);
+    return embi_glyph_flush_rec(c, &rec, slug_buf);
 }
 
 SDL_GPUTexture *embi_glyph_texture(const embi_glyph_cache *c)

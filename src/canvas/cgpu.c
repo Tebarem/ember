@@ -18,6 +18,7 @@
 #include "gpu/gpu.h"
 #include "gpu/layer.h"
 #include "gpu/path.h"
+#include "gpu/rec.h"
 #include "gpu/stroke.h"
 #include "gpu/render.h"
 
@@ -329,7 +330,7 @@ static SDL_GPUTexture *make_tex(embi_canvas_gpu *g, uint32_t w, uint32_t h)
     return t;
 }
 
-static void clear_tex(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *t, float r, float gr, float b, float a)
+static void clear_tex(embi_rec *rec, SDL_GPUTexture *t, float r, float gr, float b, float a)
 {
     const SDL_GPUColorTargetInfo ci = {
         .texture = t,
@@ -337,13 +338,13 @@ static void clear_tex(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *t, float r, flo
         .load_op = SDL_GPU_LOADOP_CLEAR,
         .store_op = SDL_GPU_STOREOP_STORE,
     };
-    SDL_GPURenderPass *pass = embi_gpu_begin_render_pass(cmd, &ci, 1, nullptr);
+    SDL_GPURenderPass *pass = embi_rec_begin_render_pass(rec, &ci, 1, nullptr);
     if (pass != nullptr) {
-        SDL_EndGPURenderPass(pass);
+        embi_rec_end_render_pass(rec, pass);
     }
 }
 
-static bool ensure_tex(embi_canvas *cv, SDL_GPUCommandBuffer *cmd)
+static bool ensure_tex(embi_canvas *cv, embi_rec *rec)
 {
     embi_canvas_gpu *g = cv->gpu;
     if (cv->tex == nullptr) {
@@ -356,14 +357,14 @@ static bool ensure_tex(embi_canvas *cv, SDL_GPUCommandBuffer *cmd)
         cv->need_clear = true;
     }
     if (cv->need_clear) {
-        clear_tex(cmd, cv->tex, 0, 0, 0, cv->alpha ? 0.0f : 1.0f);
+        clear_tex(rec, cv->tex, 0, 0, 0, cv->alpha ? 0.0f : 1.0f);
         cv->need_clear = false;
     }
     return true;
 }
 
 /* Uploads straight RGBA8 pixels (w x h) premultiplied into region (x, y) of texture t. */
-static bool upload_pixels(embi_canvas_gpu *g, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *t, const uint8_t *px, uint32_t w,
+static bool upload_pixels(embi_canvas_gpu *g, embi_rec *rec, SDL_GPUTexture *t, const uint8_t *px, uint32_t w,
                           uint32_t h, uint32_t x, uint32_t y, bool force_opaque)
 {
     size_t bytes = (size_t)w * h * 4;
@@ -391,7 +392,11 @@ static bool upload_pixels(embi_canvas_gpu *g, SDL_GPUCommandBuffer *cmd, SDL_GPU
         dst[4 * i + 3] = (uint8_t)a;
     }
     SDL_UnmapGPUTransferBuffer(g->dev, tb);
-    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(embi_rec_cmd(rec));
+    if (cp == nullptr) {
+        SDL_ReleaseGPUTransferBuffer(g->dev, tb);
+        return false;
+    }
     SDL_GPUTextureTransferInfo src = {.transfer_buffer = tb, .offset = 0, .pixels_per_row = w, .rows_per_layer = h};
     SDL_GPUTextureRegion reg = {.texture = t, .x = x, .y = y, .w = w, .h = h, .d = 1};
     SDL_UploadToGPUTexture(cp, &src, &reg, false);
@@ -400,7 +405,7 @@ static bool upload_pixels(embi_canvas_gpu *g, SDL_GPUCommandBuffer *cmd, SDL_GPU
     return true;
 }
 
-static SDL_GPUTexture *image_tex(embi_canvas_gpu *g, SDL_GPUCommandBuffer *cmd, embi_cimage *im)
+static SDL_GPUTexture *image_tex(embi_canvas_gpu *g, embi_rec *rec, embi_cimage *im)
 {
     if (im->tex != nullptr && im->tex_owner == g) {
         return im->tex;
@@ -412,7 +417,7 @@ static SDL_GPUTexture *image_tex(embi_canvas_gpu *g, SDL_GPUCommandBuffer *cmd, 
     if (t == nullptr) {
         return nullptr;
     }
-    if (!upload_pixels(g, cmd, t, im->px, im->w, im->h, 0, 0, false)) {
+    if (!upload_pixels(g, rec, t, im->px, im->w, im->h, 0, 0, false)) {
         SDL_ReleaseGPUTexture(g->dev, t);
         g->bytes -= (size_t)im->w * im->h * 4;
         return nullptr;
@@ -428,7 +433,7 @@ static SDL_GPUTexture *image_tex(embi_canvas_gpu *g, SDL_GPUCommandBuffer *cmd, 
 typedef struct fl {
     embi_canvas_gpu *g;
     embi_canvas *cv;
-    SDL_GPUCommandBuffer *cmd;
+    embi_rec *rec;
     embi_frame *df; /* the direct frame, or nullptr */
     embi_layer mask;
     uint32_t mask_idx; /* the clip the cached mask is for (0: none cached) */
@@ -438,7 +443,7 @@ typedef struct fl {
 static void direct_end(fl *f)
 {
     if (f->df != nullptr) {
-        embi_frame_end(f->df, f->cmd, f->cv->tex, false, 0);
+        embi_frame_end_rec(f->df, f->rec, f->cv->tex, false, 0);
         f->df = nullptr;
     }
 }
@@ -510,13 +515,14 @@ static bool run_pass(fl *f, SDL_GPUTexture *out, uint32_t ow, uint32_t oh, bool 
     if (!pipeline(g) || box_empty(bb)) {
         return false;
     }
+    (void)embi_rec_reserve(f->rec, 3, 3); /* three samplers, no buffers */
     const SDL_GPUColorTargetInfo ci = {
         .texture = out,
         .clear_color = {0, 0, 0, 0},
         .load_op = load ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR,
         .store_op = SDL_GPU_STOREOP_STORE,
     };
-    SDL_GPURenderPass *pass = embi_gpu_begin_render_pass(f->cmd, &ci, 1, nullptr);
+    SDL_GPURenderPass *pass = embi_rec_begin_render_pass(f->rec, &ci, 1, nullptr);
     if (pass == nullptr) {
         return false;
     }
@@ -524,16 +530,16 @@ static bool run_pass(fl *f, SDL_GPUTexture *out, uint32_t ow, uint32_t oh, bool 
     SDL_SetGPUViewport(pass, &vp);
     const SDL_Rect sc = {bb.x0, bb.y0, bb.x1 - bb.x0, bb.y1 - bb.y0};
     SDL_SetGPUScissor(pass, &sc);
-    SDL_BindGPUGraphicsPipeline(pass, g->pipe);
+    embi_rec_bind_pipeline(f->rec, pass, g->pipe, 3, 0, 0);
     const SDL_GPUTextureSamplerBinding ts[3] = {
         {.texture = t0, .sampler = g->samp},
         {.texture = t1 != nullptr ? t1 : t0, .sampler = g->samp},
         {.texture = t2 != nullptr ? t2 : t0, .sampler = g->samp},
     };
-    SDL_BindGPUFragmentSamplers(pass, 0, ts, 3);
-    SDL_PushGPUFragmentUniformData(f->cmd, 0, u, sizeof *u);
-    embi_gpu_draw(pass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(pass);
+    embi_rec_bind_fragment_samplers(f->rec, pass, ts, 3);
+    SDL_PushGPUFragmentUniformData(embi_rec_cmd(f->rec), 0, u, sizeof *u);
+    embi_rec_draw(f->rec, pass, 3, 1, 0, 0);
+    embi_rec_end_render_pass(f->rec, pass);
     return true;
 }
 
@@ -787,7 +793,7 @@ static bool coverage_layer(fl *f, const embi_cpath *p, bool evenodd, embi_layer 
         embi_frame_fill_path(fr, gp, evenodd ? EMBI_FILL_EVENODD : EMBI_FILL_NONZERO, &white, 0, 0);
         embi_path_destroy(gp);
     }
-    embi_frame_end(fr, f->cmd, out->tex, true, 0);
+    embi_frame_end_rec(fr, f->rec, out->tex, true, 0);
     return true;
 }
 
@@ -879,7 +885,11 @@ static void compose(fl *f, const embi_layer *src, const csnap *sn, double alpha,
     if (!embi_layer_acquire(f->g->pool, cv->w, cv->h, &d)) {
         return;
     }
-    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(f->cmd);
+    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(embi_rec_cmd(f->rec));
+    if (cp == nullptr) {
+        embi_layer_release(f->g->pool, &d);
+        return;
+    }
     SDL_GPUTextureLocation sl = {.texture = cv->tex, .x = (Uint32)bb.x0, .y = (Uint32)bb.y0};
     SDL_GPUTextureLocation dl = {.texture = d.tex, .x = (Uint32)bb.x0, .y = (Uint32)bb.y0};
     SDL_CopyGPUTextureToTexture(cp, &sl, &dl, (Uint32)(bb.x1 - bb.x0), (Uint32)(bb.y1 - bb.y0), 1, false);
@@ -1004,7 +1014,7 @@ static void finish_source(fl *f, embi_layer *s, const csnap *sn, ibox bb, bool w
             embi_layer blurred = {0};
             const embi_layer *b = &shifted;
             if (sn->sh_blur > 0.0f && embi_layer_acquire(f->g->pool, cv->w, cv->h, &blurred)) {
-                (void)embi_fx_blur(fx, f->cmd, &shifted, &blurred, sn->sh_blur * 0.5f);
+                (void)embi_fx_blur_rec(fx, f->rec, &shifted, &blurred, sn->sh_blur * 0.5f);
                 b = &blurred;
             }
             embi_layer tint = {0};
@@ -1058,7 +1068,7 @@ static bool shape_layer(fl *f, embi_path *gp, bool evenodd, const double *m, con
         x = embi_frame_xform(fr, fm);
     }
     embi_frame_fill_path(fr, gp, evenodd ? EMBI_FILL_EVENODD : EMBI_FILL_NONZERO, &paint, x, 0);
-    embi_frame_end(fr, f->cmd, out->tex, true, 0);
+    embi_frame_end_rec(fr, f->rec, out->tex, true, 0);
     return true;
 }
 
@@ -1133,7 +1143,7 @@ static void draw_shape(fl *f, embi_path *gp, bool evenodd, const double *m, cons
         sc.pp = paint;
         if (paint->kind == 2) {
             embi_cimage *im = paint->im;
-            sc.img = im != nullptr ? image_tex(f->g, f->cmd, im) : nullptr;
+            sc.img = im != nullptr ? image_tex(f->g, f->rec, im) : nullptr;
             if (sc.img == nullptr) {
                 return;
             }
@@ -1193,7 +1203,7 @@ static void do_image(fl *f, const ccmd *c, const csnap *sn)
     SDL_GPUTexture *img = nullptr;
     uint32_t iw, ih;
     if (c->im != nullptr) {
-        img = image_tex(f->g, f->cmd, c->im);
+        img = image_tex(f->g, f->rec, c->im);
         iw = c->im->w;
         ih = c->im->h;
     } else {
@@ -1271,7 +1281,7 @@ static bool build_text(fl *f, const void *ud, double dx, double dy, embi_layer *
     embi_frame *fr = embi_frame_begin(f->g->r, s.tex_w, s.tex_h, 1.0f);
     uint32_t x = embi_frame_xform(fr, fm);
     ctext_draw(tc->l, fr, c->paint.kind == 0 && !sn->clear ? pack_rgba(c->paint.rgba, 1.0) : 0xFFFFFFFFu, x, 0);
-    embi_frame_end(fr, f->cmd, s.tex, true, 0);
+    embi_frame_end_rec(fr, f->rec, s.tex, true, 0);
     if (c->paint.kind == 0 || sn->clear) {
         *out = s;
         return true;
@@ -1351,7 +1361,7 @@ static void do_text(fl *f, const ccmd *c, const csnap *sn)
     memcpy(tc.t, t, sizeof tc.t);
     SDL_GPUTexture *img = nullptr;
     if (c->paint.kind == 2) {
-        img = c->paint.im != nullptr ? image_tex(f->g, f->cmd, c->paint.im) : nullptr;
+        img = c->paint.im != nullptr ? image_tex(f->g, f->rec, c->paint.im) : nullptr;
         if (img == nullptr) {
             ctext_layout_free(l);
             return;
@@ -1383,13 +1393,13 @@ static void do_put(fl *f, const ccmd *c)
     for (uint32_t y = 0; y < h; y++) {
         memcpy(sub + (size_t)y * w * 4, im->px + (((size_t)(cy0 - y0) + y) * im->w + (size_t)(cx0 - x0)) * 4, (size_t)w * 4);
     }
-    (void)upload_pixels(f->g, f->cmd, cv->tex, sub, w, h, (uint32_t)cx0, (uint32_t)cy0, !cv->alpha);
+    (void)upload_pixels(f->g, f->rec, cv->tex, sub, w, h, (uint32_t)cx0, (uint32_t)cy0, !cv->alpha);
     embi_free(sub, (size_t)w * h * 4);
 }
 
 /* ------------------------------------------------------------------ flushing */
 
-void cgpu_flush_canvas(embi_canvas *cv, void *cmd_in)
+void cgpu_flush_canvas_rec(embi_canvas *cv, embi_rec *rec_in)
 {
     embi_canvas_gpu *g = cv->gpu;
     if (g == nullptr && cv->env.gpu != nullptr) {
@@ -1403,11 +1413,13 @@ void cgpu_flush_canvas(embi_canvas *cv, void *cmd_in)
     if (cv->cmds.len == 0 && !cv->need_clear && cv->tex != nullptr) {
         return;
     }
-    SDL_GPUCommandBuffer *cmd = cmd_in;
-    bool own = cmd == nullptr;
+    embi_rec own_rec;
+    embi_rec *rec = rec_in;
+    const bool own = rec == nullptr;
     if (own) {
-        cmd = SDL_AcquireGPUCommandBuffer(g->dev);
-        if (cmd == nullptr) {
+        embi_rec_own(&own_rec, g->dev);
+        rec = &own_rec;
+        if (embi_rec_cmd(rec) == nullptr) {
             cv_cmds_clear(cv);
             return;
         }
@@ -1416,8 +1428,8 @@ void cgpu_flush_canvas(embi_canvas *cv, void *cmd_in)
     memset(&f, 0, sizeof f);
     f.g = g;
     f.cv = cv;
-    f.cmd = cmd;
-    f.ok = ensure_tex(cv, cmd);
+    f.rec = rec;
+    f.ok = ensure_tex(cv, rec);
     if (f.ok) {
         for (uint32_t i = 0; i < cv->cmds.len; i++) {
             const ccmd *c = &cv->cmds.data[i];
@@ -1437,17 +1449,40 @@ void cgpu_flush_canvas(embi_canvas *cv, void *cmd_in)
     release_mask(&f);
     cv_cmds_clear(cv);
     if (own) {
-        SDL_SubmitGPUCommandBuffer(cmd);
+        embi_rec_finish(rec);
+    }
+}
+
+void cgpu_flush_canvas(embi_canvas *cv, void *cmd)
+{
+    if (cmd == nullptr) {
+        cgpu_flush_canvas_rec(cv, nullptr);
+        return;
+    }
+    const embi_canvas_gpu *g = cv->gpu != nullptr ? cv->gpu : cv->env.gpu;
+    embi_rec rec;
+    embi_rec_host(&rec, g != nullptr ? g->dev : nullptr, cmd);
+    cgpu_flush_canvas_rec(cv, &rec);
+}
+
+void embi_canvas_gpu_flush_rec(embi_canvas_gpu *g, embi_rec *rec)
+{
+    for (embi_canvas *cv = g->head; cv != nullptr; cv = cv->gnext) {
+        if (cv->cmds.len > 0 || cv->need_clear) {
+            cgpu_flush_canvas_rec(cv, rec);
+        }
     }
 }
 
 void embi_canvas_gpu_flush(embi_canvas_gpu *g, void *cmd)
 {
-    for (embi_canvas *cv = g->head; cv != nullptr; cv = cv->gnext) {
-        if (cv->cmds.len > 0 || cv->need_clear) {
-            cgpu_flush_canvas(cv, cmd);
-        }
+    if (cmd == nullptr) {
+        embi_canvas_gpu_flush_rec(g, nullptr); /* a command buffer of its own per canvas */
+        return;
     }
+    embi_rec rec;
+    embi_rec_host(&rec, g->dev, cmd);
+    embi_canvas_gpu_flush_rec(g, &rec);
 }
 
 /* ------------------------------------------------------------------ readback */
@@ -1476,7 +1511,9 @@ bool cgpu_read(embi_canvas *cv, int32_t x, int32_t y, uint32_t w, uint32_t h, ui
     size_t bytes = (size_t)rw * rh * 4;
     SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(
         g->dev, &(SDL_GPUTransferBufferCreateInfo){.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, .size = (Uint32)bytes});
-    SDL_GPUCommandBuffer *cmd = tb != nullptr ? SDL_AcquireGPUCommandBuffer(g->dev) : nullptr;
+    embi_rec rec;
+    embi_rec_own(&rec, g->dev);
+    SDL_GPUCommandBuffer *cmd = tb != nullptr ? embi_rec_cmd(&rec) : nullptr;
     if (cmd == nullptr) {
         if (tb != nullptr) {
             SDL_ReleaseGPUTransferBuffer(g->dev, tb);
@@ -1484,11 +1521,16 @@ bool cgpu_read(embi_canvas *cv, int32_t x, int32_t y, uint32_t w, uint32_t h, ui
         return false;
     }
     SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(cmd);
+    if (cp == nullptr) {
+        embi_rec_finish(&rec);
+        SDL_ReleaseGPUTransferBuffer(g->dev, tb);
+        return false;
+    }
     SDL_GPUTextureRegion reg = {.texture = cv->tex, .x = (Uint32)x0, .y = (Uint32)y0, .w = rw, .h = rh, .d = 1};
     SDL_GPUTextureTransferInfo info = {.transfer_buffer = tb, .pixels_per_row = rw, .rows_per_layer = rh};
     SDL_DownloadFromGPUTexture(cp, &reg, &info);
     SDL_EndGPUCopyPass(cp);
-    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    SDL_GPUFence *fence = embi_rec_finish_fence(&rec); /* a copy pass: no descriptors */
     bool ok = false;
     if (fence != nullptr) {
         SDL_WaitForGPUFences(g->dev, true, &fence, 1);

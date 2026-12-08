@@ -577,7 +577,9 @@ static double split_draw(SDL_GPUDevice *dev, emb_view *v, const embi_dl *dl, con
     t.scale = v->scale;
     t.clear_rgba = embi_doc_canvas_rgba(v->doc);
     memset(gs, 0, sizeof *gs);
-    (void)embi_gfx_draw(v->gfx, cmd, &t, dl, dm, embi_doc_group_mode, gs);
+    embi_rec rec;
+    embi_rec_host(&rec, dev, cmd);
+    (void)embi_gfx_draw(v->gfx, &rec, &t, dl, dm, embi_doc_group_mode, gs);
     const uint64_t ts = SDL_GetPerformanceCounter();
     SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
     SDL_WaitForGPUFences(dev, true, &f, 1);

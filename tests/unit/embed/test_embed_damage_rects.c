@@ -127,7 +127,9 @@ static embi_gfx_stats draw_over(host *h, const embi_damage *dm)
     }
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(h->dev);
     if (cmd != nullptr) {
-        EMB_CHECK(embi_gfx_draw(v->gfx, cmd, &t, &v->dl[v->cur], dm, embi_doc_group_mode, &gs));
+        embi_rec rec;
+        embi_rec_host(&rec, h->dev, cmd);
+        EMB_CHECK(embi_gfx_draw(v->gfx, &rec, &t, &v->dl[v->cur], dm, embi_doc_group_mode, &gs));
         submit_wait(h, cmd);
     }
     embi_damage_free(&full);

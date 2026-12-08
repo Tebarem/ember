@@ -42,6 +42,7 @@
 #include <SDL3/SDL_gpu.h>
 
 #include "gpu/gpu.h"
+#include "gpu/rec.h"
 #include "gpu/slug.h"
 
 #define EMBI_GLYPH_SUBPX 16u           /* coverage samples per device px along x (GLYPH_SUBPX in shaders/lib/types.slang) */
@@ -124,6 +125,8 @@ void embi_glyph_set_limits(embi_glyph_cache *c, uint32_t max_side, uint32_t rese
  * read uploaded. Call outside any pass. With nothing pending it records nothing and returns true. False on a GPU failure:
  * the cache then dropped every cell, so the caller must not draw a cached glyph of this frame, nor keep one. */
 [[nodiscard]] bool embi_glyph_flush(embi_glyph_cache *c, SDL_GPUCommandBuffer *cmd, SDL_GPUBuffer *slug_buf);
+/* The same, recording into a recording (gpu/rec.h): its passes reserve their descriptors first. */
+[[nodiscard]] bool embi_glyph_flush_rec(embi_glyph_cache *c, embi_rec *rec, SDL_GPUBuffer *slug_buf);
 /* Drops every cell now (the blobs of the pending cells never reached the GPU, say), starting a new generation. */
 void embi_glyph_reset(embi_glyph_cache *c);
 

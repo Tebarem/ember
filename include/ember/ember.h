@@ -228,8 +228,10 @@ typedef enum emb_text_hinting {
     EMB_TEXT_HINTING_NONE,
 } emb_text_hinting;
 
-/* emb_view_desc.flags. NO_TEXTURE: the view never makes a texture of its own; it is drawn only with emb_view_render_to
- * (emb_view_texture is nullptr and emb_view_render records nothing and returns false). MIPMAPS: the view's texture has a
+/* emb_view_desc.flags. NO_TEXTURE: the view is drawn only with emb_view_render_to: emb_view_texture is nullptr and
+ * emb_view_render records nothing and returns false. On a backend that limits what one command buffer may hold (Direct3D 12
+ * today) emb_view_render_to still keeps one private texture of the view's device size, so the flag does not save that memory
+ * there (see emb_view_render_to). MIPMAPS: the view's texture has a
  * full mip chain, made again after every frame that changed it (offscreen; ignored with NO_TEXTURE). */
 #define EMB_VIEW_NO_TEXTURE 0x1u
 #define EMB_VIEW_MIPMAPS 0x2u
@@ -302,6 +304,12 @@ typedef struct emb_view_stats {
     bool effects;                /* the last frame drew a layer, filter, mask, backdrop, plane, or a canvas or iframe texture */
     double frame_cpu_ms;         /* the whole frame on the CPU, from entry of emb_view_render (or the windowed frame) to return:
                                   * update, paint, damage and recording */
+    /* Appended: a caller with an older size sees none of it. */
+    uint32_t pipeline_binds;     /* graphics pipeline binds (and blits) of the last frame */
+    uint32_t command_buffers;    /* command buffers Ember submitted itself for the last frame. A windowed view always submits
+                                  * its own; an offscreen view does only on a backend with a per-command-buffer limit
+                                  * (Direct3D 12), elsewhere it records into yours and this is 0 */
+    uint32_t sampler_descriptors_peak; /* the most sampler descriptors one command buffer of the last frame needed */
 } emb_view_stats;
 
 /* Creates a view that uses the runtime rt, which must outlive it. Returns nullptr on failure (logged).
@@ -379,7 +387,11 @@ EMB_API SDL_GPUTexture *emb_view_texture(const emb_view *view);
  * damage into cmd and into emb_view_texture. Returns true when the picture changed. A frame that
  * changed nothing records no GPU work. The first call always draws the whole view. Records nothing
  * on a windowed view (use emb_view_pump there). The picture is premultiplied alpha in gamma space,
- * in the format of emb_view_desc.format. */
+ * in the format of emb_view_desc.format.
+ * On a backend that limits what one command buffer may hold (Direct3D 12) the frame is recorded and submitted on command
+ * buffers of Ember's own during the call, as many as it needs, and cmd receives nothing: the picture is in
+ * emb_view_texture once the command buffers you submit afterwards run. Elsewhere the frame is recorded into cmd and
+ * never submitted. */
 EMB_API bool emb_view_render(emb_view *view, SDL_GPUCommandBuffer *cmd);
 
 /* A rectangle of a texture of the host's, for emb_view_render_to. */
@@ -401,13 +413,20 @@ typedef struct emb_render_target {
 #define EMB_RENDER_PRESERVED 0x1u
 
 /* Offscreen mode. Like emb_view_render, but draws into the rectangle of the host's texture instead of the view's own: the
- * pixels outside the rectangle are never written. Updates the view and records into cmd (never submits). Returns true
+ * pixels outside the rectangle are never written. Updates the view and records into cmd (never submits it). Returns true
  * when it recorded a picture (always true for a full draw of the rectangle), false when nothing changed under
  * EMB_RENDER_PRESERVED or on an error (logged: a bad target, a rectangle outside the texture). After an error the next
  * call draws the whole rectangle, so a host that keeps passing EMB_RENDER_PRESERVED needs no error handling. The picture is
  * premultiplied RGBA in gamma space, like emb_view_texture's. Many views may draw into one texture (an atlas), each into
  * its own rectangle, in one command buffer. A view drawn this way can still be drawn with emb_view_render (each switch
- * draws the whole picture once). */
+ * draws the whole picture once).
+ * On a backend that limits what one command buffer may hold (Direct3D 12) the frame is drawn into a texture of the view's
+ * size on command buffers of Ember's own, submitted during the call, and cmd receives one copy of the view's whole rectangle
+ * from it into the target (nothing when the call changed nothing and the rectangle is preserved): the pixels are in place
+ * once the command buffers you submit afterwards run, and land in the order you recorded cmd in. That texture is the
+ * view's own, or for a view with EMB_VIEW_NO_TEXTURE one that Ember makes for it at the view's device size and releases
+ * with the view. The copies read that texture when cmd runs: when the same view changes and is drawn again before cmd
+ * is submitted, every earlier copy of it shows the newest picture, so submit cmd between such calls. */
 EMB_API bool emb_view_render_to(emb_view *view, SDL_GPUCommandBuffer *cmd, const emb_render_target *target);
 
 /* Windowed mode. Runs the event loop until the window is closed. Returns true when it closed

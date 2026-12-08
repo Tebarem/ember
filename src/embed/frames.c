@@ -746,7 +746,7 @@ void embi_frames_add_damage(emb_view *v, embi_damage *d, const embi_dl *cur)
     }
 }
 
-void embi_frames_draw(emb_view *v, SDL_GPUCommandBuffer *cmd)
+void embi_frames_draw(emb_view *v, embi_rec *rec)
 {
     embi_frames *f = v->frames;
     if (f == nullptr) {
@@ -754,10 +754,10 @@ void embi_frames_draw(emb_view *v, SDL_GPUCommandBuffer *cmd)
     }
     for (uint32_t i = 0; i < f->nkids; i++) {
         emb_view *kid = f->kids[i];
-        embi_frames_draw(kid, cmd);
+        embi_frames_draw(kid, rec);
         if (kid->frames->changed) {
             kid->frames->changed = false;
-            (void)embi_view_draw(kid, cmd, true);
+            (void)embi_view_draw(kid, rec, true);
         }
     }
 }

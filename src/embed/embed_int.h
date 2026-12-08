@@ -171,6 +171,12 @@ struct emb_view {
     uint32_t rt_w, rt_h;
     bool rt_valid;
     bool drew_own;
+    /* emb_view_render_to on a device with a budget per command buffer (gpu/rec.h): the frame is drawn into a texture of the
+     * view's size and copied into the host's rectangle. The view's own texture is that texture; a view without one (NO_TEXTURE)
+     * has bk_tex, made at the first need and remade when the device size changes. drew_own then says the texture holds the
+     * last picture. */
+    SDL_GPUTexture *bk_tex;
+    uint32_t bk_w, bk_h;
 };
 
 /* The device px per CSS px the view draws at: the scale times the raster scale. The document keeps the scale alone. */
@@ -221,8 +227,8 @@ bool embi_view_update(emb_view *v);
 /* Brings style and layout up to date without painting, for hit testing and focus: the damage of the next frame still
  * compares against the list on screen. */
 void embi_view_layout(emb_view *v);
-/* Updates and draws the damage into the view's texture, recording into cmd. Returns true when the picture changed. */
-bool embi_view_frame(emb_view *v, SDL_GPUCommandBuffer *cmd);
+/* Updates and draws the damage into the view's texture, recording into rec. Returns true when the picture changed. */
+bool embi_view_frame(emb_view *v, embi_rec *rec);
 /* Copies the GPU work counters (gpu/gpu.h) into the view's stats; the windowed frame calls it again after its present blit. */
 void embi_view_stats_gpu(emb_view *v);
 /* Sets the window's size (CSS px, the logical size) and its device size (px), used by the windowed loop. */
@@ -257,7 +263,7 @@ void embi_view_child_gfx(emb_view *v);
 /* IF1: sets a child view's viewport (CSS px; its scale is the root's). */
 void embi_view_set_child_size(emb_view *v, uint32_t css_w, uint32_t css_h);
 /* Draws the damage of the last update into the view's texture (changed: that update changed the picture). Returns changed. */
-bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed);
+bool embi_view_draw(emb_view *v, embi_rec *rec, bool changed);
 /* IF1: the texture of an iframe's frame below the root view user (the renderer's "ember-frame:" lookup). */
 SDL_GPUTexture *embi_frames_texture(void *user, const void *key, uint32_t *w, uint32_t *h);
 

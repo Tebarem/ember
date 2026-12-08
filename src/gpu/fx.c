@@ -1,6 +1,7 @@
 #include "gpu/fx.h"
 
 #include "base/base.h"
+#include "gpu/rec.h"
 
 #include <math.h>
 #include <string.h>
@@ -89,16 +90,17 @@ uint32_t embi_fx_last_passes(const embi_fx *fx)
 }
 
 /* One pass: writes the content rect of dst (the rest of its texture is cleared to transparent) from src0 and src1. */
-static bool fx_pass(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src0, const embi_layer *src1,
-                    const embi_layer *dst, embi_fx_params *u)
+static bool fx_pass(embi_fx *fx, embi_rec *rec, const embi_layer *src0, const embi_layer *src1, const embi_layer *dst,
+                    embi_fx_params *u)
 {
+    (void)embi_rec_reserve(rec, 2, 2); /* an owned recording moves to a new command buffer when this one is full */
     const SDL_GPUColorTargetInfo color = {
         .texture = dst->tex,
         .clear_color = {0.0f, 0.0f, 0.0f, 0.0f},
         .load_op = SDL_GPU_LOADOP_CLEAR,
         .store_op = SDL_GPU_STOREOP_STORE,
     };
-    SDL_GPURenderPass *pass = embi_gpu_begin_render_pass(cmd, &color, 1, nullptr);
+    SDL_GPURenderPass *pass = embi_rec_begin_render_pass(rec, &color, 1, nullptr);
     if (pass == nullptr) {
         embi_log_error("fx: SDL_BeginGPURenderPass failed: %s", SDL_GetError());
         return false;
@@ -107,19 +109,19 @@ static bool fx_pass(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *sr
     SDL_SetGPUViewport(pass, &vp);
     const SDL_Rect sc = {0, 0, (int)dst->w, (int)dst->h};
     SDL_SetGPUScissor(pass, &sc);
-    SDL_BindGPUGraphicsPipeline(pass, fx->pipe);
+    embi_rec_bind_pipeline(rec, pass, fx->pipe, 2, 0, 0);
     const SDL_GPUTextureSamplerBinding ts[2] = {
         {.texture = src0->tex, .sampler = fx->sampler},
         {.texture = (src1 != nullptr ? src1 : src0)->tex, .sampler = fx->sampler},
     };
-    SDL_BindGPUFragmentSamplers(pass, 0, ts, 2);
+    embi_rec_bind_fragment_samplers(rec, pass, ts, 2);
     u->src[0] = (float)src0->w;
     u->src[1] = (float)src0->h;
     u->src[2] = (float)src0->tex_w;
     u->src[3] = (float)src0->tex_h;
-    SDL_PushGPUFragmentUniformData(cmd, 0, u, sizeof *u);
-    embi_gpu_draw(pass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(pass);
+    SDL_PushGPUFragmentUniformData(embi_rec_cmd(rec), 0, u, sizeof *u);
+    embi_rec_draw(rec, pass, 3, 1, 0, 0);
+    embi_rec_end_render_pass(rec, pass);
     fx->passes++;
     return true;
 }
@@ -135,7 +137,7 @@ static bool fx_same_size(const embi_layer *a, const embi_layer *b)
 }
 
 /* A 1-D Gaussian pass of sigma texels along (dx, dy). */
-static bool fx_gauss(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *dst, float sigma,
+static bool fx_gauss(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *dst, float sigma,
                      float dx, float dy, bool clamp)
 {
     embi_fx_params u;
@@ -153,11 +155,11 @@ static bool fx_gauss(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *s
     u.mode[3] = clamp ? 1.0f : 0.0f;
     u.dir[0] = dx;
     u.dir[1] = dy;
-    return fx_pass(fx, cmd, src, nullptr, dst, &u);
+    return fx_pass(fx, rec, src, nullptr, dst, &u);
 }
 
 /* dst (its own content size) = src read `step` source texels per destination texel, with bilinear filtering. */
-static bool fx_scale(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *dst, float step,
+static bool fx_scale(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *dst, float step,
                      bool clamp)
 {
     embi_fx_params u;
@@ -166,15 +168,15 @@ static bool fx_scale(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *s
     u.dir[0] = step;
     u.dir[1] = step;
     u.mode[3] = clamp ? 1.0f : 0.0f;
-    return fx_pass(fx, cmd, src, nullptr, dst, &u);
+    return fx_pass(fx, rec, src, nullptr, dst, &u);
 }
 
-bool embi_fx_blur(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *dst, float sigma)
+bool embi_fx_blur_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *dst, float sigma)
 {
-    return embi_fx_blur_edge(fx, cmd, src, dst, sigma, false);
+    return embi_fx_blur_edge_rec(fx, rec, src, dst, sigma, false);
 }
 
-bool embi_fx_blur_edge(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *dst, float sigma,
+bool embi_fx_blur_edge_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *dst, float sigma,
                        bool clamp)
 {
     fx->passes = 0;
@@ -182,7 +184,7 @@ bool embi_fx_blur_edge(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer 
         return false;
     }
     if (!(sigma > 0.0f)) {
-        return fx_scale(fx, cmd, src, dst, 1.0f, clamp);
+        return fx_scale(fx, rec, src, dst, 1.0f, clamp);
     }
     if (sigma > EMBI_FX_SIGMA_MAX) {
         sigma = EMBI_FX_SIGMA_MAX;
@@ -192,7 +194,7 @@ bool embi_fx_blur_edge(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer 
         if (!embi_layer_acquire(fx->pool, src->w, src->h, &t)) {
             return false;
         }
-        bool ok = fx_gauss(fx, cmd, src, &t, sigma, 1.0f, 0.0f, clamp) && fx_gauss(fx, cmd, &t, dst, sigma, 0.0f, 1.0f, clamp);
+        bool ok = fx_gauss(fx, rec, src, &t, sigma, 1.0f, 0.0f, clamp) && fx_gauss(fx, rec, &t, dst, sigma, 0.0f, 1.0f, clamp);
         embi_layer_release(fx->pool, &t);
         return ok;
     }
@@ -214,7 +216,7 @@ bool embi_fx_blur_edge(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer 
             ok = false;
             break;
         }
-        ok = fx_scale(fx, cmd, &cur, &n, 2.0f, clamp);
+        ok = fx_scale(fx, rec, &cur, &n, 2.0f, clamp);
         if (own) {
             embi_layer_release(fx->pool, &cur);
         }
@@ -224,7 +226,7 @@ bool embi_fx_blur_edge(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer 
     if (ok) {
         embi_layer t;
         if (embi_layer_acquire(fx->pool, cur.w, cur.h, &t)) {
-            ok = fx_gauss(fx, cmd, &cur, &t, s, 1.0f, 0.0f, clamp) && fx_gauss(fx, cmd, &t, &cur, s, 0.0f, 1.0f, clamp);
+            ok = fx_gauss(fx, rec, &cur, &t, s, 1.0f, 0.0f, clamp) && fx_gauss(fx, rec, &t, &cur, s, 0.0f, 1.0f, clamp);
             embi_layer_release(fx->pool, &t);
         } else {
             ok = false;
@@ -232,7 +234,7 @@ bool embi_fx_blur_edge(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer 
     }
     if (ok) {
         /* Up to the full size in one bilinear pass: dst texel -> source (texel + 0.5) / 2^k. */
-        ok = fx_scale(fx, cmd, &cur, dst, 1.0f / (float)(1u << k), clamp);
+        ok = fx_scale(fx, rec, &cur, dst, 1.0f / (float)(1u << k), clamp);
     }
     if (own) {
         embi_layer_release(fx->pool, &cur);
@@ -240,7 +242,7 @@ bool embi_fx_blur_edge(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer 
     return ok;
 }
 
-bool embi_fx_matrix(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *dst, const float m[20])
+bool embi_fx_matrix_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *dst, const float m[20])
 {
     fx->passes = 0;
     if (!fx_same_size(src, dst) || src->tex == dst->tex || m == nullptr) {
@@ -255,10 +257,10 @@ bool embi_fx_matrix(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *sr
         }
         u.bias[r] = m[5 * r + 4];
     }
-    return fx_pass(fx, cmd, src, nullptr, dst, &u);
+    return fx_pass(fx, rec, src, nullptr, dst, &u);
 }
 
-bool embi_fx_drop_shadow(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *blurred,
+bool embi_fx_drop_shadow_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *blurred,
                          const embi_layer *dst, float dx, float dy, uint32_t rgba)
 {
     fx->passes = 0;
@@ -274,10 +276,10 @@ bool embi_fx_drop_shadow(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_laye
     u.color[1] = (float)((rgba >> 8) & 255u) / 255.0f;
     u.color[2] = (float)((rgba >> 16) & 255u) / 255.0f;
     u.color[3] = (float)((rgba >> 24) & 255u) / 255.0f;
-    return fx_pass(fx, cmd, src, blurred, dst, &u);
+    return fx_pass(fx, rec, src, blurred, dst, &u);
 }
 
-bool embi_fx_blend(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *backdrop,
+bool embi_fx_blend_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *backdrop,
                    const embi_layer *dst, uint32_t mode)
 {
     fx->passes = 0;
@@ -289,10 +291,10 @@ bool embi_fx_blend(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src
     memset(&u, 0, sizeof u);
     u.mode[0] = (float)FX_BLEND;
     u.off[0] = (float)mode;
-    return fx_pass(fx, cmd, src, backdrop, dst, &u);
+    return fx_pass(fx, rec, src, backdrop, dst, &u);
 }
 
-bool embi_fx_mask_apply(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *mask,
+bool embi_fx_mask_apply_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *mask,
                         const embi_layer *dst)
 {
     fx->passes = 0;
@@ -302,10 +304,10 @@ bool embi_fx_mask_apply(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer
     embi_fx_params u;
     memset(&u, 0, sizeof u);
     u.mode[0] = (float)FX_MASK_APPLY;
-    return fx_pass(fx, cmd, src, mask, dst, &u);
+    return fx_pass(fx, rec, src, mask, dst, &u);
 }
 
-bool embi_fx_mask_luminance(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *dst)
+bool embi_fx_mask_luminance_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *dst)
 {
     fx->passes = 0;
     if (!fx_same_size(src, dst) || src->tex == dst->tex) {
@@ -314,10 +316,10 @@ bool embi_fx_mask_luminance(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_l
     embi_fx_params u;
     memset(&u, 0, sizeof u);
     u.mode[0] = (float)FX_MASK_LUM;
-    return fx_pass(fx, cmd, src, nullptr, dst, &u);
+    return fx_pass(fx, rec, src, nullptr, dst, &u);
 }
 
-bool embi_fx_mask_combine(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *top, const embi_layer *below,
+bool embi_fx_mask_combine_rec(embi_fx *fx, embi_rec *rec, const embi_layer *top, const embi_layer *below,
                           const embi_layer *dst, uint32_t op)
 {
     fx->passes = 0;
@@ -329,10 +331,10 @@ bool embi_fx_mask_combine(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_lay
     memset(&u, 0, sizeof u);
     u.mode[0] = (float)FX_MASK_COMBINE;
     u.off[0] = (float)op;
-    return fx_pass(fx, cmd, top, below, dst, &u);
+    return fx_pass(fx, rec, top, below, dst, &u);
 }
 
-bool embi_fx_plus(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *backdrop,
+bool embi_fx_plus_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *backdrop,
                   const embi_layer *dst, float opacity)
 {
     fx->passes = 0;
@@ -343,5 +345,76 @@ bool embi_fx_plus(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src,
     memset(&u, 0, sizeof u);
     u.mode[0] = (float)FX_PLUS;
     u.off[1] = opacity < 0.0f ? 0.0f : (opacity > 1.0f ? 1.0f : opacity);
-    return fx_pass(fx, cmd, src, backdrop, dst, &u);
+    return fx_pass(fx, rec, src, backdrop, dst, &u);
+}
+
+/* The forms that take a command buffer of the caller: recorded into as it is, never split. */
+
+bool embi_fx_blur(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *dst, float sigma)
+{
+    embi_rec rec;
+    embi_rec_host(&rec, fx->dev, cmd);
+    return embi_fx_blur_rec(fx, &rec, src, dst, sigma);
+}
+
+bool embi_fx_blur_edge(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *dst, float sigma,
+                       bool clamp)
+{
+    embi_rec rec;
+    embi_rec_host(&rec, fx->dev, cmd);
+    return embi_fx_blur_edge_rec(fx, &rec, src, dst, sigma, clamp);
+}
+
+bool embi_fx_matrix(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *dst, const float m[20])
+{
+    embi_rec rec;
+    embi_rec_host(&rec, fx->dev, cmd);
+    return embi_fx_matrix_rec(fx, &rec, src, dst, m);
+}
+
+bool embi_fx_drop_shadow(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *blurred,
+                         const embi_layer *dst, float dx, float dy, uint32_t rgba)
+{
+    embi_rec rec;
+    embi_rec_host(&rec, fx->dev, cmd);
+    return embi_fx_drop_shadow_rec(fx, &rec, src, blurred, dst, dx, dy, rgba);
+}
+
+bool embi_fx_blend(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *backdrop,
+                   const embi_layer *dst, uint32_t mode)
+{
+    embi_rec rec;
+    embi_rec_host(&rec, fx->dev, cmd);
+    return embi_fx_blend_rec(fx, &rec, src, backdrop, dst, mode);
+}
+
+bool embi_fx_mask_apply(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *mask,
+                        const embi_layer *dst)
+{
+    embi_rec rec;
+    embi_rec_host(&rec, fx->dev, cmd);
+    return embi_fx_mask_apply_rec(fx, &rec, src, mask, dst);
+}
+
+bool embi_fx_mask_luminance(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *dst)
+{
+    embi_rec rec;
+    embi_rec_host(&rec, fx->dev, cmd);
+    return embi_fx_mask_luminance_rec(fx, &rec, src, dst);
+}
+
+bool embi_fx_mask_combine(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *top, const embi_layer *below,
+                          const embi_layer *dst, uint32_t op)
+{
+    embi_rec rec;
+    embi_rec_host(&rec, fx->dev, cmd);
+    return embi_fx_mask_combine_rec(fx, &rec, top, below, dst, op);
+}
+
+bool embi_fx_plus(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *src, const embi_layer *backdrop,
+                  const embi_layer *dst, float opacity)
+{
+    embi_rec rec;
+    embi_rec_host(&rec, fx->dev, cmd);
+    return embi_fx_plus_rec(fx, &rec, src, backdrop, dst, opacity);
 }
