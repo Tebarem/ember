@@ -483,7 +483,11 @@ static void list_wrapped(embi_bind_ctx *c, embi_bind_obj *bo)
 #define LIDX_CLEAN 0x40000000u
 #define LIDX_INDEX 0x3fffffffu
 
-enum { RL_RCON = 0, RL_SDET = LIDX_S, RL_SCLEAN = LIDX_S | LIDX_CLEAN };
+/* The lists, by their bits: unsigned constants, since an enum is an int on the MSVC ABI (whatever its values), which
+ * -Wsign-compare rejects next to the uint32_t lidx. */
+#define RL_RCON 0u
+#define RL_SDET LIDX_S
+#define RL_SCLEAN (LIDX_S | LIDX_CLEAN)
 
 static void rl_push(embi_bind_reclist *l, embi_bind_obj *bo)
 {
