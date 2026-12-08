@@ -24,6 +24,7 @@
 
 #include "gpu/gpu.h"
 #include "gpu/layer.h"
+#include "gpu/rec.h"
 
 /* The largest sigma (in layer px) that one separable pass pair blurs directly. */
 #define EMBI_FX_SIGMA_DIRECT 8.0f
@@ -96,6 +97,25 @@ enum {
 /* dst (alpha) = the alpha of `top` composited with the alpha of `below` by op (source = top, destination = below). */
 [[nodiscard]] bool embi_fx_mask_combine(embi_fx *fx, SDL_GPUCommandBuffer *cmd, const embi_layer *top,
                                         const embi_layer *below, const embi_layer *dst, uint32_t op);
+
+/* The same functions taking a recording (gpu/rec.h) in place of the command buffer, named with a _rec suffix. Each pass
+ * reserves its descriptors first, so an owned recording moves to a new command buffer when the one it holds is full. */
+[[nodiscard]] bool embi_fx_blur_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *dst, float sigma);
+[[nodiscard]] bool embi_fx_blur_edge_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *dst,
+                                         float sigma, bool clamp);
+[[nodiscard]] bool embi_fx_matrix_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *dst,
+                                      const float m[20]);
+[[nodiscard]] bool embi_fx_drop_shadow_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *blurred,
+                                           const embi_layer *dst, float dx, float dy, uint32_t rgba);
+[[nodiscard]] bool embi_fx_blend_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *backdrop,
+                                     const embi_layer *dst, uint32_t mode);
+[[nodiscard]] bool embi_fx_mask_apply_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *mask,
+                                          const embi_layer *dst);
+[[nodiscard]] bool embi_fx_mask_luminance_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *dst);
+[[nodiscard]] bool embi_fx_mask_combine_rec(embi_fx *fx, embi_rec *rec, const embi_layer *top, const embi_layer *below,
+                                            const embi_layer *dst, uint32_t op);
+[[nodiscard]] bool embi_fx_plus_rec(embi_fx *fx, embi_rec *rec, const embi_layer *src, const embi_layer *backdrop,
+                                    const embi_layer *dst, float opacity);
 
 /* The number of render passes the last call recorded (for tests and stats). */
 [[nodiscard]] uint32_t embi_fx_last_passes(const embi_fx *fx);

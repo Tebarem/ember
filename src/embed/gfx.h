@@ -5,6 +5,7 @@
  * this header uses plain types only and the view never sees the renderer headers.
  */
 #include "base/base.h"
+#include "gpu/rec.h"
 #include "paint/damage.h"
 #include "paint/dl.h"
 
@@ -142,8 +143,9 @@ typedef int (*embi_gfx_group_fn)(const embi_dl *d, uint32_t begin, uint32_t end)
 
 /* Draws the display list d into the target. A full damage (dm->full) redraws the whole target, cleared to clear_rgba;
  * otherwise each damage rect is redrawn over the target's pixels, with the rect cleared first. Nothing is recorded when
- * dm->any is false. Records into cmd; the caller submits it. Returns false when a frame could not be started. */
-bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, const embi_dl *d,
+ * dm->any is false. Records into rec (a recording that owns its command buffers submits them as the device's budget asks;
+ * the caller finishes it). Returns false when a frame could not be started. */
+bool embi_gfx_draw(embi_gfx *gx, embi_rec *rec, const embi_gfx_target *t, const embi_dl *d,
                    const embi_damage *dm, embi_gfx_group_fn group, embi_gfx_stats *st);
 
 /* The retained scene on or off, and with on its verification (EMBER_NO_RETAINED=1 and EMBER_VERIFY_RETAINED=1 set the
@@ -193,6 +195,7 @@ void embi_gfx_set_group_layers(embi_gfx *gx, bool on);
 bool embi_gfx_moving_pending(const embi_gfx *gx);
 bool embi_gfx_set_atlas(embi_gfx *gx, uint32_t page_w, uint32_t page_h, uint32_t max_pages);
 
-/* Copies the sw x sh texture src over the whole dst (dw x dh device px), in the renderer's format. */
-bool embi_gfx_blit(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src, uint32_t sw, uint32_t sh,
+/* Copies the sw x sh texture src over the whole dst (dw x dh device px), in the renderer's format. dst belongs to the command
+ * buffer rec holds now (the swapchain texture): reserve the blit with embi_rec_reserve(rec, 1, 1) before taking it. */
+bool embi_gfx_blit(embi_gfx *gx, embi_rec *rec, SDL_GPUTexture *src, uint32_t sw, uint32_t sh,
                    SDL_GPUTexture *dst, uint32_t dw, uint32_t dh);

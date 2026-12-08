@@ -15,6 +15,7 @@
 #include <ember/ember.h>
 
 #include "base/base.h"
+#include "gpu/rec.h"
 #include "paint/damage.h"
 #include "paint/dl.h"
 
@@ -84,9 +85,9 @@ bool embi_frames_navigate(emb_view *v, embi_str url);
 bool embi_frames_update(emb_view *v);
 /* Adds to d the rects of the items of cur that show a frame whose picture changed in the last update. */
 void embi_frames_add_damage(emb_view *v, embi_damage *d, const embi_dl *cur);
-/* Draws the frames of v whose picture changed (and theirs, first) into their textures, recording into cmd. Called before v
+/* Draws the frames of v whose picture changed (and theirs, first) into their textures, recording into rec. Called before v
  * draws itself, which samples them. */
-void embi_frames_draw(emb_view *v, SDL_GPUCommandBuffer *cmd);
+void embi_frames_draw(emb_view *v, embi_rec *rec);
 /* Whether a frame of v animates (wants the next frame). */
 bool embi_frames_animating(emb_view *v);
 /* The earliest due timer of v's frames (false when none), and whether one of them has a task waiting. */

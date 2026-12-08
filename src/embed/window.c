@@ -431,8 +431,11 @@ bool emb_view_pump(emb_view *v)
         v->closed = true;
         return false;
     }
-    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(v->dev);
-    if (cmd == nullptr) {
+    /* One recording per pump: the frame's command buffer is taken up front (a pump that draws nothing still submits one, as
+     * it always did), and a frame too large for the device's descriptor heaps continues in more of them. */
+    embi_rec rec;
+    embi_rec_own(&rec, v->dev);
+    if (embi_rec_cmd(&rec) == nullptr) {
         /* The device could not give a command buffer: wait a little instead of spinning, and give up when it persists. */
         if (++v->gpu_fails >= EMBI_WIN_MAX_FAILS) {
             embi_rt_log(v->rt, EMB_LOG_ERROR, "SDL_AcquireGPUCommandBuffer keeps failing: %s", SDL_GetError());
@@ -445,13 +448,17 @@ bool emb_view_pump(emb_view *v)
     }
     v->gpu_fails = 0;
     const uint64_t frame_t0 = SDL_GetPerformanceCounter();
-    bool changed = embi_view_frame(v, cmd);
+    bool changed = embi_view_frame(v, &rec);
     bool tried_present = changed || v->need_present;
     if (tried_present) {
         SDL_GPUTexture *sw = nullptr;
         uint32_t sw_w = 0, sw_h = 0;
-        if (SDL_WaitAndAcquireGPUSwapchainTexture(cmd, v->window, &sw, &sw_w, &sw_h) && sw != nullptr) {
-            embi_gfx_blit(v->gfx, cmd, v->tex, v->dev_w, v->dev_h, sw, sw_w, sw_h);
+        /* The blit is reserved before the swapchain texture is taken: the texture belongs to the command buffer it was
+         * acquired on, which must be the one the blit is recorded into. */
+        (void)embi_rec_reserve(&rec, 1, 1);
+        SDL_GPUCommandBuffer *cmd = embi_rec_cmd(&rec);
+        if (cmd != nullptr && SDL_WaitAndAcquireGPUSwapchainTexture(cmd, v->window, &sw, &sw_w, &sw_h) && sw != nullptr) {
+            embi_gfx_blit(v->gfx, &rec, v->tex, v->dev_w, v->dev_h, sw, sw_w, sw_h);
             v->need_present = false;
         } else {
             /* No swapchain this time (minimized, or the window is being resized): the picture is shown later, and
@@ -461,9 +468,7 @@ bool emb_view_pump(emb_view *v)
         }
     }
     uint64_t t0 = SDL_GetPerformanceCounter();
-    if (!SDL_SubmitGPUCommandBuffer(cmd)) {
-        embi_rt_log(v->rt, EMB_LOG_WARN, "submit: %s", SDL_GetError());
-    }
+    embi_rec_finish(&rec);
     v->st.submit_ms = window_ms(SDL_GetPerformanceCounter() - t0);
     /* The present blit is part of the frame: count it, and take the frame's CPU time up to the submit. */
     embi_view_stats_gpu(v);

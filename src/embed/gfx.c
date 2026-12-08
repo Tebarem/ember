@@ -161,7 +161,7 @@ struct embi_gfx {
     uint32_t nstops, capstops;
     embi_hashmap bitmaps;        /* W4i: bitmap colour glyph key -> embi_atlas_region * (text sink below) */
     uint32_t nbitmaps;
-    SDL_GPUCommandBuffer *cmd;   /* the command buffer of the draw in progress (the glyph uploads go into it) */
+    embi_rec *rec;               /* the recording of the draw in progress (the glyph uploads go into its command buffer) */
     EMBI_VEC(embi_str) changed;  /* W6c: URLs (heap copies) of the animated images whose frame changed, until damaged */
     /* IF1: the textures of the iframes' documents ("ember-frame:" items), looked up by the iframe element. */
     SDL_GPUTexture *(*frame_tex)(void *user, const void *key, uint32_t *w, uint32_t *h);
@@ -198,7 +198,7 @@ struct embi_gfx {
 typedef struct seg {
     embi_gfx *gx;
     const embi_dl *d;
-    SDL_GPUCommandBuffer *cmd;
+    embi_rec *rec;
     SDL_GPUTexture *target;
     int32_t tx, ty;           /* the frame's rectangle in the target (0, 0 for a layer) */
     uint32_t ttw, tth;        /* the target's size in device px (the frame's size for a layer) */
@@ -287,13 +287,14 @@ static bool text_bitmap_sink(void *user, embi_frame *f, const embi_pixels *px, u
                              uint32_t xform, uint32_t clip)
 {
     embi_gfx *gx = user;
-    if (gx->cmd == nullptr || px == nullptr || px->px == nullptr) {
+    SDL_GPUCommandBuffer *cmd = gx->rec != nullptr ? embi_rec_cmd(gx->rec) : nullptr;
+    if (cmd == nullptr || px == nullptr || px->px == nullptr) {
         embi_frame_note_dropped(f); /* the outline is drawn instead, this frame only */
         return false;
     }
     uint64_t h = 0;
     if (!embi_hashmap_get(&gx->bitmaps, key, &h)) {
-        h = gx->fail_bitmaps ? 0 : gpu_upload(gx, px->px, px->w, px->h, gx->cmd);
+        h = gx->fail_bitmaps ? 0 : gpu_upload(gx, px->px, px->w, px->h, cmd);
         if (h == 0) {
             embi_frame_note_dropped(f); /* the outline is drawn instead, this frame only: a later frame uploads it again */
             return false;
@@ -417,7 +418,7 @@ static bool image_region(seg *s, embi_str raw, embi_atlas_region *out)
     }
     uint64_t t0 = SDL_GetPerformanceCounter();
     uint64_t handle = 0;
-    bool ok = embi_image_cache_upload(gx->images, url, s->cmd, &handle) && handle != 0;
+    bool ok = embi_image_cache_upload(gx->images, url, embi_rec_cmd(s->rec), &handle) && handle != 0;
     s->st->upload_ms += (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
     if (!ok) {
         return false;
@@ -582,7 +583,7 @@ static void release_pending(seg *s)
 static void seg_end(seg *s)
 {
     if (s->f != nullptr) {
-        embi_frame_end(s->f, s->cmd, s->target, s->clear_pending, s->clear_rgba);
+        embi_frame_end_rec(s->f, s->rec, s->target, s->clear_pending, s->clear_rgba);
         if (s->retained && s->depth == 0 && embi_renderer_scene_failed(s->gx->r)) {
             s->gx->scene_redo = true;
         }
@@ -1458,6 +1459,13 @@ static int32_t fx_pyramid_grid(const embi_dl *d, uint32_t first, uint32_t n, flo
     return g;
 }
 
+/* A copy pass on the command buffer the recording holds now; nullptr when it has none. */
+static SDL_GPUCopyPass *rec_copy_pass(embi_rec *rec)
+{
+    SDL_GPUCommandBuffer *cmd = embi_rec_cmd(rec);
+    return cmd != nullptr ? embi_gpu_begin_copy_pass(cmd) : nullptr;
+}
+
 /* Floor of v to a multiple of g (g > 0). */
 static int32_t floor_to(int32_t v, int32_t g)
 {
@@ -1467,7 +1475,7 @@ static int32_t floor_to(int32_t v, int32_t g)
 
 /* Applies the steps [first, first + n) to the layer *cur: the result replaces *cur (the layers in between come
  * from the pool and go back to it). False when a pass failed (the layer is then unspecified). */
-static bool fx_apply(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_dl *d, uint32_t first, uint32_t n, float k,
+static bool fx_apply(embi_gfx *gx, embi_rec *rec, const embi_dl *d, uint32_t first, uint32_t n, float k,
                      embi_layer *cur, bool clamp)
 {
     embi_fx *fx = gfx_fx(gx);
@@ -1482,14 +1490,14 @@ static bool fx_apply(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_dl *d, 
         }
         bool ok = false;
         if (x->kind == EMBI_FX_BLUR) {
-            ok = embi_fx_blur_edge(fx, cmd, cur, &out, x->sigma * k, clamp);
+            ok = embi_fx_blur_edge_rec(fx, rec, cur, &out, x->sigma * k, clamp);
         } else if (x->kind == EMBI_FX_MATRIX) {
-            ok = embi_fx_matrix(fx, cmd, cur, &out, x->m);
+            ok = embi_fx_matrix_rec(fx, rec, cur, &out, x->m);
         } else if (x->kind == EMBI_FX_SHADOW) {
             embi_layer blurred;
             if (embi_layer_acquire(gx->pool, cur->w, cur->h, &blurred)) {
-                ok = embi_fx_blur(fx, cmd, cur, &blurred, x->sigma * k) &&
-                     embi_fx_drop_shadow(fx, cmd, cur, &blurred, &out, x->dx * k, x->dy * k, x->color);
+                ok = embi_fx_blur_rec(fx, rec, cur, &blurred, x->sigma * k) &&
+                     embi_fx_drop_shadow_rec(fx, rec, cur, &blurred, &out, x->dx * k, x->dy * k, x->color);
                 embi_layer_release(gx->pool, &blurred);
             }
         }
@@ -1610,7 +1618,7 @@ static bool apply_clip_path(seg *s, const embi_ditem *b, const embi_dcpath *cp, 
     layer_seg_close(&cs);
     bool ok = embi_layer_acquire(gx->pool, L->w, L->h, &out);
     if (ok) {
-        ok = embi_fx_mask_apply(fx, s->cmd, L, &C, &out);
+        ok = embi_fx_mask_apply_rec(fx, s->rec, L, &C, &out);
         if (ok) {
             layer_swap(gx, L, &out);
         } else {
@@ -1659,7 +1667,7 @@ static bool apply_masks(seg *s, const embi_ditem *b, uint32_t begin, const irect
         if (mit->colors[0] == EMBI_MM_LUMINANCE) {
             embi_layer lum;
             if (embi_layer_acquire(gx->pool, L->w, L->h, &lum)) {
-                if (embi_fx_mask_luminance(fx, s->cmd, &M, &lum)) {
+                if (embi_fx_mask_luminance_rec(fx, s->rec, &M, &lum)) {
                     layer_swap(gx, &M, &lum);
                 } else {
                     embi_layer_release(gx->pool, &lum);
@@ -1680,7 +1688,7 @@ static bool apply_masks(seg *s, const embi_ditem *b, uint32_t begin, const irect
         }
         embi_layer out;
         if (embi_layer_acquire(gx->pool, L->w, L->h, &out)) {
-            ok = embi_fx_mask_combine(fx, s->cmd, &M, &acc, &out, mit->colors[1]);
+            ok = embi_fx_mask_combine_rec(fx, s->rec, &M, &acc, &out, mit->colors[1]);
             if (ok) {
                 layer_swap(gx, &acc, &out);
             } else {
@@ -1698,7 +1706,7 @@ static bool apply_masks(seg *s, const embi_ditem *b, uint32_t begin, const irect
     if (ok) {
         embi_layer out;
         if (embi_layer_acquire(gx->pool, L->w, L->h, &out)) {
-            ok = embi_fx_mask_apply(fx, s->cmd, L, &acc, &out);
+            ok = embi_fx_mask_apply_rec(fx, s->rec, L, &acc, &out);
             if (ok) {
                 layer_swap(gx, L, &out);
             } else {
@@ -1723,7 +1731,7 @@ static bool apply_blend(seg *s, uint32_t mode, const irect *lay, const irect *vi
     if (fx == nullptr || !embi_layer_acquire(gx->pool, L->w, L->h, &bk)) {
         return false;
     }
-    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(s->cmd);
+    SDL_GPUCopyPass *cp = rec_copy_pass(s->rec);
     if (cp == nullptr) {
         embi_layer_release(gx->pool, &bk);
         return false;
@@ -1736,7 +1744,7 @@ static bool apply_blend(seg *s, uint32_t mode, const irect *lay, const irect *vi
     SDL_EndGPUCopyPass(cp);
     bool ok = embi_layer_acquire(gx->pool, L->w, L->h, &out);
     if (ok) {
-        ok = embi_fx_blend(fx, s->cmd, L, &bk, &out, mode);
+        ok = embi_fx_blend_rec(fx, s->rec, L, &bk, &out, mode);
         if (ok) {
             layer_swap(gx, L, &out);
         } else {
@@ -1774,7 +1782,7 @@ static bool apply_plus(seg *s, const embi_ditem *b, const irect *lay, const irec
         layer_seg_close(&cs);
         bool ok = embi_layer_acquire(gx->pool, L->w, L->h, &out);
         if (ok) {
-            ok = embi_fx_mask_apply(fx, s->cmd, L, &C, &out);
+            ok = embi_fx_mask_apply_rec(fx, s->rec, L, &C, &out);
             if (ok) {
                 layer_swap(gx, L, &out);
             } else {
@@ -1794,7 +1802,7 @@ static bool apply_plus(seg *s, const embi_ditem *b, const irect *lay, const irec
         embi_layer_release(gx->pool, &bk);
         return false;
     }
-    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(s->cmd);
+    SDL_GPUCopyPass *cp = rec_copy_pass(s->rec);
     bool ok = cp != nullptr;
     if (ok) {
         const SDL_GPUTextureLocation from = {
@@ -1804,9 +1812,9 @@ static bool apply_plus(seg *s, const embi_ditem *b, const irect *lay, const irec
         SDL_CopyGPUTextureToTexture(cp, &from, &to, (Uint32)(vis->x1 - vis->x0), (Uint32)(vis->y1 - vis->y0), 1, false);
         SDL_EndGPUCopyPass(cp);
     }
-    ok = ok && embi_fx_plus(fx, s->cmd, L, &bk, &sum, opacity);
+    ok = ok && embi_fx_plus_rec(fx, s->rec, L, &bk, &sum, opacity);
     if (ok) {
-        cp = embi_gpu_begin_copy_pass(s->cmd);
+        cp = rec_copy_pass(s->rec);
         ok = cp != nullptr;
         if (ok) {
             const SDL_GPUTextureLocation from = {
@@ -1909,7 +1917,7 @@ static void render_filter_group(seg *s, uint32_t begin, uint32_t end, float opac
     s->st->layers++;
     s->st->effects = true;
 
-    bool ok = fx_apply(gx, s->cmd, d, b->aux2, b->aux3, k, &L, false);
+    bool ok = fx_apply(gx, s->rec, d, b->aux2, b->aux3, k, &L, false);
     if (ok && cpath != nullptr) {
         ok = apply_clip_path(s, b, cpath, &lay, &L);
         s->st->layers++;
@@ -1986,7 +1994,7 @@ static void render_backdrop(seg *s, const embi_ditem *it, float alpha, SDL_GPUTe
         seg_begin(s);
         return;
     }
-    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(s->cmd);
+    SDL_GPUCopyPass *cp = rec_copy_pass(s->rec);
     if (cp != nullptr) {
         const SDL_GPUTextureLocation from = {
             .texture = from_tex, .x = (Uint32)(lay.x0 - from_ox + from_tx), .y = (Uint32)(lay.y0 - from_oy + from_ty)};
@@ -1996,7 +2004,7 @@ static void render_backdrop(seg *s, const embi_ditem *it, float alpha, SDL_GPUTe
     }
     s->st->layers++;
     s->st->effects = true;
-    bool ok = cp != nullptr && fx_apply(gx, s->cmd, d, it->aux2, it->aux3, k, &L, true);
+    bool ok = cp != nullptr && fx_apply(gx, s->rec, d, it->aux2, it->aux3, k, &L, true);
     seg_begin(s);
     if (s->f == nullptr || !ok || L.tex == nullptr) {
         embi_layer_release(gx->pool, &L);
@@ -2848,7 +2856,7 @@ static void canvas_under(seg *s, uint32_t canvas_rgba)
     if (!embi_layer_acquire(gx->pool, s->cw, s->ch, &L)) {
         return;
     }
-    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(s->cmd);
+    SDL_GPUCopyPass *cp = rec_copy_pass(s->rec);
     if (cp != nullptr) {
         const SDL_GPUTextureLocation from = {.texture = s->target, .x = (Uint32)s->tx, .y = (Uint32)s->ty};
         const SDL_GPUTextureLocation to = {.texture = L.tex};
@@ -2990,7 +2998,7 @@ static void verify_compare(embi_gfx *gx, const gvpair *p)
     }
 }
 
-static bool draw_pass(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, SDL_GPUTexture *target,
+static bool draw_pass(embi_gfx *gx, embi_rec *rec, const embi_gfx_target *t, SDL_GPUTexture *target,
                       const embi_dl *d, const embi_damage *dm, embi_gfx_group_fn group, embi_gfx_stats *st, bool retained,
                       bool prep);
 
@@ -3001,11 +3009,9 @@ static bool verify_copy(embi_gfx *gx, gvpair *p, int k, const embi_gfx_target *t
                         embi_gfx_group_fn group, bool retained)
 {
     gverify *v = gx->verify;
-    SDL_GPUCommandBuffer *vc = SDL_AcquireGPUCommandBuffer(gx->dev);
-    if (vc == nullptr) {
-        return false;
-    }
-    SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(vc);
+    embi_rec vr;
+    embi_rec_own(&vr, gx->dev);
+    SDL_GPUCopyPass *cp = rec_copy_pass(&vr);
     if (cp != nullptr) {
         const SDL_GPUTextureLocation from = {.texture = t->tex};
         const SDL_GPUTextureLocation to = {.texture = v->scratch[k]};
@@ -3014,10 +3020,10 @@ static bool verify_copy(embi_gfx *gx, gvpair *p, int k, const embi_gfx_target *t
     }
     embi_gfx_stats vst;
     memset(&vst, 0, sizeof vst);
-    gx->cmd = vc;
+    gx->rec = &vr;
     gx->scene_redo = false;
-    bool ok = cp != nullptr && draw_pass(gx, vc, t, v->scratch[k], d, dm, group, &vst, retained, false) && !gx->scene_redo;
-    cp = ok ? embi_gpu_begin_copy_pass(vc) : nullptr;
+    bool ok = cp != nullptr && draw_pass(gx, &vr, t, v->scratch[k], d, dm, group, &vst, retained, false) && !gx->scene_redo;
+    cp = ok ? rec_copy_pass(&vr) : nullptr;
     if (cp != nullptr) {
         const SDL_GPUTextureRegion rg = {.texture = v->scratch[k], .w = t->w, .h = t->h, .d = 1};
         const SDL_GPUTextureTransferInfo ti = {.transfer_buffer = p->tb[k], .offset = 0, .pixels_per_row = t->w,
@@ -3025,7 +3031,7 @@ static bool verify_copy(embi_gfx *gx, gvpair *p, int k, const embi_gfx_target *t
         SDL_DownloadFromGPUTexture(cp, &rg, &ti);
         SDL_EndGPUCopyPass(cp);
     }
-    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(vc);
+    SDL_GPUFence *fence = embi_rec_finish_fence(&vr);
     if (fence != nullptr) {
         SDL_WaitForGPUFences(gx->dev, true, &fence, 1);
         SDL_ReleaseGPUFence(gx->dev, fence);
@@ -3033,7 +3039,7 @@ static bool verify_copy(embi_gfx *gx, gvpair *p, int k, const embi_gfx_target *t
     return fence != nullptr && cp != nullptr;
 }
 
-static void verify_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, const embi_dl *d,
+static void verify_draw(embi_gfx *gx, embi_rec *rec, const embi_gfx_target *t, const embi_dl *d,
                         const embi_damage *dm, embi_gfx_group_fn group)
 {
     if (!verify_format_ok(gx->fmt) || !verify_prepare(gx, t->w, t->h)) {
@@ -3052,7 +3058,7 @@ static void verify_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_
     }
     gx->chunks.len = 0;
     ok = ok && verify_copy(gx, &p, 1, t, d, dm, group, false);
-    gx->cmd = cmd;
+    gx->rec = rec;
     if (ok) {
         p.w = t->w;
         p.h = t->h;
@@ -3190,7 +3196,7 @@ static void draw_rects_add(draw_rects *d, int32_t x0, int32_t y0, int32_t x1, in
 
 /* One pass of a draw into target (the view's texture, or the verification's copy of it): retained records the root frames
  * into the scene; prep decides the groups' layers first (a second pass of the same draw reuses the first one's). */
-static bool draw_pass(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, SDL_GPUTexture *target,
+static bool draw_pass(embi_gfx *gx, embi_rec *rec, const embi_gfx_target *t, SDL_GPUTexture *target,
                       const embi_dl *d, const embi_damage *dm, embi_gfx_group_fn group, embi_gfx_stats *st, bool retained,
                       bool prep)
 {
@@ -3199,7 +3205,7 @@ static bool draw_pass(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_ta
     s.retained = retained;
     s.gx = gx;
     s.d = d;
-    s.cmd = cmd;
+    s.rec = rec;
     s.target = target;
     s.tw = t->w;
     s.th = t->h;
@@ -3322,7 +3328,7 @@ static bool draw_pass(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_ta
 }
 
 /* Draws the list into the target (see gfx.h). */
-bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t, const embi_dl *d,
+bool embi_gfx_draw(embi_gfx *gx, embi_rec *rec, const embi_gfx_target *t, const embi_dl *d,
                    const embi_damage *dm, embi_gfx_group_fn group, embi_gfx_stats *st)
 {
     uint64_t t0 = SDL_GetPerformanceCounter();
@@ -3332,7 +3338,7 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
     gx->text_aa = t->text_aa;
     gx->text_hinting = t->text_hinting;
     gx->animating = t->animating;
-    gx->cmd = cmd;
+    gx->rec = rec;
     gx->last_draw_ms = SDL_GetTicks();
     embi_layer_cache_begin(&gx->lcache);
     /* The moving layers composited last time: the pixels there are not exact, so they are repainted now (below) unless this
@@ -3344,7 +3350,7 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
         gx->mrects.len = 0;
     }
     if (gx->canvas != nullptr) {
-        embi_canvas_gpu_flush(gx->canvas, cmd); /* the canvases' recorded drawing, before any frame of the view */
+        embi_canvas_gpu_flush_rec(gx->canvas, rec); /* the canvases' recorded drawing, before any frame of the view */
     }
     if (gx->nbitmaps > EMBI_GFX_MAX_BITMAPS) {
         bitmaps_release(gx); /* between frames: the regions of the last frame are not in use any more */
@@ -3382,15 +3388,15 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
     const bool whole_tex = t->tex_x == 0 && t->tex_y == 0 && (t->tex_w == 0 || t->tex_w == t->w) &&
                            (t->tex_h == 0 || t->tex_h == t->h);
     if (scene != nullptr && gx->verify_on && whole_tex) {
-        verify_draw(gx, cmd, t, d, dm, group);
+        verify_draw(gx, rec, t, d, dm, group);
     }
     gx->scene_redo = false;
-    bool ok = draw_pass(gx, cmd, t, t->tex, d, dm, group, st, scene != nullptr, true);
+    bool ok = draw_pass(gx, rec, t, t->tex, d, dm, group, st, scene != nullptr, true);
     if (gx->scene_redo) {
         /* A scene frame could not be drawn (the scene was full): the draw is recorded again without it, over the same
          * damage (each frame repaints what it covers), and the scene rebuilds before its next draw. */
         gx->scene_redo = false;
-        ok = draw_pass(gx, cmd, t, t->tex, d, dm, group, st, false, false) && ok;
+        ok = draw_pass(gx, rec, t, t->tex, d, dm, group, st, false, false) && ok;
     }
     if (scene != nullptr) {
         embi_scene_end_frame(scene);
@@ -3405,14 +3411,15 @@ bool embi_gfx_draw(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, const embi_gfx_targe
     }
     gx->gp.len = 0;
     embi_layer_cache_end(&gx->lcache); /* the textures of the layers it drops were composited by the frames above */
+    gx->rec = nullptr;
     st->record_ms += (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
     return ok;
 }
 
-bool embi_gfx_blit(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src, uint32_t sw, uint32_t sh,
+bool embi_gfx_blit(embi_gfx *gx, embi_rec *rec, SDL_GPUTexture *src, uint32_t sw, uint32_t sh,
                    SDL_GPUTexture *dst, uint32_t dw, uint32_t dh)
 {
-    if (gx == nullptr || cmd == nullptr || src == nullptr || dst == nullptr || sw == 0 || sh == 0 || dw == 0 || dh == 0) {
+    if (gx == nullptr || rec == nullptr || src == nullptr || dst == nullptr || sw == 0 || sh == 0 || dw == 0 || dh == 0) {
         return false;
     }
     /* The present copy is one SDL_BlitGPUTexture of the whole source over the whole destination, not a frame of the
@@ -3431,7 +3438,7 @@ bool embi_gfx_blit(embi_gfx *gx, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src,
     bi.flip_mode = SDL_FLIP_NONE;
     bi.filter = (sw != dw || sh != dh) ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
     bi.cycle = false;
-    embi_gpu_blit(cmd, &bi);
+    embi_rec_blit(rec, &bi);
     return true;
 }
 

@@ -157,6 +157,12 @@ bool draw_frame(SDL_GPUDevice *dev, SDL_Window *win, emb_view *view)
 
 - `emb_view_render` returns true when the picture changed. The first call draws the whole view. A frame that changed
   nothing records no GPU work, so you can skip your own composite when it returns false and your target keeps its content.
+- On Direct3D 12 a command buffer can hold only so many descriptors, and a page with hundreds of filters, masks or blend
+  modes needs more than one. There `emb_view_render` records the frame on command buffers of Ember's own and submits them
+  during the call: `cmd` receives nothing, and the picture is in `emb_view_texture` once the command buffers you submit
+  afterwards run (they run after Ember's). On other backends the frame is recorded into `cmd` and never submitted.
+  `emb_view_stats` tells what a frame cost: `command_buffers` (the ones Ember submitted), `pipeline_binds` and
+  `sampler_descriptors_peak` (the most sampler descriptors one command buffer needed).
 - While an animation or a smooth scroll runs, `emb_view_render` keeps returning true: keep calling it every frame.
 - `emb_view_texture` returns the view's texture. Any size or scale change that alters the pixel size replaces it, so fetch
   it again after `emb_view_resize` or `emb_view_set_scale`.
@@ -178,7 +184,9 @@ bool draw_frame(SDL_GPUDevice *dev, SDL_Window *win, emb_view *view)
 ### Rendering into your own textures
 
 `emb_view_render_to` draws a view into a rectangle of a texture the host owns, such as an atlas that holds several views.
-Ember records into the command buffer you pass and never submits it.
+Ember records into the command buffer you pass and never submits it. (On Direct3D 12 it draws the frame into a texture of the
+view's size on command buffers of its own, submitted during the call, and records one copy of the whole rectangle into
+your command buffer; see below.)
 
 ```c
 #include <ember/ember.h>
@@ -206,15 +214,25 @@ bool draw_two_views(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *atlas, emb_view *
 - The rectangle is `emb_view_device_size` at (x, y). It must lie inside the texture; a rectangle that does not fit is refused
   (logged, nothing recorded).
 - The texture must be in the view's format (`emb_view_desc.format`) and have COLOR_TARGET usage. Only mip level 0 is drawn.
-- Ember writes only inside the rectangle, and it never submits. Pass ordering and the submit are yours.
+- Ember writes only inside the rectangle, and it never submits your command buffer. Pass ordering and the submit are yours.
+  On Direct3D 12 (where one command buffer holds a limited number of descriptors) the view is drawn into its own texture on
+  command buffers of Ember's, submitted during the call, and your command buffer receives one copy of the view's whole
+  rectangle into the target, at the place of the call: a clear you recorded before it stays under the picture. A call that
+  changed nothing under `EMB_RENDER_PRESERVED` copies nothing. A view created with `EMB_VIEW_NO_TEXTURE` then holds a private
+  texture of its device size, made at the first call, made again when the size changes and released with the view. The copy
+  reads that texture when your command buffer runs, so when the same view changes and is drawn again before you submit it,
+  submit in between.
 - `EMB_RENDER_PRESERVED` says that the rectangle still holds the view's previous picture: the same texture, x, y and device
   size, and nothing else drawn there since. Then only the damage is drawn again, and the call returns false when nothing
   changed. Without the flag, or when any of those differ from the previous call, the whole rectangle is drawn. Ember keeps
   the record itself, so passing the flag on every call is safe, the first one included and after an error.
-- Create a view with `EMB_VIEW_NO_TEXTURE` in `emb_view_desc.flags` when it is drawn only this way. The view then makes no
-  texture of its own: `emb_view_texture` returns nullptr, and `emb_view_render` records nothing and returns false.
-- A view drawn with `emb_view_render_to` can also be drawn with `emb_view_render`. Each switch between the two draws the
-  whole picture once.
+- Create a view with `EMB_VIEW_NO_TEXTURE` in `emb_view_desc.flags` when it is drawn only this way. With the flag
+  `emb_view_texture` returns nullptr, and `emb_view_render` records nothing and returns false. On Direct3D 12, where the
+  per-command-buffer limit applies, `emb_view_render_to` still keeps one private texture of the view's device size (so the
+  flag does not save that memory there), made again when the size changes and released with the view.
+- A view drawn with `emb_view_render_to` can also be drawn with `emb_view_render`. Each switch between the two puts the
+  whole picture in the place that did not have it: on most backends by drawing it again, on Direct3D 12 for a view with a
+  texture of its own by copying the whole rectangle, without drawing.
 
 ### UI in a 3D world
 

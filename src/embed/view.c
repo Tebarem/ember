@@ -649,6 +649,8 @@ void emb_view_destroy(emb_view *v)
     if (v->gfx != nullptr) {
         embi_gfx_texture_destroy(v->gfx, v->tex);
         v->tex = nullptr;
+        embi_gfx_texture_destroy(v->gfx, v->bk_tex);
+        v->bk_tex = nullptr;
         if (!child) {
             embi_gfx_destroy(v->gfx);
         }
@@ -1620,9 +1622,12 @@ void embi_view_stats_gpu(emb_view *v)
     v->st.gpu_draws = c.draws;
     v->st.blits = c.blits;
     v->st.upload_bytes = c.upload_bytes;
+    v->st.pipeline_binds = c.pipeline_binds;
+    v->st.command_buffers = c.cmds;
+    v->st.sampler_descriptors_peak = c.peak_sampler_descs;
 }
 
-bool embi_view_frame(emb_view *v, SDL_GPUCommandBuffer *cmd)
+bool embi_view_frame(emb_view *v, embi_rec *rec)
 {
     const uint64_t t0 = SDL_GetPerformanceCounter();
     embi_gpu_counters_reset();
@@ -1632,8 +1637,8 @@ bool embi_view_frame(emb_view *v, SDL_GPUCommandBuffer *cmd)
         v->dbg.paint_ms = v->st.display_list_ms;
     }
     /* IF1: the frames draw into their textures first: this view's list samples them. */
-    embi_frames_draw(v, cmd);
-    bool drew = embi_view_draw(v, cmd, changed);
+    embi_frames_draw(v, rec);
+    bool drew = embi_view_draw(v, rec, changed);
     embi_view_stats_gpu(v);
     v->st.frame_cpu_ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
     return drew;
@@ -1658,12 +1663,12 @@ static void fill_target(emb_view *v, embi_gfx_target *t, SDL_GPUTexture *tex, ui
 }
 
 /* Records the damage of the last update into t. Returns whether the frame was recorded. */
-static bool draw_damage(emb_view *v, SDL_GPUCommandBuffer *cmd, const embi_gfx_target *t)
+static bool draw_damage(emb_view *v, embi_rec *rec, const embi_gfx_target *t)
 {
     const bool child = embi_frames_parent(v) != nullptr;
     embi_gfx_stats gs;
     memset(&gs, 0, sizeof gs);
-    bool ok = embi_gfx_draw(gfx_of(v), cmd, t, &v->dl[v->cur], &v->damage, embi_doc_group_mode, &gs);
+    bool ok = embi_gfx_draw(gfx_of(v), rec, t, &v->dl[v->cur], &v->damage, embi_doc_group_mode, &gs);
     v->st.upload_ms = gs.upload_ms;
     v->st.gpu_ms = gs.record_ms;
     v->st.record_ms = gs.record_ms;
@@ -1679,17 +1684,21 @@ static bool draw_damage(emb_view *v, SDL_GPUCommandBuffer *cmd, const embi_gfx_t
     return ok;
 }
 
-bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed)
+/* Draws the damage of the last update into tex, a texture of the view's device size that holds the view's last picture (the
+ * view's own, or the backing texture of emb_view_render_to). *ok is false when the frame could not be started. Returns whether
+ * anything was drawn. */
+static bool draw_into(emb_view *v, embi_rec *rec, SDL_GPUTexture *tex, bool changed, bool *ok)
 {
+    *ok = true;
     v->st.damage_rects = changed ? v->damage.rects.len : 0;
     v->st.damage_area = changed ? v->damage.area : 0;
     v->st.full_redraw = changed && v->damage.full;
-    if (changed && v->tex == nullptr) {
+    if (changed && tex == nullptr) {
         v->force_full = v->hard_full = true;
         v->paint_dirty = true;
         v->paint_other = v->paint_ext = true;
     }
-    if (!changed || v->tex == nullptr) {
+    if (!changed || tex == nullptr) {
         if (embi_frames_parent(v) == nullptr) {
             embi_gfx_trim_idle(v->gfx);
         }
@@ -1706,14 +1715,14 @@ bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed)
         return false;
     }
     embi_gfx_target t;
-    fill_target(v, &t, v->tex, v->dev_w, v->dev_h);
-    const bool ok = draw_damage(v, cmd, &t);
-    if (ok && (v->flags & EMB_VIEW_MIPMAPS) != 0) {
-        SDL_GenerateMipmapsForGPUTexture(cmd, v->tex);
+    fill_target(v, &t, tex, v->dev_w, v->dev_h);
+    *ok = draw_damage(v, rec, &t);
+    if (*ok && tex == v->tex && (v->flags & EMB_VIEW_MIPMAPS) != 0) {
+        embi_rec_mipmaps(rec, tex, view_levels(v, v->dev_w, v->dev_h));
     }
     v->drew_own = true;
     v->rt_valid = false;
-    if (!ok) {
+    if (!*ok) {
         /* The damage is consumed but the texture was not drawn: the next frame redraws everything. */
         v->force_full = v->hard_full = true;
         v->have_prev = false;
@@ -1723,6 +1732,25 @@ bool embi_view_draw(emb_view *v, SDL_GPUCommandBuffer *cmd, bool changed)
         embi_rt_log(v->rt, EMB_LOG_WARN, "a frame could not be started");
     }
     return true;
+}
+
+bool embi_view_draw(emb_view *v, embi_rec *rec, bool changed)
+{
+    bool ok;
+    return draw_into(v, rec, v->tex, changed, &ok);
+}
+
+/* A recording for the frames of an offscreen view: the caller's command buffer when the device has no budget per command
+ * buffer, else command buffers of Ember's own. */
+static bool view_rec(emb_view *view, embi_rec *rec, SDL_GPUCommandBuffer *cmd)
+{
+    uint32_t s, vw;
+    if (embi_gpu_cmd_budget(view->dev, &s, &vw)) {
+        embi_rec_own(rec, view->dev);
+        return true;
+    }
+    embi_rec_host(rec, view->dev, cmd);
+    return false;
 }
 
 bool emb_view_render(emb_view *view, SDL_GPUCommandBuffer *cmd)
@@ -1735,7 +1763,89 @@ bool emb_view_render(emb_view *view, SDL_GPUCommandBuffer *cmd)
         view->force_full = true;
         view->paint_dirty = true;
     }
-    return embi_view_frame(view, cmd);
+    const uint64_t t0 = SDL_GetPerformanceCounter();
+    embi_rec rec;
+    const bool owned = view_rec(view, &rec, cmd);
+    const bool drew = embi_view_frame(view, &rec);
+    if (owned) {
+        embi_rec_finish(&rec); /* what the frame recorded on its own command buffers goes to the queue now */
+        embi_view_stats_gpu(view);
+        view->st.frame_cpu_ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+    }
+    return drew;
+}
+
+/* The texture emb_view_render_to draws into on a device with a budget per command buffer: the view's own, else a private one
+ * of the device size (made on first need, remade when the size changes). */
+static SDL_GPUTexture *backing_texture(emb_view *view, uint32_t w, uint32_t h)
+{
+    if (view->tex != nullptr) {
+        return view->tex;
+    }
+    if (view->bk_tex == nullptr || view->bk_w != w || view->bk_h != h) {
+        embi_gfx_texture_destroy(view->gfx, view->bk_tex);
+        view->bk_tex = embi_gfx_texture_create(view->gfx, w, h, embi_frames_parent(view) != nullptr, 1u);
+        view->bk_w = w;
+        view->bk_h = h;
+        view->drew_own = false; /* the new texture holds nothing */
+        view->rt_valid = false;
+    }
+    return view->bk_tex;
+}
+
+/* emb_view_render_to on a device with a budget per command buffer. The frame is drawn into the backing texture on Ember's own
+ * command buffers, which always hold the last picture, and the whole rectangle is copied from it into the host's texture in
+ * cmd. The rectangle is copied when the picture changed or when it is not the one that holds the last picture (the call
+ * before drew elsewhere, or did not preserve it). */
+static bool render_to_copy(emb_view *view, SDL_GPUCommandBuffer *cmd, const emb_render_target *target, uint32_t w, uint32_t h)
+{
+    const uint64_t t0 = SDL_GetPerformanceCounter();
+    SDL_GPUTexture *bk = backing_texture(view, w, h);
+    if (bk == nullptr) {
+        embi_rt_log(view->rt, EMB_LOG_ERROR, "emb_view_render_to: the view's texture (%ux%u px) could not be created",
+                    (unsigned)w, (unsigned)h);
+        return false;
+    }
+    const bool same = (target->flags & EMB_RENDER_PRESERVED) != 0 && view->rt_valid && view->rt_tex == target->texture &&
+                      view->rt_x == target->x && view->rt_y == target->y && view->rt_w == w && view->rt_h == h;
+    if (!view->drew_own) {
+        view->force_full = true;
+        view->paint_dirty = true;
+    }
+    embi_gpu_counters_reset();
+    embi_rec rec;
+    embi_rec_own(&rec, view->dev);
+    const bool changed = embi_view_update(view);
+    embi_frames_draw(view, &rec);
+    bool ok = true;
+    (void)draw_into(view, &rec, bk, changed, &ok);
+    embi_rec_finish(&rec);
+    bool copied = false;
+    if (ok && (changed || !same)) {
+        SDL_GPUCopyPass *cp = embi_gpu_begin_copy_pass(cmd);
+        if (cp != nullptr) {
+            const SDL_GPUTextureLocation from = {.texture = bk};
+            const SDL_GPUTextureLocation to = {.texture = target->texture, .x = (Uint32)target->x, .y = (Uint32)target->y};
+            SDL_CopyGPUTextureToTexture(cp, &from, &to, w, h, 1, false);
+            SDL_EndGPUCopyPass(cp);
+            copied = true;
+        }
+        ok = copied;
+    }
+    if (ok) {
+        view->rt_tex = target->texture;
+        view->rt_x = target->x;
+        view->rt_y = target->y;
+        view->rt_w = w;
+        view->rt_h = h;
+        view->rt_valid = true;
+    } else {
+        view->rt_valid = false;
+        embi_rt_log(view->rt, EMB_LOG_WARN, "emb_view_render_to: a frame could not be started");
+    }
+    embi_view_stats_gpu(view);
+    view->st.frame_cpu_ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+    return ok && (changed || copied);
 }
 
 bool emb_view_render_to(emb_view *view, SDL_GPUCommandBuffer *cmd, const emb_render_target *target)
@@ -1762,6 +1872,12 @@ bool emb_view_render_to(emb_view *view, SDL_GPUCommandBuffer *cmd, const emb_ren
         embi_rt_log(view->rt, EMB_LOG_WARN, "emb_view_render_to: the view's rectangle lies outside the target texture");
         return false;
     }
+    {
+        uint32_t s, vw;
+        if (view->gfx != nullptr && embi_gpu_cmd_budget(view->dev, &s, &vw)) {
+            return render_to_copy(view, cmd, target, w, h);
+        }
+    }
 
     /* A rectangle that holds the previous picture of this view is drawn in part; any other is drawn whole. */
     const bool preserved = (target->flags & EMB_RENDER_PRESERVED) != 0;
@@ -1771,11 +1887,13 @@ bool emb_view_render_to(emb_view *view, SDL_GPUCommandBuffer *cmd, const emb_ren
         view->force_full = true;
         view->paint_dirty = true;
     }
+    embi_rec rec;
+    embi_rec_host(&rec, view->dev, cmd);
     const bool changed = embi_view_update(view);
     /* IF1: the frames draw into their textures first: this view's list samples them. */
-    embi_frames_draw(view, cmd);
+    embi_frames_draw(view, &rec);
     if (!changed) {
-        return embi_view_draw(view, cmd, false);
+        return embi_view_draw(view, &rec, false);
     }
     view->st.damage_rects = view->damage.rects.len;
     view->st.damage_area = view->damage.area;
@@ -1787,7 +1905,7 @@ bool emb_view_render_to(emb_view *view, SDL_GPUCommandBuffer *cmd, const emb_ren
     t.tex_y = target->y;
     t.tex_w = target->texture_w;
     t.tex_h = target->texture_h;
-    const bool ok = draw_damage(view, cmd, &t);
+    const bool ok = draw_damage(view, &rec, &t);
     if (ok) {
         view->rt_tex = target->texture;
         view->rt_x = target->x;
