@@ -8,8 +8,10 @@
  * once sparse, in the `sparse` dictionary. Dictionary mode starts past 64 named properties, after a
  * deletion that is not the last property, or after an attribute change on a named property. A
  * prototype change keeps shape mode: the chain is rebuilt from the new prototype's root.
- * Elements turn sparse on a write past index 2 * elements_len + 1024, or on any element with
- * non-default attributes. The extensible flag lives in the object header (not the shape).
+ * Elements turn sparse on a write past index 2 * elements_len + 1024, on a gap write that must grow
+ * the block past 4096 slots while fewer than a quarter of the new length would be filled (counted
+ * once per capacity growth), or on any element with non-default attributes. The extensible flag
+ * lives in the object header (not the shape).
  *
  * Internal methods return int tristates: EMBI_JS_NO, EMBI_JS_YES, or EMBI_JS_THREW when a JS
  * exception is pending (rt->pending_exception). Value results return EMBI_JS_EXCEPTION on throw.
