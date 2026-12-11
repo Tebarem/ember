@@ -21,7 +21,8 @@
  *
  * What the entries hold (their arrays, the paths they hold a reference to, the styles they retain) is kept under a byte
  * budget: the least recently used entries go first. A subtree is kept only on its second miss, so one whose key is new on
- * every paint (a style that is made again each time) is walked and never evicts what does hit.
+ * every paint (a style that is made again each time) is walked and never evicts what does hit. The first misses are
+ * remembered 4 to a set, so up to 4 subtrees whose keys share a set are all kept.
  */
 #include "svg/svg_int.h"
 
@@ -30,7 +31,9 @@
 
 #include <string.h>
 
-enum { IC_SETS = 64, IC_WAYS = 4, IC_MAX_NODES = 256, IC_MAX_ITEMS = 1024, IC_MAX_CALLS = 256, IC_SEEN = 256 };
+enum { IC_SETS = 64, IC_WAYS = 4, IC_MAX_NODES = 256, IC_MAX_ITEMS = 1024, IC_MAX_CALLS = 256 };
+/* The first-miss table: 4 ways in each of 64 sets. */
+enum { IC_SEEN_SETS = 64, IC_SEEN_WAYS = 4 };
 /* What the entries may hold in all. */
 #define IC_BYTES_MAX ((size_t)1 << 20)
 /* What a retained style counts for: its record (the value blocks it points to are shared with other styles). */
@@ -63,7 +66,8 @@ struct embi_svg_icache {
     ic_ent ent[IC_SETS][IC_WAYS];
     uint32_t clock;
     size_t bytes;              /* of all the entries */
-    uint64_t seen[IC_SEEN];    /* the keys of subtrees that missed once and were not kept, by key % IC_SEEN */
+    uint64_t seen[IC_SEEN_SETS][IC_SEEN_WAYS]; /* the keys of subtrees that missed once, by key % IC_SEEN_SETS */
+    uint8_t seen_next[IC_SEEN_SETS];           /* the way of each set that the next first miss takes */
     embi_style_engine *se; /* the engine of the retained styles */
     embi_svg_icache_stats st;
     EMBI_VEC(const embi_style *) sty; /* scratch: the styles of the subtree being looked up */
@@ -559,12 +563,20 @@ void embi_svg_paint_cached(embi_svg_icache *c, const embi_svg_env *env, embi_dl 
         return;
     }
     c->st.misses++;
-    uint64_t *seen = &c->seen[key % IC_SEEN];
-    if (*seen != key) {
-        *seen = key; /* the first miss: kept on the next one */
+    uint64_t *seen = c->seen[key % IC_SEEN_SETS], *way = nullptr;
+    for (uint32_t w = 0; w < IC_SEEN_WAYS && way == nullptr; w++) {
+        if (seen[w] == key) {
+            way = &seen[w];
+        }
+    }
+    if (way == nullptr) {
+        uint8_t *next = &c->seen_next[key % IC_SEEN_SETS];
+        seen[*next] = key; /* the first miss: kept on the next one */
+        *next = (uint8_t)((*next + 1u) % IC_SEEN_WAYS);
         embi_svg_paint(env, dl, svg, box, xform, clip);
         return;
     }
+    *way = 0; /* the second miss: the way is free again */
     const ic_mark m = mark_of(dl);
     const uint64_t refs0 = g_refs;
     c->cap.len = 0;
