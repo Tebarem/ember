@@ -239,4 +239,41 @@ EMB_TEST(gc_wb_target_survives_a_non_lifo_leave)
     wbt_scrub();
 }
 
+/* Nothing entered, and the runtime that left last is b: a store into an old owner of a goes to b's heap unless the
+ * code that stores names its runtime first (embi_js_wb_activate, as a bindings scope opened by the embedder does:
+ * the payload of an event is built before the dispatch enters). Without the call the first two checks see the entry
+ * in b, and a's next minor collection frees the cell the owner holds. */
+static EMB_TEST_NOIPA void activate_body(void)
+{
+    two_rt x;
+    two_rt_open(&x);
+    embi_js_enter(x.b);
+    embi_js_leave(x.b);
+    embi_js_wb_activate(x.a);
+    store_young(x.a, x.owner_a);
+    EMB_CHECK(x.a->heap.remembered.len == 1u);
+    EMB_CHECK(x.b->heap.remembered.len == 0u);
+    wbt_scrub();
+    embi_js_gc_minor(x.a);
+    EMB_CHECK(embi_js_heap_find_cell(&x.a->heap, (uintptr_t)embi_js_as_cell(x.owner_a->payload)) != nullptr);
+    EMB_CHECK(embi_js_as_cell(x.owner_a->payload)->type == EMBI_JS_CELL_SHAPE);
+    /* With a runtime entered the call changes nothing: the target stays on the innermost one. */
+    embi_js_enter(x.b);
+    embi_js_wb_activate(x.a);
+    store_young(x.b, x.owner_b);
+    EMB_CHECK(x.b->heap.remembered.len == 1u);
+    embi_js_leave(x.b);
+    wbt_scrub();
+    embi_js_gc(x.a);
+    embi_js_gc(x.b);
+    two_rt_close(&x);
+}
+
+EMB_TEST(gc_wb_activate_names_the_runtime_stored_into)
+{
+    wbt_scrub();
+    activate_body();
+    wbt_scrub();
+}
+
 EMB_TEST_MAIN()

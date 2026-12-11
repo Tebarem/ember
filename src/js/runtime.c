@@ -195,6 +195,13 @@ void embi_js_leave(embi_js_runtime *rt)
     }
 }
 
+void embi_js_wb_activate(embi_js_runtime *rt)
+{
+    if (embi_js_entered == nullptr) {
+        embi_js_wb_heap = wb_target_of(rt);
+    }
+}
+
 double embi_js_compile_ms(const embi_js_runtime *rt)
 {
     return (double)rt->compile_ticks * 1000.0 / (double)SDL_GetPerformanceFrequency();
