@@ -2,6 +2,8 @@
 
 #include "js/js.h"
 
+#include <string.h>
+
 /* J5n2: the write barrier target is per thread and follows the innermost runtime entered on the
  * thread, and rests on the runtime that left last. The old scheme restored, at the outermost leave,
  * the target saved at the outermost enter. With two generational runtimes (the target sits on the
@@ -273,6 +275,50 @@ EMB_TEST(gc_wb_activate_names_the_runtime_stored_into)
 {
     wbt_scrub();
     activate_body();
+    wbt_scrub();
+}
+
+/* A call the embedder starts does not enter the runtime (a timer, a listener, the host channel's onMessage). With
+ * another runtime's script run last, the function's stores went to that runtime's heap: here an old array of a gets a
+ * young string, as a page's message queue does, and a's next minor collection must keep it. Without the activation in
+ * embi_js_call the entry goes to b and the string is freed. */
+static EMB_TEST_NOIPA void call_body(void)
+{
+    embi_js_runtime *a = embi_js_runtime_new();
+    embi_js_runtime *b = embi_js_runtime_new();
+    embi_js_realm *ra = embi_js_realm_new(a);
+    embi_js_realm *rb = embi_js_realm_new(b);
+    const char *src = "var box = []; function put(s) { box.push(s + '!'); } function first() { return box[0]; }";
+    EMB_CHECK(embi_js_eval(ra, src, strlen(src), "a.js", 0) != EMBI_JS_EXCEPTION);
+    embi_js_gc(a); /* box is old now */
+    embi_js_value put = embi_js_get(a, ra->global, embi_js_key_c(a, "put"));
+    embi_js_value first = embi_js_get(a, ra->global, embi_js_key_c(a, "first"));
+    EMB_CHECK(embi_js_is_callable(put) && embi_js_is_callable(first));
+    EMB_CHECK(a->heap.remembered.len == 0u);
+    const char *other = "var n = 1;";
+    EMB_CHECK(embi_js_eval(rb, other, strlen(other), "b.js", 0) != EMBI_JS_EXCEPTION); /* b left last */
+    embi_js_value arg = embi_js_from_string(embi_js_str_new_utf8(a, "message", 7));
+    EMB_CHECK(embi_js_call(a, put, EMBI_JS_UNDEFINED, 1, &arg) != EMBI_JS_EXCEPTION);
+    EMB_CHECK(a->heap.remembered.len >= 1u);
+    EMB_CHECK(b->heap.remembered.len == 0u);
+    wbt_scrub();
+    embi_js_gc_minor(a);
+    embi_js_value got = embi_js_call(a, first, EMBI_JS_UNDEFINED, 0, nullptr);
+    EMB_CHECK(embi_js_is_string(got));
+    if (embi_js_is_string(got)) {
+        EMB_CHECK(embi_js_heap_find_cell(&a->heap, (uintptr_t)embi_js_as_cell(got)) != nullptr);
+        EMB_CHECK(embi_js_as_cell(got)->type == EMBI_JS_CELL_STRING);
+    }
+    embi_js_realm_free(rb);
+    embi_js_realm_free(ra);
+    embi_js_runtime_free(b);
+    embi_js_runtime_free(a);
+}
+
+EMB_TEST(gc_wb_target_is_the_runtime_of_a_call_the_embedder_starts)
+{
+    wbt_scrub();
+    call_body();
     wbt_scrub();
 }
 

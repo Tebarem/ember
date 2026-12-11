@@ -1006,6 +1006,12 @@ embi_js_value embi_js_call(embi_js_runtime *rt, embi_js_value f, embi_js_value t
     if (!embi_js_is_callable(f)) {
         return embi_js_throw_type_error(rt, "not a function");
     }
+    /* A call the embedder starts (a timer, a listener, the host channel's onMessage) does not enter the runtime: what
+     * the function stores must still reach this runtime's write barrier, and with a second document on the thread the
+     * target may rest on that one's heap (embi_js_wb_activate). */
+    if (rt->nest == 0) {
+        embi_js_wb_activate(rt);
+    }
     embi_js_object *o = embi_js_as_object(f);
     return o->klass->call(rt, o, this_v, argc, argv);
 }
@@ -1019,6 +1025,9 @@ embi_js_value embi_js_construct(embi_js_runtime *rt, embi_js_value f, int argc,
     embi_js_object *o = embi_js_as_object(f);
     if (!o->klass->construct) {
         return embi_js_throw_type_error(rt, "not a constructor");
+    }
+    if (rt->nest == 0) {
+        embi_js_wb_activate(rt); /* as embi_js_call */
     }
     return o->klass->construct(rt, o, argc, argv, new_target);
 }

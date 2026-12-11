@@ -198,7 +198,10 @@ void embi_js_leave(embi_js_runtime *rt)
 void embi_js_wb_activate(embi_js_runtime *rt)
 {
     if (embi_js_entered == nullptr) {
-        embi_js_wb_heap = wb_target_of(rt);
+        embi_js_heap *h = wb_target_of(rt);
+        if (embi_js_wb_heap != h) {
+            embi_js_wb_heap = h;
+        }
     }
 }
 
