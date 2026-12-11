@@ -16,8 +16,12 @@
 /* J5j: a plain object is 96 bytes (the 96-byte size class), down from 120. */
 static_assert(sizeof(embi_js_object) == 96, "embi_js_object must stay 96 bytes");
 
-/* Dense elements may grow to 2 * len + this gap before the object turns sparse. */
+/* Dense elements may grow to 2 * len + this gap before the object turns sparse, subject to
+ * EMBI_JS_DENSE_COUNT_MIN below. */
 #define EMBI_JS_DENSE_GAP 1024u
+/* A gap write that needs more capacity and ends past this many slots must find the array at least a quarter
+ * full (counted once per capacity growth, so the cost is amortized) or the object turns sparse. */
+#define EMBI_JS_DENSE_COUNT_MIN 4096u
 /* Objects whose dictionary has this many tombstones (and more tombstones than live entries) are
  * compacted. */
 #define EMBI_JS_DICT_COMPACT_MIN 8u
@@ -551,6 +555,28 @@ static bool store_get(embi_js_runtime *rt, embi_js_object *o, embi_js_key k, emb
     return true;
 }
 
+/* A gap write at index i > elements_len keeps the elements dense only if the array stays well filled. A write
+ * that fits the allocated capacity or ends below EMBI_JS_DENSE_COUNT_MIN slots is always allowed. One that
+ * must grow the block ends past that size, so the elements below elements_len are counted: the array stays
+ * dense when the filled slots, with the new one, are at least a quarter of the new length. The count runs only
+ * when the capacity grows, which is geometric, so its cost is amortized O(1) per write. */
+static bool dense_gap_ok(const embi_js_object *o, uint32_t i)
+{
+    uint64_t n = (uint64_t)i + 1u;
+    if (n < EMBI_JS_DENSE_COUNT_MIN || n <= elems_cap(o)) {
+        return true;
+    }
+    uint64_t filled = 1;
+    if (embi_js_obj_is_packed(o)) {
+        filled += o->elements_len;
+    } else {
+        for (uint32_t j = 0; j < o->elements_len; j++) {
+            filled += !embi_js_is_empty(o->elements[j]);
+        }
+    }
+    return filled * 4u >= n;
+}
+
 /* Adds a property that does not exist yet. Extensibility is the caller's check. */
 static void store_add(embi_js_runtime *rt, embi_js_object *o, embi_js_key k, embi_js_value v,
                       uint8_t attrs)
@@ -564,7 +590,8 @@ static void store_add(embi_js_runtime *rt, embi_js_object *o, embi_js_key k, emb
                 o->elements[i] = v; /* fills a hole */
                 return;
             }
-            if ((uint64_t)i <= 2ull * o->elements_len + EMBI_JS_DENSE_GAP) {
+            if ((uint64_t)i <= 2ull * o->elements_len + EMBI_JS_DENSE_GAP &&
+                (i == o->elements_len || dense_gap_ok(o, i))) {
                 if (i > o->elements_len) {
                     o->hdr.flags &= (uint16_t)~EMBI_JS_OBJ_PACKED; /* the gap is holes */
                 }
