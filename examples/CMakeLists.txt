@@ -83,3 +83,23 @@ if(WIN32)
         target_link_options(vue_app PRIVATE -mwindows)
     endif()
 endif()
+
+# Browser build: each example becomes NAME.html, NAME.js and NAME.wasm, with a page whose canvas fills the tab. Serve the
+# directory over http (a page opened from disk cannot fetch the .wasm). A browser has no files for viewer to open, so it is
+# built only when EMBER_WEB_PAGE names a directory with an index.html, which is packed next to it as viewer.data.
+if(EMSCRIPTEN)
+    set(EMBER_WEB_PAGE "" CACHE PATH "Browser build: the directory (with an index.html) that the viewer example shows")
+    set(_web_examples hello_window offscreen world_panel vue_app)
+    if(EMBER_WEB_PAGE)
+        list(APPEND _web_examples viewer)
+        target_compile_definitions(viewer PRIVATE VIEWER_DEFAULT_TARGET="/page")
+        target_link_options(viewer PRIVATE "SHELL:--preload-file \"${EMBER_WEB_PAGE}@/page\"")
+    else()
+        set_target_properties(viewer PROPERTIES EXCLUDE_FROM_ALL ON)
+    endif()
+    foreach(_ex IN LISTS _web_examples)
+        set_target_properties(${_ex} PROPERTIES SUFFIX ".html")
+        target_link_options(${_ex} PRIVATE "--shell-file=${CMAKE_CURRENT_SOURCE_DIR}/web/shell.html")
+        set_property(TARGET ${_ex} APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/web/shell.html")
+    endforeach()
+endif()

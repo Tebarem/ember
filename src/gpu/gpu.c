@@ -9,7 +9,7 @@
  * EMBI_SHADER_FMT_* and EMBI_BUILT_SHADER_FORMATS, one global file for the whole build. */
 #include "ember_shaders/formats.h"
 
-static_assert((EMBI_SHADER_FMT_SPIRV | EMBI_SHADER_FMT_DXIL | EMBI_SHADER_FMT_MSL) != 0,
+static_assert((EMBI_SHADER_FMT_SPIRV | EMBI_SHADER_FMT_DXIL | EMBI_SHADER_FMT_MSL | EMBI_SHADER_FMT_WGSL) != 0,
               "EMBER_SHADER_FORMATS built no shader format at all");
 
 embi_gpu_counters embi_gpu_ctr_;
@@ -36,6 +36,7 @@ static SDL_GPUShaderFormat embi_pick_format(SDL_GPUShaderFormat supported)
         SDL_GPU_SHADERFORMAT_DXIL,
         SDL_GPU_SHADERFORMAT_SPIRV,
         SDL_GPU_SHADERFORMAT_MSL,
+        SDL_GPU_SHADERFORMAT_WGSL,
     };
     const SDL_GPUShaderFormat usable = supported & EMBI_BUILT_SHADER_FORMATS;
 
@@ -58,6 +59,9 @@ static const embi_shader_blob *embi_stage_blob(const embi_shader_stage *s, SDL_G
     if (f == SDL_GPU_SHADERFORMAT_MSL) {
         return &s->msl;
     }
+    if (f == SDL_GPU_SHADERFORMAT_WGSL) {
+        return &s->wgsl;
+    }
     return nullptr;
 }
 
@@ -72,6 +76,9 @@ static const embi_shader_blob *embi_program_blob(const embi_compute_program *p,
     }
     if (f == SDL_GPU_SHADERFORMAT_MSL) {
         return &p->msl;
+    }
+    if (f == SDL_GPU_SHADERFORMAT_WGSL) {
+        return &p->wgsl;
     }
     return nullptr;
 }

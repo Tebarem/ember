@@ -34,6 +34,7 @@ EMB_TEST(packed_shader_blobs_expand_to_the_drivers_code)
         check_blob(&stages[i]->spirv, "spirv");
         check_blob(&stages[i]->dxil, "dxil");
         check_blob(&stages[i]->msl, "msl");
+        check_blob(&stages[i]->wgsl, "wgsl");
     }
 }
 

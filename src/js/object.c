@@ -7,6 +7,7 @@
  * collection, and each trace function adds the buffers it owns to the tracer's external total,
  * which becomes the external part of the live size after that collection.
  */
+#include "js/interp.h"
 #include "js/object.h"
 #include "js/ops.h"
 #include "js/string.h"
@@ -1878,6 +1879,10 @@ static embi_js_value bound_invoke(embi_js_runtime *rt, const bound_data *b, int 
                                   const embi_js_value *argv, bool construct,
                                   embi_js_value new_target)
 {
+    EMBI_JS_STACK_PAD(256);
+    if (!embi_js_native_stack_ok(rt)) { /* a function bound again and again: one level per bind() */
+        return embi_js_throw_range_error(rt, "Maximum call stack size exceeded");
+    }
     uint32_t total = b->nargs + (uint32_t)argc;
     embi_js_value small[8];
     embi_js_value *buf = small;

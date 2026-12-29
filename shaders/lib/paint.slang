@@ -9,12 +9,12 @@
 // Fragment storage buffers. Each one has a SPIR-V/DXIL register (13..18, after the 13 sampled
 // textures) and a Metal buffer index (0..5). fsPrims() and the other accessors pick the right one
 // per target. See bind.slang.
-EMB_FS_SSBO(fsPrims, 13, 112, 0);
-EMB_FS_SSBO(fsXforms, 14, 113, 1);
-EMB_FS_SSBO(fsClips, 15, 114, 2);
-EMB_FS_SSBO(fsBorders, 16, 115, 3);
-EMB_FS_SSBO(fsGradients, 17, 116, 4);
-EMB_FS_SSBO(fsStops, 18, 117, 5);
+EMB_FS_SSBO(fsPrims, 13, 26, 0);
+EMB_FS_SSBO(fsXforms, 14, 27, 1);
+EMB_FS_SSBO(fsClips, 15, 28, 2);
+EMB_FS_SSBO(fsBorders, 16, 29, 3);
+EMB_FS_SSBO(fsGradients, 17, 30, 4);
+EMB_FS_SSBO(fsStops, 18, 31, 5);
 
 // Signed distance to a rounded rectangle, and its local gradient. pt is the local point, rect the
 // rectangle (x, y, w, h), r the radii (tl, tr, br, bl). Corner order follows CSS, with y pointing

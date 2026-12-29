@@ -580,8 +580,14 @@ typedef struct embi_lctx {
  * levels of the largest frames measured (clang ASan, about 16 KB per level with the builder, layout,
  * positioning and fragment walks on the stack: 512 levels use about 8 MB). The deepest built element is
  * an empty block. If the thread cannot be created embi_layout_document logs an error and returns false
- * (the document keeps no layout): the result never depends on the environment. */
+ * (the document keeps no layout): the result never depends on the environment. The browser build has no threads: it
+ * lays out every page on its main stack. A level takes up to 2.6 KB of the browser's own call stack there (984 KB in all, not
+ * configurable by a page), so its cap is lower. */
+#ifdef __EMSCRIPTEN__
+#define EMBI_LAY_MAX_DEPTH 128u
+#else
 #define EMBI_LAY_MAX_DEPTH 512u
+#endif
 #define EMBI_LAY_INLINE_DEPTH 16u
 #define EMBI_LAY_STACK_BYTES ((size_t)32 << 20)
 

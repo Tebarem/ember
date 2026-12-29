@@ -1222,6 +1222,9 @@ bool embi_view_update(emb_view *v)
     if (v->doc == nullptr) {
         return false;
     }
+    if (embi_doc_script(v->doc) != nullptr) {
+        embi_script_safepoint(embi_doc_script(v->doc));
+    }
     if (embi_doc_load_suspended(v->doc)) {
         /* N1f: the document is half built and waits for the network. Its tasks and timers run (the arrivals that resume the
          * load are among them) and nothing is laid out or painted: the view keeps what it showed before. */

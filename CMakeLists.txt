@@ -10,6 +10,8 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+include("${CMAKE_SOURCE_DIR}/cmake/EmberEmscripten.cmake")
+
 # ---------------------------------------------------------------- options
 option(EMBER_SHARED "Build libember as a shared library" OFF)
 option(EMBER_TESTS "Build the unit tests" ON)
@@ -22,7 +24,12 @@ if(EMBER_FUZZ)
     endif()
     set(EMBER_SANITIZE ON)
 endif()
-option(EMBER_NET "Build the network stack (HTTP/HTTPS over SDL_net and Mbed TLS, the Mozilla roots). OFF builds none of it and the emb_runtime_net_* functions return false" ON)
+if(EMSCRIPTEN)
+    set(_ember_net_default OFF) # a browser gives no sockets
+else()
+    set(_ember_net_default ON)
+endif()
+option(EMBER_NET "Build the network stack (HTTP/HTTPS over SDL_net and Mbed TLS, the Mozilla roots). OFF builds none of it and the emb_runtime_net_* functions return false. Default: on, off for the browser" ${_ember_net_default})
 option(EMBER_MIN_SIZE "Optimize the library and SDL for binary size: -Oz (EMBER_SIZE_OPT), unused-section removal, LTO, and the SDL parts Ember does not use left out (Windows: Direct3D 12 only)" OFF)
 # -Oz (clang, and gcc 12 or newer) is -Os with the inliner and loop transforms held back further: 9% smaller than -Os on
 # the Ember-only library (clang 19, tools/libsize.sh), and slower still. MSVC has /O1 only.
@@ -53,11 +60,13 @@ elseif(WIN32)
     set(_ember_default_formats "spirv;dxil")
 elseif(APPLE)
     set(_ember_default_formats "msl")
+elseif(EMSCRIPTEN)
+    set(_ember_default_formats "wgsl")
 else()
     set(_ember_default_formats "spirv")
 endif()
 set(EMBER_SHADER_FORMATS "${_ember_default_formats}" CACHE STRING
-    "Shader formats to build: any of spirv;dxil;msl")
+    "Shader formats to build: any of spirv;dxil;msl;wgsl")
 
 # RELR needs glibc 2.36 or newer (musl 1.2.4) at run time, so the default is on only for MIN_SIZE on Linux; Android (its own
 # loader, its own minimum API level) and the BSDs can ask for it by hand.

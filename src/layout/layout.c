@@ -1192,6 +1192,9 @@ static bool layout_document_run(embi_layout_engine *e, embi_document *doc)
     e->prof.style_ticks += SDL_GetPerformanceCounter() - st0;
     /* The style engine keeps the answer as the DOM changes (a big page is not walked on every layout). */
     bool deep = embi_style_document_deeper_than(e->style, doc, EMBI_LAY_INLINE_DEPTH);
+#ifdef SDL_PLATFORM_EMSCRIPTEN
+    deep = false; /* no threads: EMBI_LAY_MAX_DEPTH is low enough for the main stack */
+#endif
     if (!deep) {
         return layout_run(e, doc, EMBI_LAY_MAX_DEPTH);
     }

@@ -15,17 +15,17 @@
 //! vs: samplers=0 storage_textures=0 storage_buffers=0 uniform_buffers=1
 //! fs: samplers=1 storage_textures=0 storage_buffers=0 uniform_buffers=0
 
-cbuffer PanelParams : register(b0, space1) {
+[[vk::binding(0, 1)]] cbuffer PanelParams : register(b0, space1) {
     column_major float4x4 gMvp;
     float4 gUvRect;
     float4 gMode;
 };
 
 // The atlas: one level-chained 2D texture. Sampled through the combined form on SPIR-V and the separate texture and sampler
-// on DXIL and Metal (the same spelling as shaders/box.slang: SDL reads fragment samplers from space2).
+// on DXIL, Metal and WGSL (the same spelling as shaders/box.slang: SDL reads fragment samplers from space2).
 [[vk::binding(0, 2)]] Sampler2D<float4> gAtlasCombined : register(t31, space2);
-[[vk::binding(20, 2)]] Texture2D<float4> gAtlasTex : register(t0, space2);
-[[vk::binding(21, 2)]] SamplerState gAtlasSamp : register(s0, space2);
+[[vk::binding(0, 2)]] Texture2D<float4> gAtlasTex : register(t0, space2);
+[[vk::binding(1, 2)]] SamplerState gAtlasSamp : register(s0, space2);
 
 struct VSOut {
     float4 pos : SV_Position;
@@ -65,11 +65,13 @@ float4 sampleAtlas(float2 uv)
 
 [shader("fragment")]
 float4 fsMain(VSOut i) : SV_Target {
+    // Sampled before the branch: WGSL allows an implicit level only in uniform control flow.
+    const float4 texel = sampleAtlas(i.uv);
     if (i.gradient > 0.5) {
         // A dark vertical gradient, opaque.
         const float3 top = float3(0.11, 0.12, 0.18);
         const float3 bottom = float3(0.02, 0.02, 0.04);
         return float4(lerp(top, bottom, i.uv.y), 1.0);
     }
-    return sampleAtlas(i.uv);
+    return texel;
 }

@@ -327,6 +327,11 @@ static SDL_GPUShader *make_shader(SDL_GPUDevice *dev, const embi_shader_stage *s
         blob = &st->msl;
         fmt = SDL_GPU_SHADERFORMAT_MSL;
     }
+    else if ((formats & SDL_GPU_SHADERFORMAT_WGSL) != 0 && st->wgsl.code != nullptr)
+    {
+        blob = &st->wgsl;
+        fmt = SDL_GPU_SHADERFORMAT_WGSL;
+    }
     if (blob == nullptr)
     {
         return nullptr;
@@ -596,7 +601,8 @@ int main(int argc, char **argv)
     int status = 1;
     SDL_Window *win = SDL_CreateWindow("Ember world panel", WIN_W, WIN_H, 0);
     SDL_GPUDevice *dev = SDL_CreateGPUDevice(
-        SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_MSL, false, nullptr);
+        SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_WGSL,
+        false, nullptr);
     if (win == nullptr || dev == nullptr || !SDL_ClaimWindowForGPUDevice(dev, win))
     {
         fprintf(stderr, "window or device: %s\n", SDL_GetError());

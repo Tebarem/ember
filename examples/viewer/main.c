@@ -201,6 +201,11 @@ int main(int argc, char **argv)
             target = argv[i];
         }
     }
+#ifdef VIEWER_DEFAULT_TARGET /* the browser build: the page it was linked with (EMBER_WEB_PAGE) */
+    if (target == nullptr) {
+        target = VIEWER_DEFAULT_TARGET;
+    }
+#endif
     if (target == nullptr) {
         usage(argv[0]);
         return 2;

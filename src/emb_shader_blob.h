@@ -13,7 +13,7 @@ typedef struct embi_shader_blob {
 } embi_shader_blob;
 
 typedef struct embi_shader_stage {
-    embi_shader_blob spirv, dxil, msl;
+    embi_shader_blob spirv, dxil, msl, wgsl;
     uint32_t num_samplers, num_storage_textures, num_storage_buffers, num_uniform_buffers;
 } embi_shader_stage;
 
@@ -22,7 +22,7 @@ typedef struct embi_shader_program {
 } embi_shader_program;
 
 typedef struct embi_compute_program {
-    embi_shader_blob spirv, dxil, msl;
+    embi_shader_blob spirv, dxil, msl, wgsl;
     uint32_t num_samplers, num_ro_storage_textures, num_ro_storage_buffers,
              num_rw_storage_textures, num_rw_storage_buffers, num_uniform_buffers,
              threads_x, threads_y, threads_z;

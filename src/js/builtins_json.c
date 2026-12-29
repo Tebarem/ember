@@ -499,6 +499,7 @@ static embi_js_value parse_array(parser *p, jnode **out)
 
 static embi_js_value parse_value(parser *p, jnode **out)
 {
+    EMBI_JS_STACK_PAD(64);
     int c = peek(p);
     if (c == '{') {
         return parse_object(p, out);
@@ -1082,6 +1083,7 @@ static int ser_array(ser *s, embi_js_object *a)
  * undefined (nothing written), or THREW with the exception pending. */
 static int ser_property(ser *s, embi_js_key key, embi_js_object *holder)
 {
+    EMBI_JS_STACK_PAD(144);
     embi_js_runtime *rt = s->rt;
     embi_js_value v = embi_js_obj_get(rt, holder, key, embi_js_from_object(holder));
     if (v == EXC) {

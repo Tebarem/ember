@@ -50,14 +50,16 @@ EMB_TEST(harness_skip_is_reported)
 EMB_TEST(shader_selftest_blobs_are_embedded)
 {
     const embi_shader_program *p = &embi_shader_selftest;
-    EMB_CHECK(EMBI_SHADER_FMT_SPIRV || EMBI_SHADER_FMT_DXIL || EMBI_SHADER_FMT_MSL);
+    EMB_CHECK(EMBI_SHADER_FMT_SPIRV || EMBI_SHADER_FMT_DXIL || EMBI_SHADER_FMT_MSL || EMBI_SHADER_FMT_WGSL);
 
     check_blob(&p->vs.spirv, EMBI_SHADER_FMT_SPIRV, EMB_TEST_SPIRV_MAGIC);
     check_blob(&p->vs.dxil, EMBI_SHADER_FMT_DXIL, EMB_TEST_DXBC_MAGIC);
     check_blob(&p->vs.msl, EMBI_SHADER_FMT_MSL, 0);
+    check_blob(&p->vs.wgsl, EMBI_SHADER_FMT_WGSL, 0);
     check_blob(&p->fs.spirv, EMBI_SHADER_FMT_SPIRV, EMB_TEST_SPIRV_MAGIC);
     check_blob(&p->fs.dxil, EMBI_SHADER_FMT_DXIL, EMB_TEST_DXBC_MAGIC);
     check_blob(&p->fs.msl, EMBI_SHADER_FMT_MSL, 0);
+    check_blob(&p->fs.wgsl, EMBI_SHADER_FMT_WGSL, 0);
 
     if (EMBI_SHADER_FMT_SPIRV) {
         EMB_CHECK_EQ_STR(p->vs.spirv.entry, "vsMain");

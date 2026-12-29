@@ -4,7 +4,7 @@
 // into. The vertex stage draws one full-screen triangle; fx.c limits it with the scissor.
 //
 // Sampled layers are one-layer 2D arrays, bound through the same dual spelling as box.slang (a combined
-// sampler on SPIR-V, separate texture and sampler on DXIL and Metal). Slot 0 is the main source, slot 1
+// sampler on SPIR-V, separate texture and sampler on DXIL, Metal and WGSL). Slot 0 is the main source, slot 1
 // the second source of the drop-shadow composite (the blurred copy), bound to the same texture otherwise.
 //
 // Uniforms (fragment, one block; see struct embi_fx_params in fx.c, which mirrors it):
@@ -38,11 +38,11 @@
 };
 
 [[vk::binding(0, 2)]] Sampler2DArray<float4> gT0Combined : register(t31, space2);
-[[vk::binding(20, 2)]] Texture2DArray<float4> gT0Tex : register(t0, space2);
-[[vk::binding(21, 2)]] SamplerState gT0Samp : register(s0, space2);
+[[vk::binding(0, 2)]] Texture2DArray<float4> gT0Tex : register(t0, space2);
+[[vk::binding(1, 2)]] SamplerState gT0Samp : register(s0, space2);
 [[vk::binding(1, 2)]] Sampler2DArray<float4> gT1Combined : register(t30, space2);
-[[vk::binding(22, 2)]] Texture2DArray<float4> gT1Tex : register(t1, space2);
-[[vk::binding(23, 2)]] SamplerState gT1Samp : register(s1, space2);
+[[vk::binding(2, 2)]] Texture2DArray<float4> gT1Tex : register(t1, space2);
+[[vk::binding(3, 2)]] SamplerState gT1Samp : register(s1, space2);
 
 struct VSOut {
     float4 pos : SV_Position;

@@ -1687,6 +1687,7 @@ bool embi_script_eval(embi_script *s, const char *src, size_t len, emb_eval_resu
         describe(s, ex, &out);
     }
     embi_js_run_jobs(s->rt);
+    embi_script_safepoint(s); /* a host may evaluate again and again without updating the view */
     if (result != nullptr) {
         result(user, ok, out.len > 0 ? out.data : "", out.len);
     }
@@ -1739,6 +1740,13 @@ bool embi_script_idle(embi_script *s, bool anim_soon)
         return false;
     }
     return embi_bind_idle(s->ctx, anim_soon);
+}
+
+void embi_script_safepoint(embi_script *s)
+{
+    if (s->ctx != nullptr && s->active == 0) {
+        embi_bind_safepoint(s->ctx);
+    }
 }
 
 bool embi_script_has_tasks(embi_script *s)

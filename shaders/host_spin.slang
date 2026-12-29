@@ -6,7 +6,7 @@
 //! vs: samplers=0 storage_textures=0 storage_buffers=0 uniform_buffers=1
 //! fs: samplers=0 storage_textures=0 storage_buffers=0 uniform_buffers=0
 
-cbuffer SpinParams : register(b0, space1) {
+[[vk::binding(0, 1)]] cbuffer SpinParams : register(b0, space1) {
     float4 gA;
     float4 gB;
 };

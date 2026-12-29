@@ -30,6 +30,23 @@
 #include <SDL3/SDL_video.h>
 #include <SDL3/SDL_stdinc.h>
 
+#ifdef SDL_PLATFORM_EMSCRIPTEN
+#include <emscripten.h>
+
+/* The browser shows a canvas, runs its timers and delivers its events only while C waits, and SDL_PollEvent does not wait.
+ * So a pump ends by waiting for the next animation frame, which also paces the loop. The timeout keeps the page's timers
+ * running in a hidden tab, which gets no animation frames. */
+EM_ASYNC_JS(void, embi_window_next_frame, (void), {
+    await new Promise(resolve => {
+        const timer = setTimeout(resolve, 100);
+        requestAnimationFrame(() => {
+            clearTimeout(timer);
+            resolve();
+        });
+    });
+});
+#endif
+
 #define EMBI_WIN_IDLE_MS 100u
 #define EMBI_WIN_RETRY_MS 10u    /* the wait after a frame whose command buffer could not be acquired */
 #define EMBI_WIN_MAX_FAILS 500u  /* consecutive acquire failures (about 5 s) after which the loop gives up */
@@ -479,6 +496,9 @@ bool emb_view_pump(emb_view *v)
         SDL_ShowWindow(v->window);
         v->shown = true;
     }
+#ifdef SDL_PLATFORM_EMSCRIPTEN
+    embi_window_next_frame();
+#endif
     return true;
 }
 
