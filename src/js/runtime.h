@@ -249,6 +249,12 @@ void embi_js_runtime_free(embi_js_runtime *rt);
  * entry point must run inside embi_js_enter/embi_js_leave (the barrier target is set there). */
 void embi_js_enter(embi_js_runtime *rt);
 void embi_js_leave(embi_js_runtime *rt);
+/* Points the thread's write barrier at rt when no runtime is entered on the thread; with one entered it changes
+ * nothing. For code that stores into rt's cells outside embi_js_enter (the bindings build an event's payload before
+ * the dispatch enters): with nothing entered the target rests on the runtime that left last, which is another
+ * document's when a page has frames, and an old shape of rt that got a young child there was remembered in the wrong
+ * heap (the child was freed by rt's next minor collection and the shape kept pointing at it). */
+void embi_js_wb_activate(embi_js_runtime *rt);
 /* FP2a: a runtime made (and its realm built) on another thread that has finished with it is taken over by the calling
  * thread: the write barrier target of this thread follows it, as it does after embi_js_runtime_new. The other thread must
  * have stopped using the runtime (joined). */

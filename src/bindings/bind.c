@@ -167,6 +167,12 @@ embi_bind_scope embi_bind_enter(embi_bind_ctx *c)
 {
     embi_bind_scope sc;
     sc.c = c;
+    /* A scope the embedder opens (no script of this realm is running): what it stores before it calls into the engine
+     * (an event's payload, a callback's arguments) must reach this runtime's write barrier, not that of the document
+     * whose script ran last on the thread. Inside a script the runtime is entered and the target is right already. */
+    if (c->rt->nest == 0) {
+        embi_js_wb_activate(c->rt);
+    }
     sc.arena = embi_arena_mark(&c->arena);
     sc.pins = c->npins;
     sc.prev_site = c->site;
@@ -1672,6 +1678,8 @@ embi_bind_ctx *embi_bind_new_detached(embi_js_runtime *rt)
 {
     embi_bind_ctx *c = embi_calloc(1, sizeof *c);
     c->rt = rt;
+    /* The realm is built outside embi_js_enter: its stores go to this runtime's barrier (see embi_bind_enter). */
+    embi_js_wb_activate(rt);
     c->protos = embi_calloc(EMBI_IF_COUNT, sizeof *c->protos);
     embi_arena_init(&c->arena, 4096);
     /* The first block stays for the context's life: a scope opened on an empty arena would free it again on leave,
