@@ -802,6 +802,13 @@ void embi_bind_anim_checkpoint(embi_bind_ctx *c)
     (void)embi_bind_leave(sc, EMBI_JS_UNDEFINED);
 }
 
+void embi_bind_safepoint(embi_bind_ctx *c)
+{
+    if (!c->freed) {
+        (void)embi_js_gc_safepoint(c->rt);
+    }
+}
+
 bool embi_bind_idle(embi_bind_ctx *c, bool anim_soon)
 {
     if (c->freed || c->rt->nest != 0) {

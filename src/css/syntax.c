@@ -392,6 +392,17 @@ typedef EMBI_VEC(cv_frame) frame_vec;
 static void close_frame(embi_arena *a, cv_vec *scratch, frame_vec *stack, uint32_t end)
 {
     cv_frame f = embi_vec_pop(stack);
+    if (stack->len >= EMBI_CSS_MAX_NEST) {
+        /* Too deep for the recursive walks over the tree: the contents become one bad token, which no value accepts. */
+        embi_css_cv bad;
+        memset(&bad, 0, sizeof bad);
+        bad.tok.type = EMBI_CSS_BAD_STRING;
+        bad.tok.start = f.opener.end;
+        bad.tok.end = end;
+        bad.end = end;
+        scratch->len = f.start;
+        embi_vec_push(scratch, bad);
+    }
     uint32_t nk = scratch->len - f.start;
     embi_css_cv node;
     memset(&node, 0, sizeof node);

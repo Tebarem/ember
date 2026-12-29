@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ember</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #fff; }
+  /* SDL takes the window's size from the canvas's CSS size. */
+  #canvas { display: block; width: 100vw; height: 100vh; outline: none; }
+  #message { position: fixed; inset: 0; display: grid; place-content: center; padding: 2em; font: 16px system-ui, sans-serif; }
+  #message:empty { display: none; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="-1"></canvas>
+<div id="message" role="status">Loading…</div>
+<script>
+  const message = document.getElementById('message');
+  const fail = text => { message.textContent = text; };
+  var Module = {
+    canvas: document.getElementById('canvas'),
+    // The page's query string holds the arguments of main: ?arg=--frames&arg=60
+    arguments: new URLSearchParams(location.search).getAll('arg'),
+    onRuntimeInitialized() { message.textContent = ''; },
+    onAbort(what) { fail(`The program stopped: ${what}`); },
+  };
+  if (!navigator.gpu) {
+    fail('This browser has no WebGPU, which Ember needs to draw.');
+  } else if (!('Suspending' in WebAssembly)) {
+    fail('This browser has no WebAssembly JavaScript Promise Integration (JSPI), which Ember needs to wait for the GPU.');
+  }
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>

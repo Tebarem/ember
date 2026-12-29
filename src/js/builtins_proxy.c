@@ -14,6 +14,7 @@
  */
 #include "js/builtins.h"
 #include "js/ic.h"
+#include "js/interp.h"
 #include "js/js.h"
 
 #include <stdint.h>
@@ -90,6 +91,9 @@ static embi_js_value get_trap(embi_js_runtime *rt, const embi_js_object *p, cons
                               embi_js_key key, embi_js_value *target, embi_js_value *handler)
 {
     embi_js_proxy_parts(p, target, handler);
+    if (!embi_js_native_stack_ok(rt)) { /* a chain of proxies recurses through here, one level per proxy */
+        return embi_js_throw_range_error(rt, "Maximum call stack size exceeded");
+    }
     if (embi_js_is_null(*handler)) {
         return embi_js_throw_type_error(rt, "Cannot perform '%s' on a proxy that has been revoked",
                                         op);
@@ -127,6 +131,9 @@ static embi_js_value get_trap_c(embi_js_runtime *rt, const embi_js_object *p, ui
                                 const char *op, embi_js_value *target, embi_js_value *handler)
 {
     embi_js_proxy_parts(p, target, handler);
+    if (!embi_js_native_stack_ok(rt)) { /* a chain of proxies recurses through here, one level per proxy */
+        return embi_js_throw_range_error(rt, "Maximum call stack size exceeded");
+    }
     if (embi_js_is_null(*handler)) {
         return embi_js_throw_type_error(rt, "Cannot perform '%s' on a proxy that has been revoked",
                                         op);
@@ -273,6 +280,7 @@ static embi_js_object *array_from_list(embi_js_runtime *rt, int argc, const embi
 
 static int proxy_get_proto(embi_js_runtime *rt, embi_js_object *o, embi_js_value *out)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap(rt, o, "getPrototypeOf",
@@ -314,6 +322,7 @@ static int proxy_get_proto(embi_js_runtime *rt, embi_js_object *o, embi_js_value
 
 static int proxy_set_proto(embi_js_runtime *rt, embi_js_object *o, embi_js_value proto)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap(rt, o, "setPrototypeOf",
@@ -354,6 +363,7 @@ static int proxy_set_proto(embi_js_runtime *rt, embi_js_object *o, embi_js_value
 
 static int proxy_is_extensible(embi_js_runtime *rt, embi_js_object *o)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap(rt, o, "isExtensible",
@@ -382,6 +392,7 @@ static int proxy_is_extensible(embi_js_runtime *rt, embi_js_object *o)
 
 static int proxy_prevent_extensions(embi_js_runtime *rt, embi_js_object *o)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap(rt, o, "preventExtensions",
@@ -415,6 +426,7 @@ static int proxy_prevent_extensions(embi_js_runtime *rt, embi_js_object *o)
 static int proxy_get_own(embi_js_runtime *rt, embi_js_object *o, embi_js_key k,
                          embi_js_pdesc *out)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap(rt, o, "getOwnPropertyDescriptor",
@@ -489,6 +501,7 @@ static int proxy_get_own(embi_js_runtime *rt, embi_js_object *o, embi_js_key k,
 static int proxy_define_own(embi_js_runtime *rt, embi_js_object *o, embi_js_key k,
                             const embi_js_pdesc *d)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap(rt, o, "defineProperty",
@@ -548,6 +561,7 @@ static int proxy_define_own(embi_js_runtime *rt, embi_js_object *o, embi_js_key 
 
 static int proxy_has(embi_js_runtime *rt, embi_js_object *o, embi_js_key k)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap_c(rt, o, TRAP_HAS, "has",
@@ -592,6 +606,7 @@ static int proxy_has(embi_js_runtime *rt, embi_js_object *o, embi_js_key k)
 static embi_js_value proxy_get(embi_js_runtime *rt, embi_js_object *o, embi_js_key k,
                                embi_js_value receiver)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap_c(rt, o, TRAP_GET, "get",
@@ -628,6 +643,7 @@ static embi_js_value proxy_get(embi_js_runtime *rt, embi_js_object *o, embi_js_k
 static int proxy_set(embi_js_runtime *rt, embi_js_object *o, embi_js_key k, embi_js_value v,
                      embi_js_value receiver)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap_c(rt, o, TRAP_SET, "set",
@@ -668,6 +684,7 @@ static int proxy_set(embi_js_runtime *rt, embi_js_object *o, embi_js_key k, embi
 
 static int proxy_delete(embi_js_runtime *rt, embi_js_object *o, embi_js_key k)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap(rt, o, "deleteProperty",
@@ -801,6 +818,7 @@ static int own_keys_check(embi_js_runtime *rt, embi_js_object *t, embi_hashmap *
 
 static int proxy_own_keys(embi_js_runtime *rt, embi_js_object *o, embi_js_key_vec *out)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap(rt, o, "ownKeys",
@@ -846,6 +864,7 @@ static int proxy_own_keys(embi_js_runtime *rt, embi_js_object *o, embi_js_key_ve
 static embi_js_value proxy_call(embi_js_runtime *rt, embi_js_object *f, embi_js_value this_v,
                                 int argc, const embi_js_value *argv)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap(rt, f, "apply",
@@ -867,6 +886,7 @@ static embi_js_value proxy_call(embi_js_runtime *rt, embi_js_object *f, embi_js_
 static embi_js_value proxy_construct(embi_js_runtime *rt, embi_js_object *f, int argc,
                                      const embi_js_value *argv, embi_js_value new_target)
 {
+    EMBI_JS_STACK_PAD(192);
     embi_js_value target;
     embi_js_value handler;
     embi_js_value trap = get_trap(rt, f, "construct",

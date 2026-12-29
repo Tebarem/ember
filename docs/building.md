@@ -12,8 +12,8 @@
 | Git submodules | All submodules of `third_party/` are required: SDL3, SDL_image, SDL_net, mbedTLS, kb_text_shape, SheenBidi, and the test data (test262, html5lib-tests). Clone with `--recursive`. |
 | Python 3 | Only for the maintenance scripts under `tools/wpt`, `tools/wpt-th` and `tools/fuzz`, not for the build. |
 
-Running Ember needs a GPU driver that SDL_gpu supports: Direct3D 12 on Windows, Vulkan on Linux, Metal on macOS. On Linux
-without a GPU, Mesa llvmpipe works (CI runs the GPU tests on it with `SDL_VIDEO_DRIVER=offscreen`).
+Running Ember needs a GPU driver that SDL_gpu supports: Direct3D 12 on Windows, Vulkan on Linux, Metal on macOS, WebGPU in a
+browser. On Linux without a GPU, Mesa llvmpipe works (CI runs the GPU tests on it with `SDL_VIDEO_DRIVER=offscreen`).
 
 ## Getting the source
 
@@ -83,6 +83,41 @@ cmake --build build
 Shaders are built as Metal Shading Language. macOS is in the CI matrix (macos-15, Apple silicon) but is less exercised than
 Windows and Linux.
 
+### Browser (WebAssembly and WebGPU)
+
+Ember also builds with [Emscripten](https://emscripten.org) (tested with emsdk 7.0.5) and draws through SDL_gpu's WebGPU
+backend. This target is experimental, and CI does not cover it. With the emsdk environment active:
+
+```sh
+emcmake cmake -S . -B build-web -G Ninja -DEMBER_TESTS=OFF -DEMBER_WEB_PAGE=path/to/dist
+cmake --build build-web
+python -m http.server 8000 --bind 127.0.0.1 --directory build-web/examples
+```
+
+Then open `http://127.0.0.1:8000/vue_app.html`. Each example is a page (`NAME.html`, `NAME.js`, `NAME.wasm`), made from
+`examples/web/shell.html`. A browser has no files to open, so `viewer` shows the directory that `EMBER_WEB_PAGE` names,
+packed next to it as `viewer.data`; without that option it is not built. Arguments go in the address:
+`viewer.html?arg=--dark`.
+
+The browser needs WebGPU, 64-bit WebAssembly memory and JSPI (JavaScript Promise Integration); it has been tested in
+Chromium only. Emscripten downloads `emdawnwebgpu`, the port that SDL's WebGPU backend is written against (see
+`third_party/NOTICE`). Shaders are built as WGSL.
+
+What differs from a desktop build:
+
+- There are no sockets: `EMBER_NET` is off, and a page loads only what the host serves it (`emb_runtime_mount_dir`,
+  `emb_runtime_set_resource_handler`).
+- There are no system fonts: text uses the bundled default font and the fonts the host or the page brings.
+- There are no threads: work that a desktop build gives to worker threads runs on the main thread.
+- The memory that scripts no longer use is freed when a frame starts and after `emb_view_eval`, not while a script runs,
+  because WebAssembly does not let the collector see a running function's variables. A single long task that makes a lot of
+  garbage needs memory for all of it (up to 4 GB).
+- The browser's call stack is small, so scripts can nest fewer calls through built-in functions (about 250 levels of a
+  callback inside `map`, for example; plain calls still nest 10000 deep), and elements nested deeper than 128 boxes are not
+  laid out (512 elsewhere).
+- Text comes from key presses. Input methods, on-screen keyboards and other input without key events do not reach the page.
+- `EMBER_SHARED`, `EMBER_MIN_SIZE` and `EMBER_COMPRESS_ASSETS` are not supported.
+
 ## CMake options
 
 Pass options as `-DNAME=value`. "Size build" means `EMBER_MIN_SIZE=ON`.
@@ -97,10 +132,11 @@ Pass options as `-DNAME=value`. "Size build" means `EMBER_MIN_SIZE=ON`.
 | `EMBER_EXAMPLES` | ON | Build the examples. |
 | `EMBER_SANITIZE` | OFF | AddressSanitizer and UBSan on every Ember target (not on SDL). |
 | `EMBER_FUZZ` | OFF | Build the libFuzzer harnesses of `tests/fuzz`. Clang only; implies `EMBER_SANITIZE`. |
-| `EMBER_NET` | ON | The network stack: HTTP/1.1 and TLS over SDL_net and mbedTLS with Mozilla's root certificates, for `fetch`, XMLHttpRequest, WebSocket, EventSource and remote pages. OFF leaves all of it out, and the `emb_runtime_net_*` functions return false. |
+| `EMBER_NET` | ON (OFF in the browser build) | The network stack: HTTP/1.1 and TLS over SDL_net and mbedTLS with Mozilla's root certificates, for `fetch`, XMLHttpRequest, WebSocket, EventSource and remote pages. OFF leaves all of it out, and the `emb_runtime_net_*` functions return false. |
 | `EMBER_SDL_DIR` | `third_party/SDL` | SDL3 source directory. |
 | `EMBER_NET_SERVER` | same as `EMBER_TESTS` | Build the server half of mbedTLS, which only the network tests' TLS server needs. `-DEMBER_NET_SERVER=OFF` still builds the library and examples; the network tests then do not link. Only has an effect with `EMBER_NET`. |
 | `EMBER_SDL_EXTERNAL` | OFF | Shared library only: leave SDL3 and SDL_image out of `libember` and resolve them from the host's SDL3 at load time. Avoids two SDL copies in one process. |
+| `EMBER_WEB_PAGE` | empty | Browser build only: the directory, with an `index.html`, that the `viewer` example shows. |
 
 ### Optional features
 
@@ -119,7 +155,7 @@ Each is ON by default and OFF by default in a size build. An explicit `-DEMBER_X
 |---|---|---|
 | `EMBER_SLANGC` | empty (search `PATH`) | Path to `slangc`. |
 | `EMBER_DXC_DIR` | empty (auto-detect) | Directory with `dxcompiler.dll` and `dxil.dll` (Windows). |
-| `EMBER_SHADER_FORMATS` | `spirv` (Linux and others), `msl` (Apple), `spirv;dxil` (Windows; `dxil` in a size build) | Shader formats to build, any of `spirv;dxil;msl`. |
+| `EMBER_SHADER_FORMATS` | `spirv` (Linux and others), `msl` (Apple), `spirv;dxil` (Windows; `dxil` in a size build), `wgsl` (browser) | Shader formats to build, any of `spirv;dxil;msl;wgsl`. |
 | `EMBER_SPIRV_OPT` | `-O0` in a size build, `-O2` otherwise | `slangc` optimisation level of the SPIR-V blobs. |
 
 ### Size build

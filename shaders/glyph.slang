@@ -28,8 +28,8 @@
 #include "lib/types.slang"
 
 EMB_VS_SSBO(gVsCells, 0);
-EMB_FS_SSBO(fsCells, 0, 100, 0);
-EMB_FS_SSBO(fsSlug, 1, 101, 1);
+EMB_FS_SSBO(fsCells, 0, 0, 0);
+EMB_FS_SSBO(fsSlug, 1, 1, 1);
 
 // Rays per axis of a cell's coverage (outlineCoverageBlobN): a cell is made once and drawn many times, so it takes
 // the cost of sampling the pixel across as well as along.

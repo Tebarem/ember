@@ -601,7 +601,10 @@ static EMB_TEST_NOIPA void stale_body(void)
      * locals in stack slots, and the next call's frame may not overwrite them), and the minor collection below scans
      * that stack: it would find the cell live and promote it, and the case under test would never arise. */
     scrub();
-    small_allocs(rt, 2); /* 2, and 3: a minor collection finds it dead and queues its page */
+    small_allocs(rt, 1); /* 2: its size class takes a page, and the walk over the pages leaves the cell's address (the start
+                          * of its page) on the stack */
+    scrub();
+    small_allocs(rt, 1); /* 3: a minor collection finds it dead and queues its page */
     scrub();
     EMB_CHECK(rt->heap.unswept_total > 0u);
     EMB_CHECK(hidden_dead_unswept(rt, hidden));

@@ -107,6 +107,8 @@ bool embi_script_has_tasks(embi_script *s);
 /* CF2: embi_bind_idle on the document's realm once the document is complete, when a realm exists, no script is running and
  * no task waits (see embi_doc_idle). */
 bool embi_script_idle(embi_script *s, bool anim_soon);
+/* embi_bind_safepoint on the document's realm, when one exists and no script is running. */
+void embi_script_safepoint(embi_script *s);
 /* The windowed view turns the wake-up on: posted tasks push an SDL user event. */
 void embi_script_set_wake(embi_script *s, bool wake);
 void embi_script_set_console(embi_script *s, emb_console_fn fn, void *user);

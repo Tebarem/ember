@@ -2,7 +2,7 @@
 // globalCompositeOperation, gradients and patterns (also drawImage), the clip mask intersection, and the tint of a shadow.
 // Every pass is one full-screen triangle limited by the scissor and writes the final premultiplied color of its pixels
 // (the pipeline does not blend). Textures are premultiplied one-layer 2D arrays, bound through the same dual spelling as
-// fx.slang (a combined sampler on SPIR-V, separate texture and sampler on DXIL and Metal). Slot 0 and 1 are the main
+// fx.slang (a combined sampler on SPIR-V, separate texture and sampler on DXIL, Metal and WGSL). Slot 0 and 1 are the main
 // sources, slot 2 the clip mask. Texels are always read at their centers (SampleLevel on a linear sampler), so the
 // filtering of images is done here.
 //
@@ -37,14 +37,14 @@
 };
 
 [[vk::binding(0, 2)]] Sampler2DArray<float4> gT0Combined : register(t31, space2);
-[[vk::binding(20, 2)]] Texture2DArray<float4> gT0Tex : register(t0, space2);
-[[vk::binding(21, 2)]] SamplerState gT0Samp : register(s0, space2);
+[[vk::binding(0, 2)]] Texture2DArray<float4> gT0Tex : register(t0, space2);
+[[vk::binding(1, 2)]] SamplerState gT0Samp : register(s0, space2);
 [[vk::binding(1, 2)]] Sampler2DArray<float4> gT1Combined : register(t30, space2);
-[[vk::binding(22, 2)]] Texture2DArray<float4> gT1Tex : register(t1, space2);
-[[vk::binding(23, 2)]] SamplerState gT1Samp : register(s1, space2);
+[[vk::binding(2, 2)]] Texture2DArray<float4> gT1Tex : register(t1, space2);
+[[vk::binding(3, 2)]] SamplerState gT1Samp : register(s1, space2);
 [[vk::binding(2, 2)]] Sampler2DArray<float4> gT2Combined : register(t29, space2);
-[[vk::binding(24, 2)]] Texture2DArray<float4> gT2Tex : register(t2, space2);
-[[vk::binding(25, 2)]] SamplerState gT2Samp : register(s2, space2);
+[[vk::binding(4, 2)]] Texture2DArray<float4> gT2Tex : register(t2, space2);
+[[vk::binding(5, 2)]] SamplerState gT2Samp : register(s2, space2);
 
 struct VSOut {
     float4 pos : SV_Position;

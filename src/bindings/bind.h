@@ -477,6 +477,9 @@ void embi_bind_anim_checkpoint(embi_bind_ctx *c);
  * need is evaluated now (once), instead of in the frame of the first event. Otherwise a collection runs when half the
  * allocation budget is spent (embi_js_gc_idle). Returns true when it did something. */
 bool embi_bind_idle(embi_bind_ctx *c, bool anim_soon);
+/* The start of a frame, outside every script and event dispatch: the collection that is due runs here on targets that
+ * cannot collect inside an allocation (embi_js_gc_safepoint). */
+void embi_bind_safepoint(embi_bind_ctx *c);
 void embi_bind_run_animation_frame(embi_bind_ctx *c, double timestamp_ms);
 bool embi_bind_raf_pending(const embi_bind_ctx *c);
 /* Viewport and device pixel ratio from the host (1024x768 at 1x without one). */

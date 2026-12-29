@@ -139,6 +139,9 @@ void embi_js_heap_init(embi_js_heap *h)
     h->inc_step = EMBI_JS_GC_INC_STEP;
     h->inc_ratio = EMBI_JS_GC_INC_RATIO;
     h->aging = true;
+#ifdef __wasm__
+    h->safepoint_only = true; /* locals are not in memory: collect_entry could not see them (see embi_js_gc_safepoint) */
+#endif
     embi_hashmap_init(&h->large);
 }
 
@@ -1710,6 +1713,9 @@ static EMBI_NOINLINE void collect(embi_js_runtime *rt, int kind, uintptr_t lo)
 static void collect_for_alloc(embi_js_runtime *rt)
 {
     embi_js_heap *h = &rt->heap;
+    if (h->safepoint_only) {
+        return; /* embi_js_gc_safepoint runs it */
+    }
     if (h->marking) {
         /* A compile hold keeps unrooted values on the side: no step and no final pause runs inside one. */
         if (h->gc_hold != 0) {
@@ -1776,6 +1782,26 @@ int embi_js_gc_idle(embi_js_runtime *rt)
         return 1;
     }
     return 0;
+}
+
+void embi_js_gc_set_safepoint_only(embi_js_runtime *rt, bool on)
+{
+    /* No step would finish an incremental collection in this mode. */
+    if (on && rt->heap.marking) {
+        embi_js_gc(rt);
+    }
+    rt->heap.safepoint_only = on;
+}
+
+bool embi_js_gc_safepoint(embi_js_runtime *rt)
+{
+    embi_js_heap *h = &rt->heap;
+    if (!h->safepoint_only || rt->nest != 0 || h->in_gc || h->gc_hold != 0 || h->bytes_since_gc <= h->threshold) {
+        return false;
+    }
+    collect_entry(rt, !h->generational || h->old_growth >= h->major_limit ? GC_MAJOR : GC_MINOR);
+    embi_js_weakref_after_gc(rt);
+    return true;
 }
 
 void embi_js_gc_minor(embi_js_runtime *rt)

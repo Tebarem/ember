@@ -1,4 +1,4 @@
-# Shader pipeline: shaders/*.slang -> slangc -> SPIR-V / DXIL / MSL blobs, embedded
+# Shader pipeline: shaders/*.slang -> slangc -> SPIR-V / DXIL / MSL / WGSL blobs, embedded
 # into generated C headers with #embed.
 #
 # Programs:
@@ -136,8 +136,8 @@ function(ember_add_shaders)
     set(_formats "")
     string(TOLOWER "${EMBER_SHADER_FORMATS}" _req)
     foreach(_f IN LISTS _req)
-        if(NOT "${_f}" MATCHES "^(spirv|dxil|msl)$")
-            message(FATAL_ERROR "EMBER_SHADER_FORMATS: unknown format '${_f}' (spirv, dxil, msl)")
+        if(NOT "${_f}" MATCHES "^(spirv|dxil|msl|wgsl)$")
+            message(FATAL_ERROR "EMBER_SHADER_FORMATS: unknown format '${_f}' (spirv, dxil, msl, wgsl)")
         endif()
         list(APPEND _formats "${_f}")
     endforeach()
@@ -170,7 +170,7 @@ function(ember_add_shaders)
     string(APPEND _fmt_hdr "#pragma once\n")
     string(APPEND _fmt_hdr "#include <SDL3/SDL_gpu.h>\n\n")
     set(_fmt_mask "0u")
-    foreach(_fmt IN ITEMS spirv dxil msl)
+    foreach(_fmt IN ITEMS spirv dxil msl wgsl)
         list(FIND _built_fmts "${_fmt}" _fi)
         if(_fi EQUAL -1)
             set(_v 0)
@@ -203,6 +203,10 @@ function(ember_add_shaders)
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         set(_debug_flags -g)
     endif()
+
+    # 39001, explicit binding overlap: a program declares its textures (and some buffers) once per target spelling, and the
+    # SPIR-V and WGSL numbers of the two sets overlap. Each target drops the set it does not use (shaders/lib/bind.slang).
+    set(_warn_flags -warnings-disable 39001)
 
     set(_out_dir "${CMAKE_BINARY_DIR}/shaders")
     set(_hdr_dir "${CMAKE_BINARY_DIR}/gen/ember_shaders")
@@ -263,7 +267,7 @@ function(ember_add_shaders)
                 set(_entry csMain)
             endif()
 
-            foreach(_fmt IN ITEMS spirv dxil msl)
+            foreach(_fmt IN ITEMS spirv dxil msl wgsl)
                 list(FIND _built_fmts "${_fmt}" _fi)
                 if(_fi EQUAL -1)
                     continue()
@@ -275,6 +279,9 @@ function(ember_add_shaders)
                 elseif(_fmt STREQUAL "dxil")
                     set(_ext dxil)
                     set(_fmt_args -target dxil -profile sm_6_0)
+                elseif(_fmt STREQUAL "wgsl")
+                    set(_ext wgsl)
+                    set(_fmt_args -target wgsl)
                 else()
                     set(_ext metal)
                     set(_fmt_args -target metal)
@@ -289,7 +296,7 @@ function(ember_add_shaders)
                     add_custom_command(
                         OUTPUT "${_blob}"
                         COMMAND "${CMAKE_COMMAND}" -E env "PATH=${_dxc_dir};$ENV{PATH}"
-                                "${_slangc}" "${_src}" ${_fmt_args}
+                                "${_slangc}" "${_src}" ${_fmt_args} ${_warn_flags}
                                 -entry ${_entry} -stage ${_slang_stage}
                                 -o "${_blob}" -I "${CMAKE_SOURCE_DIR}/shaders/lib" -O2 ${_debug_flags}
                         DEPENDS "${_src}" ${_libs}
@@ -302,7 +309,7 @@ function(ember_add_shaders)
                     endif()
                     add_custom_command(
                         OUTPUT "${_blob}"
-                        COMMAND "${_slangc}" "${_src}" ${_fmt_args}
+                        COMMAND "${_slangc}" "${_src}" ${_fmt_args} ${_warn_flags}
                                 -entry ${_entry} -stage ${_slang_stage}
                                 -o "${_blob}" -I "${CMAKE_SOURCE_DIR}/shaders/lib" ${_opt} ${_debug_flags}
                         DEPENDS "${_src}" ${_libs}
@@ -323,7 +330,7 @@ function(ember_add_shaders)
 
         # Header body: one #embed array per built blob, then the program object.
         foreach(_st IN LISTS _stages)
-            foreach(_fmt IN ITEMS spirv dxil msl)
+            foreach(_fmt IN ITEMS spirv dxil msl wgsl)
                 list(FIND _built_fmts "${_fmt}" _fi)
                 if(_fi EQUAL -1)
                     continue()
@@ -332,6 +339,8 @@ function(ember_add_shaders)
                     set(_ext spv)
                 elseif(_fmt STREQUAL "dxil")
                     set(_ext dxil)
+                elseif(_fmt STREQUAL "wgsl")
+                    set(_ext wgsl)
                 else()
                     set(_ext metal)
                 endif()
@@ -350,7 +359,7 @@ function(ember_add_shaders)
 
         # Blob initializer for one stage: built formats point at their array, the rest are empty.
         foreach(_st IN LISTS _stages)
-            foreach(_fmt IN ITEMS spirv dxil msl)
+            foreach(_fmt IN ITEMS spirv dxil msl wgsl)
                 set(_bi_${_st}_${_fmt} "{nullptr, 0, nullptr, false}")
                 list(FIND _built_fmts "${_fmt}" _fi)
                 if(NOT _fi EQUAL -1)
@@ -389,6 +398,7 @@ function(ember_add_shaders)
                 "    .spirv = ${_bi_cs_spirv},\n"
                 "    .dxil = ${_bi_cs_dxil},\n"
                 "    .msl = ${_bi_cs_msl},\n"
+                "    .wgsl = ${_bi_cs_wgsl},\n"
                 "${_counts}"
                 "    .threads_x = ${_tx}, .threads_y = ${_ty}, .threads_z = ${_tz},\n"
                 "};\n")
@@ -405,6 +415,7 @@ function(ember_add_shaders)
                     "        .spirv = ${_bi_${_st}_spirv},\n"
                     "        .dxil = ${_bi_${_st}_dxil},\n"
                     "        .msl = ${_bi_${_st}_msl},\n"
+                    "        .wgsl = ${_bi_${_st}_wgsl},\n"
                     "${_counts}"
                     "    },\n")
             endforeach()

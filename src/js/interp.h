@@ -24,7 +24,19 @@
 #define EMBI_JS_STACK_FIRST_VALUES (16u * 1024u)
 #define EMBI_JS_STACK_NEXT_VALUES (64u * 1024u)
 #define EMBI_JS_DEFAULT_MAX_DEPTH 10000u
+#ifdef __wasm__
+/* A browser's own call stack is about 984 KB, holds more per call than the stack in linear memory that the engine measures,
+ * and its overflow cannot be caught. The functions that recurse reserve enough counted stack (EMBI_JS_STACK_PAD) that this
+ * budget stays below 500 KB of the browser's stack, which leaves the rest for a layout that a script asks for
+ * (EMBI_LAY_MAX_DEPTH). */
+#define EMBI_JS_DEFAULT_NATIVE_BYTES (320u * 1024u)
+#define EMBI_JS_STACK_PAD(bytes) \
+    char embi_pad_[bytes];       \
+    __asm__ volatile("" : : "r"(embi_pad_) : "memory") /* the address escapes, so all of it is kept */
+#else
 #define EMBI_JS_DEFAULT_NATIVE_BYTES (768u * 1024u)
+#define EMBI_JS_STACK_PAD(bytes) (void)0
+#endif
 
 typedef struct embi_js_stack_chunk {
     embi_js_value *base;

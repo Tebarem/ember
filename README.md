@@ -16,7 +16,7 @@ much smaller footprint.
   masks, clip-path and 3D transforms.
 - **JavaScript:** its own engine (bytecode VM, shapes and inline caches, garbage collector, RegExp), tested with test262.
   ES modules and import maps, so Vite builds load.
-- **Graphics:** a GPU renderer on SDL_gpu (Direct3D 12, Vulkan, Metal), text drawn from glyph outlines, SVG and Canvas 2D.
+- **Graphics:** a GPU renderer on SDL_gpu (Direct3D 12, Vulkan, Metal, and WebGPU in a browser), text drawn from glyph outlines, SVG and Canvas 2D.
   Shaders are written in Slang.
 - **Text:** OpenType, CFF, variable and colour fonts, WOFF/WOFF2, shaping with kb_text_shape, bidi with SheenBidi, system
   font fallback.

@@ -12,6 +12,8 @@
 #include <windows.h>
 #elif defined(__APPLE__) || defined(__linux__)
 #include <pthread.h>
+#elif defined(__EMSCRIPTEN__)
+#include <emscripten/stack.h>
 #endif
 
 #include "js/ic.h"
@@ -47,6 +49,8 @@ static uintptr_t stack_top_lookup(void)
     int rc = pthread_attr_getstack(&attr, &addr, &size);
     pthread_attr_destroy(&attr);
     return rc == 0 ? (uintptr_t)addr + size : 0;
+#elif defined(__EMSCRIPTEN__)
+    return emscripten_stack_get_base(); /* the high end: the stack in linear memory grows down */
 #else
     return 0;
 #endif

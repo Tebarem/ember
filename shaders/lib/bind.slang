@@ -5,6 +5,8 @@
 //   DXIL    vertex:   space0, t<n>.                          fragment: space2, t<n>.
 //   MSL     [[buffer(n)]]: uniform buffers first, then storage buffers, in slot order.
 //           [[texture(n)]] and [[sampler(n)]] are separate index spaces.
+//   WGSL    the groups are the SPIR-V sets, but a sampled texture takes two bindings: the texture
+//           of slot k is binding 2k, its sampler 2k + 1, and the storage buffers follow.
 //
 // Vertex stage (no textures, no uniform buffers): storage buffers, SDL slot k = register k.
 //   0 prims, 1 transforms, 2 frame params (one element), 3 texture lookup table (16 words:
@@ -43,9 +45,13 @@
 //   numbers never reach the shader (the same trick box.slang uses for the textures). The
 //   EMB_FS_SSBO macro declares both sets, and fsPrims() and the other accessors pick one with
 //   __target_switch. The macro arguments are: the name, the SPIR-V/DXIL register and binding n
-//   (13..20 in box.slang), a distinct SPIR-V binding number for the Metal set (only needs to
-//   differ from the others in its set), and the Metal buffer index m (n - 13 in box.slang). A
+//   (13..20 in box.slang), the WGSL binding (below), and the Metal buffer index m (n - 13 in box.slang). A
 //   program with no sampled textures (glyph.slang) numbers its buffers from 0 on every target.
+//
+//   WGSL takes its bindings from [[vk::binding]], like SPIR-V, and has no combined image samplers,
+//   so it uses the declarations SPIR-V does not: the separate textures and samplers and the Metal
+//   buffer set. Their vk::binding numbers are therefore the WGSL ones (box.slang: textures 0..25,
+//   buffers 26..33).
 //
 // Every storage buffer is a ByteAddressBuffer (read with the loaders in types.slang). Raw
 // views are what SDL_gpu creates for storage buffers on D3D12, and Slang maps ByteAddressBuffer
@@ -65,17 +71,17 @@
 #define EMB_VS_SSBO(name, n) \
     [[vk::binding(n, 0)]] ByteAddressBuffer name : register(t##n, space0)
 
-// n: SPIR-V binding and DXIL register number (13..20 in box.slang). vkm: the SPIR-V binding of the
-// Metal set (unused on SPIR-V, any distinct value). m: the Metal buffer index (n less the number of
-// sampled textures).
-#define EMB_FS_SSBO(name, n, vkm, m) \
+// n: SPIR-V binding and DXIL register number (13..20 in box.slang). wg: the WGSL binding (n plus the
+// number of sampled textures). m: the Metal buffer index (n less the number of sampled textures).
+#define EMB_FS_SSBO(name, n, wg, m) \
     [[vk::binding(n, 2)]] ByteAddressBuffer name##_vk : register(t##n, space2); \
-    [[vk::binding(vkm, 2)]] ByteAddressBuffer name##_msl : register(t##m, space7); \
+    [[vk::binding(wg, 2)]] ByteAddressBuffer name##_msl : register(t##m, space7); \
     ByteAddressBuffer name() \
     { \
         __target_switch \
         { \
         case metal: \
+        case wgsl: \
             return name##_msl; \
         default: \
             return name##_vk; \

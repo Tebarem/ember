@@ -151,7 +151,12 @@ typedef struct embi_css_items {
 /* Tokenizes text (preprocessing it into the arena first). */
 embi_css_tokens embi_css_tokenize(embi_arena *a, embi_str text);
 
-/* Parse a list of component values: the whole text as a component value tree. */
+/* Blocks and functions nest at most this deep in a component value tree: the page chooses the depth, and what reads the tree
+ * recurses. */
+#define EMBI_CSS_MAX_NEST 256u
+
+/* Parse a list of component values: the whole text as a component value tree. The contents of a block or function deeper than
+ * EMBI_CSS_MAX_NEST are one BAD_STRING token, which makes the value around them invalid. */
 embi_css_slice embi_css_parse_cvs(embi_arena *a, embi_str text);
 
 /* Parse a list of rules (stylesheet when top_level, rule list otherwise). CDO and CDC are ignored

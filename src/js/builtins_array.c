@@ -1371,6 +1371,7 @@ static double flatten_into(embi_js_runtime *rt, embi_js_object *target, embi_js_
                            double source_len, double start, double depth, bool has_mapper,
                            embi_js_value mapper, embi_js_value this_arg)
 {
+    EMBI_JS_STACK_PAD(160);
     if (!embi_js_native_stack_ok(rt)) {
         (void)throw_range(rt, "Maximum call stack size exceeded");
         return -1.0;

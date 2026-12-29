@@ -178,6 +178,7 @@ typedef struct embi_js_heap {
     size_t major_limit;       /* a generational collection turns major once old_growth reaches it */
     size_t threshold;         /* bytes_since_gc above this starts a collection */
     uint32_t gc_hold;         /* FP1a: embi_js_gc_hold_begin nesting; the budget does not trigger a collection while > 0 */
+    bool safepoint_only;      /* the budget collects only in embi_js_gc_safepoint, never in an allocation */
     size_t min_trigger;       /* floor of the allocation budget (embi_js_set_gc_params) */
     double trigger_factor;    /* cap on the growth factor (embi_js_set_gc_params) */
     double alloc_rate;        /* moving average of bytes allocated per ms of mutator time */
@@ -365,6 +366,16 @@ void embi_js_gc_minor(embi_js_runtime *rt);
  * Returns 2 after a major collection, 1 after a minor one, 0 when nothing was due (or a collection cannot run now: inside
  * one, during a compile hold, or with the stress hook on). An idle heap stays at 0: nothing is allocated. */
 int embi_js_gc_idle(embi_js_runtime *rt);
+
+/* Safepoint mode, for a target whose native stack cannot be scanned: wasm keeps locals outside linear memory, so a cell that
+ * only a C local names would be freed. An allocation that finds the budget spent does not collect; the embedder calls
+ * embi_js_gc_safepoint between tasks, where no C frame holds a cell, and it runs the collection that is due (whole, not
+ * incremental). The garbage of one task therefore stays until the task ends. On by default on wasm, off elsewhere, where
+ * the safepoint does nothing. embi_js_gc_safepoint returns true when it collected; it never does inside an
+ * embi_js_enter/embi_js_leave pair. embi_js_gc, embi_js_gc_minor and embi_js_gc_idle collect at once in either mode, so
+ * on wasm they too are for places where nothing is held. */
+void embi_js_gc_set_safepoint_only(embi_js_runtime *rt, bool on);
+bool embi_js_gc_safepoint(embi_js_runtime *rt);
 
 /* Incremental major collections of a generational heap (gc.c). step_bytes is the allocation between two steps of the
  * marking, ratio the bytes a step marks per byte allocated; step_bytes 0 makes every major collection stop the world

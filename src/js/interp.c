@@ -2179,6 +2179,7 @@ void embi_js_define_method(embi_js_realm *r, embi_js_object *o, const char *name
 static embi_js_value native_call(embi_js_runtime *rt, embi_js_object *f, embi_js_value this_v,
                                  int argc, const embi_js_value *argv)
 {
+    EMBI_JS_STACK_PAD(320);
     (void)rt;
     embi_js_native_data *nd = f->internal;
     /* W5a0: the body reads its data through embi_js_native_data_current (restored on return). */

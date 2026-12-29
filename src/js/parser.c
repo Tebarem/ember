@@ -3345,6 +3345,7 @@ static bool parse_postfix_ex(cunit *p, expr *e, bool keep_ref)
 
 static bool parse_unary(cunit *p, expr *e)
 {
+    EMBI_JS_STACK_PAD(48);
     NEST_GUARD(p);
     bool keep = p->keep_ref_once;
     p->keep_ref_once = false;
@@ -4220,6 +4221,7 @@ static bool scan_pattern_body(pscan *s, const pat *c)
  * whichever declaration form holds it. */
 static bool scan_pattern(pscan *s, const pat *c)
 {
+    EMBI_JS_STACK_PAD(224);
     if (!nest_enter(s->p)) {
         s->p->nest--;
         s->fail = SCAN_ERROR;

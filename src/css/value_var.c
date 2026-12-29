@@ -26,6 +26,7 @@ typedef struct subst_ctx {
     embi_arena *a;
     embi_str stack[EMBI_VAR_MAX_DEPTH]; /* custom properties being expanded, outermost first */
     uint32_t depth;
+    uint32_t nest;                      /* functions and blocks around the values being emitted */
     uint32_t count;                     /* component values emitted so far */
     uint64_t work;                      /* elements visited plus var() references expanded */
     uint32_t limit;
@@ -332,8 +333,13 @@ static bool subst(subst_ctx *c, embi_css_slice in, cv_vec *out)
             continue;
         }
         /* A function or a simple block: substitute its contents into a fresh child list. */
+        if (c->nest >= EMBI_CSS_MAX_NEST) {
+            return false; /* each value nests less than this, but they add up */
+        }
         cv_vec kids = {0};
+        c->nest++;
         bool ok = subst(c, (embi_css_slice){cv->kids, cv->nkids}, &kids);
+        c->nest--;
         if (!ok) {
             embi_vec_free(&kids);
             return false;

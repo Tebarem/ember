@@ -20,6 +20,11 @@ third_party/mbedtls generated sources: src/net/mbedtls_gen/ holds the files Mbed
 no Python or Perl. Same license as Mbed TLS. Regenerate them by hand when bumping the submodule: tools/mbedtls_gen.sh
 (needs perl and python3 with jinja2 and jsonschema; running it twice gives no diff).
 
+emdawnwebgpu (browser build only, not in this repository): the WebGPU bindings that Emscripten downloads and links under
+SDL's WebGPU backend, (c) The Emscripten Authors, MIT or University of Illinois/NCSA License, with headers (c) The Dawn &
+Tint Authors, BSD 3-Clause License. It is C++ and is not part of any other build. Emscripten's own JavaScript and C runtime
+in the page has the same MIT or NCSA license.
+
 third_party/cacert/cacert.pem: Mozilla's CA root list as extracted by curl (https://curl.se/docs/caextract.html),
 Mozilla Public License 2.0 (certificate data), embedded unmodified (src/net/tls.c). Date and update steps in
 third_party/cacert/README.

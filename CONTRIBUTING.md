@@ -21,9 +21,11 @@ is a map of `src/`.
 ## Code rules
 
 - **C23 only.** The compiler is GCC 15+ or Clang 19+ (`#embed` is required). No C++ anywhere, including tools and tests. The
-  public headers in `include/ember/` are C23 too.
+  public headers in `include/ember/` are C23 too. (The browser build links one C++ library that Emscripten brings,
+  emdawnwebgpu; none of Ember is C++ there either.)
 - **Platform access goes through SDL3 only** (SDL_gpu, SDL_storage, SDL_iostream, SDL_thread, and so on). No direct OS APIs
-  (no Win32, POSIX or Cocoa calls) in the library.
+  (no Win32, POSIX or Cocoa calls) in the library. What SDL has no call for is a small, commented exception, such as waiting
+  for the browser's next frame.
 - **Shaders are Slang**, in `shaders/`. They are compiled by `slangc` at build time and embedded with `#embed`.
 - **Naming:** `emb_` for the public API (declared with `EMB_API` in `include/ember/`), `embi_` for internal symbols shared across
   modules, `static` for everything else. A new `emb_*` function must be declared in a public header: CI checks that the

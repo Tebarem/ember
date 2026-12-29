@@ -71,12 +71,12 @@ EMB_VS_SSBO(gVsRuns, 5);
 
 // The Slug blob buffer (src/gpu/slug.c). Fragment storage slot 6, after the six shared slots of
 // paint.slang. Every batch binds it, even one without outlines.
-EMB_FS_SSBO(fsSlugData, 19, 118, 6);
+EMB_FS_SSBO(fsSlugData, 19, 32, 6);
 
 // Fragment storage slot 7: two floats, the subpixel offset in device px (-1/3, 0, 1/3) and the index (0, 1, 2) of the color
 // channel the current LCD text draw writes (render.c draws LCD text prims three times, with write
 // masks R, G, and B with alpha, binding a different buffer each time). Unused by every other prim.
-EMB_FS_SSBO(fsChan, 20, 119, 7);
+EMB_FS_SSBO(fsChan, 20, 33, 7);
 
 // Text prims (solid outline prims with the text bits in the kind word's index field, mirrored from
 // render.c): bit 0 text, bit 1 LCD, bit 2 small gray text.
@@ -96,33 +96,33 @@ static const float LCD_CONTRAST = 0.25;
 // Sampled textures: EMBI_DRAW_TEXS = 12 slots, each a 2D array texture (one layer per shared atlas page; a
 // solo image or a layer is a one-layer array of its own, sampled at layer 0), all with one sampler. The
 // layer is the third coordinate of the sample. Sampled through the combined form on SPIR-V and the
-// separate texture and sampler on DXIL and Metal. The two spellings are needed because Slang's
+// separate texture and sampler on DXIL, Metal and WGSL. The two spellings are needed because Slang's
 // Sampler2DArray puts its sampler in space0 on DXIL, while SDL reads fragment samplers from space2.
 // __target_switch keeps one set per target, and an unused global is dropped from the output, so the
 // other set's binding numbers never reach the shader. EMB_TEX arguments: the slot k (the SPIR-V
 // binding and the DXIL and Metal t and s register), a DXIL register for the combined form, and
-// distinct SPIR-V bindings for the texture and the sampler of the separate form (only to keep Slang
-// from reporting overlaps). See lib/bind.slang.
+// the WGSL bindings of the texture and the sampler of the separate form (2k and 2k + 1). See
+// lib/bind.slang.
 #define EMB_TEX(k, rc, vt, vs) \
     [[vk::binding(k, 2)]] Sampler2DArray<float4> gFsTexC##k : register(t##rc, space2); \
     [[vk::binding(vt, 2)]] Texture2DArray<float4> gFsTexT##k : register(t##k, space2); \
     [[vk::binding(vs, 2)]] SamplerState gFsTexS##k : register(s##k, space2)
 
-EMB_TEX(0, 32, 60, 80);
-EMB_TEX(1, 33, 61, 81);
-EMB_TEX(2, 34, 62, 82);
-EMB_TEX(3, 35, 63, 83);
-EMB_TEX(4, 36, 64, 84);
-EMB_TEX(5, 37, 65, 85);
-EMB_TEX(6, 38, 66, 86);
-EMB_TEX(7, 39, 67, 87);
-EMB_TEX(8, 40, 68, 88);
-EMB_TEX(9, 41, 69, 89);
-EMB_TEX(10, 42, 70, 90);
-EMB_TEX(11, 43, 71, 91);
+EMB_TEX(0, 32, 0, 1);
+EMB_TEX(1, 33, 2, 3);
+EMB_TEX(2, 34, 4, 5);
+EMB_TEX(3, 35, 6, 7);
+EMB_TEX(4, 36, 8, 9);
+EMB_TEX(5, 37, 10, 11);
+EMB_TEX(6, 38, 12, 13);
+EMB_TEX(7, 39, 14, 15);
+EMB_TEX(8, 40, 16, 17);
+EMB_TEX(9, 41, 18, 19);
+EMB_TEX(10, 42, 20, 21);
+EMB_TEX(11, 43, 22, 23);
 // Slot 12: the glyph coverage atlas (a one-layer array, coverage in the red channel), read texel by texel. Its sampler
 // is bound like the others and never used.
-EMB_TEX(12, 44, 72, 92);
+EMB_TEX(12, 44, 24, 25);
 
 
 struct VSOut {
